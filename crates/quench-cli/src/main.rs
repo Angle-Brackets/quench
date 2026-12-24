@@ -1,0 +1,2097 @@
+//! `quench` — CLI tool for compiling, inspecting, and benchmarking Quench
+//! Ahead-of-Time (AOT) binary-to-binary images.
+//!
+//! Author: Soupa
+
+use std::fs::{self, File};
+#[cfg(unix)]
+use std::hint::black_box;
+use std::io::{BufReader, BufWriter};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use quench::arch::arm32::discover;
+use quench::{
+    compile_layout, compile_program, BinaryLayout, CompileOptions, CompiledImage, HostArch,
+    Program, SeedSource, Segment, SegmentDesc,
+};
+#[cfg(unix)]
+use quench::{Arm32Context, Arm32Host, EXIT_NONE};
+
+const DEFAULT_BASE: u32 = 0x0010_0000;
+#[cfg(unix)]
+const RAM_BASE: u32 = 0x0020_0000;
+#[cfg(unix)]
+const RAM_SIZE: usize = 256 * 1024;
+#[cfg(unix)]
+const MAT_ADDR: u32 = RAM_BASE + 0x1_0000;
+#[cfg(unix)]
+const VEC_ADDR: u32 = RAM_BASE + 0x1_0040;
+#[cfg(unix)]
+const ZERO_VEC_ADDR: u32 = VEC_ADDR + 16;
+#[cfg(unix)]
+const STACK_TOP: u32 = RAM_BASE + 0x3_FFF0;
+
+#[cfg(unix)]
+const MEM_WORDS: usize = 16_384; // 64 KiB array
+#[cfg(unix)]
+const MEM_REPS: u32 = 200;
+#[cfg(unix)]
+const ALU_ITERS: u32 = 100_000;
+#[cfg(unix)]
+const ALU_SEED: u32 = 0x811C_9DC5;
+#[cfg(unix)]
+const FIB_N: u32 = 28;
+#[cfg(unix)]
+const MATVEC_REPS: u32 = 25_000;
+
+#[cfg(unix)]
+const BENCH_WARMUP: usize = 1;
+#[cfg(unix)]
+const BENCH_RUNS: usize = 7;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// Entry point & CLI argument parsing
+// ---------------------------------------------------------------------------
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+
+    let res = match args[0].as_str() {
+        "bench" => cmd_bench(&args[1..]),
+        "compile" => cmd_compile(&args[1..]),
+        "inspect" => cmd_inspect(&args[1..]),
+        other => Err(format!("unknown subcommand '{other}' (run with --help)")),
+    };
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "\
+quench {} — fast zero-C-compiler AOT micro-compiler CLI
+Author: Soupa
+
+USAGE:
+    quench <SUBCOMMAND> [OPTIONS]
+
+SUBCOMMANDS:
+    bench [OPTIONS]
+        Generate a realistic synthetic ARM32 + Thumb-1 + VFPv2 corpus and
+        benchmark discovery and compilation throughput.
+          --size-mb <N>          Synthetic guest code size in MiB (default: 4)
+          --target <T>           native | x64 | a64 | both (default: native)
+          --threads <N>          Worker thread count (default: platform auto)
+          --compare-cc           Compare compile time & kernel exec speed vs GCC/Clang
+          --cc <gcc|clang>       Primary C compiler (default: auto-detect gcc then clang)
+          --cc-funcs <N>         Function count for --compare-cc (default: 500)
+
+    compile <input.bin> -o <out.qnc> [OPTIONS]
+        Compile a raw ARM32 guest binary into a QUENCH01 cache file.
+          -o, --output <path>    Output .qnc cache path (required)
+          --base <addr>          Guest .text base address (default: 0x00100000)
+          --entry <addr>         Guest entry address (default: same as --base)
+          --target <T>           native | x64 | a64 (default: native)
+          --program-id <id>      64-bit program ID tag (default: 0x0)
+          --threads <N>          Worker thread count (default: platform auto)
+          --no-fold-literals     Disable PC-relative literal-pool constant folding
+          --no-vfp-vectors       Disable FPSCR.LEN short-vector VFPv2 checks
+
+    inspect <cache.qnc>
+        Print header metadata for a QUENCH01 cache file.
+
+    -h, --help
+        Show this help text.",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn parse_u32(s: &str, name: &str) -> Result<u32, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex {name}: '{s}'"))
+    } else {
+        s.parse::<u32>()
+            .map_err(|_| format!("invalid integer {name}: '{s}'"))
+    }
+}
+
+fn parse_u64(s: &str, name: &str) -> Result<u64, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex {name}: '{s}'"))
+    } else {
+        s.parse::<u64>()
+            .map_err(|_| format!("invalid integer {name}: '{s}'"))
+    }
+}
+
+fn parse_usize(s: &str, name: &str) -> Result<usize, String> {
+    s.parse::<usize>()
+        .map_err(|_| format!("invalid integer {name}: '{s}'"))
+}
+
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TargetSpec {
+    Native,
+    X64,
+    A64,
+    Both,
+}
+
+impl TargetSpec {
+    fn parse(s: &str, allow_both: bool) -> Result<Self, String> {
+        match s {
+            "native" => Ok(Self::Native),
+            "x64" | "x86_64" => Ok(Self::X64),
+            "a64" | "aarch64" => Ok(Self::A64),
+            "both" if allow_both => Ok(Self::Both),
+            _ if allow_both => Err(format!(
+                "invalid --target '{s}' (expected native, x64, a64, or both)"
+            )),
+            _ => Err(format!(
+                "invalid --target '{s}' (expected native, x64, or a64)"
+            )),
+        }
+    }
+
+    fn resolve(self) -> Result<Vec<HostArch>, String> {
+        match self {
+            Self::Native => Ok(vec![HostArch::native().ok_or_else(|| {
+                "unsupported native host architecture; pass --target x64|a64|both".to_owned()
+            })?]),
+            Self::X64 => Ok(vec![HostArch::X86_64]),
+            Self::A64 => Ok(vec![HostArch::AArch64]),
+            Self::Both => Ok(vec![HostArch::X86_64, HostArch::AArch64]),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `quench compile`
+// ---------------------------------------------------------------------------
+
+fn cmd_compile(args: &[String]) -> Result<(), String> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut base = DEFAULT_BASE;
+    let mut entry: Option<u32> = None;
+    let mut target = TargetSpec::Native;
+    let mut program_id: u64 = 0;
+    let mut threads: Option<usize> = None;
+    let mut fold_literals = true;
+    let mut vfp_vectors = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "-o" | "--output" => {
+                output = Some(PathBuf::from(next_arg(args, &mut i, a)?));
+            }
+            "--base" => {
+                base = parse_u32(next_arg(args, &mut i, a)?, "--base")?;
+            }
+            "--entry" => {
+                entry = Some(parse_u32(next_arg(args, &mut i, a)?, "--entry")?);
+            }
+            "--target" => {
+                target = TargetSpec::parse(next_arg(args, &mut i, a)?, false)?;
+            }
+            "--program-id" => {
+                program_id = parse_u64(next_arg(args, &mut i, a)?, "--program-id")?;
+            }
+            "--threads" => {
+                let n = parse_usize(next_arg(args, &mut i, a)?, "--threads")?;
+                if n == 0 {
+                    return Err("--threads must be >= 1".to_owned());
+                }
+                threads = Some(n);
+            }
+            "--no-fold-literals" => fold_literals = false,
+            "--no-vfp-vectors" => vfp_vectors = false,
+            _ if a.starts_with('-') => return Err(format!("unknown flag '{a}'")),
+            _ if input.is_none() => input = Some(PathBuf::from(a)),
+            _ => return Err(format!("unexpected positional argument '{a}'")),
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or_else(|| "missing <input.bin> argument".to_owned())?;
+    let output = output.ok_or_else(|| "missing -o <out.qnc> argument".to_owned())?;
+    let host_arch = target.resolve()?[0];
+    let entry_addr = entry.unwrap_or(base);
+
+    let raw = fs::read(&input)
+        .map_err(|e| format!("failed to read '{}': {e}", input.display()))?;
+    if raw.is_empty() {
+        return Err("input binary is empty".to_owned());
+    }
+    let end = (base as u64)
+        .checked_add(raw.len() as u64)
+        .ok_or_else(|| "input size overflows 64-bit address calculation".to_owned())?;
+    if end > (u32::MAX as u64) + 1 {
+        return Err(format!(
+            "input binary ({} bytes) at base 0x{base:08X} exceeds 32-bit address space",
+            raw.len()
+        ));
+    }
+
+    let layout = BinaryLayout {
+        entry: entry_addr,
+        text: SegmentDesc {
+            base,
+            file_offset: 0,
+            size: raw.len(),
+        },
+        rodata: None,
+        data: None,
+    };
+
+    let options = CompileOptions {
+        target: host_arch,
+        fold_text_literals: fold_literals,
+        emit_vfp_vectors: vfp_vectors,
+        threads,
+    };
+
+    let t0 = Instant::now();
+    let image = compile_layout(program_id, &layout, &raw, &[], &[], options, |_, _| {});
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let file = File::create(&output)
+        .map_err(|e| format!("failed to create '{}': {e}", output.display()))?;
+    let mut writer = BufWriter::new(file);
+    image
+        .write_to(&mut writer)
+        .map_err(|e| format!("failed to write '{}': {e}", output.display()))?;
+
+    let in_kib = raw.len() as f64 / 1024.0;
+    let out_kib = image.code.len() as f64 / 1024.0;
+    let ratio = image.code.len() as f64 / raw.len() as f64;
+    let mbps = (raw.len() as f64 / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0).max(1e-9);
+
+    println!("Compiled {} -> {}", input.display(), output.display());
+    println!("  target        : {} ({})", host_arch, image.guest_arch);
+    println!("  program_id    : 0x{:016X}", image.program_id);
+    println!("  text_hash     : 0x{:016X}", image.text_hash);
+    println!("  base / entry  : 0x{base:08X} / 0x{entry_addr:08X}");
+    println!("  input size    : {in_kib:.1} KiB ({} bytes)", raw.len());
+    println!("  output code   : {out_kib:.1} KiB ({} bytes, {ratio:.2}x)", image.code.len());
+    println!("  entries       : {}", image.entries.len());
+    println!("  compile time  : {elapsed_ms:.2} ms ({mbps:.2} MiB/s guest)");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `quench inspect`
+// ---------------------------------------------------------------------------
+
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("missing <cache.qnc> argument".to_owned());
+    }
+    if matches!(args[0].as_str(), "-h" | "--help") {
+        print_help();
+        return Ok(());
+    }
+    if args.len() > 1 {
+        return Err(format!("unexpected argument '{}'", args[1]));
+    }
+    let path = Path::new(&args[0]);
+    let file =
+        File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let hdr = CompiledImage::read_header(BufReader::new(file))?;
+
+    println!("Quench cache: {} ({file_len} bytes)", path.display());
+    println!("  format_version : {}", hdr.format_version);
+    println!("  guest_arch     : {}", hdr.guest_arch);
+    println!("  host_arch      : {}", hdr.host_arch);
+    println!("  flags          : 0x{:04X}", hdr.flags);
+    println!("  program_id     : 0x{:016X}", hdr.program_id);
+    println!("  text_hash      : 0x{:016X}", hdr.text_hash);
+    println!("  enter_offset   : 0x{:08X} ({})", hdr.enter_offset, hdr.enter_offset);
+    println!(
+        "  code_bytes_len : {} ({:.2} KiB)",
+        hdr.code_bytes_len,
+        hdr.code_bytes_len as f64 / 1024.0
+    );
+    println!("  entry_count    : {}", hdr.entry_count);
+    println!("  piece_count    : {}", hdr.piece_count);
+    println!("  func_count     : {}", hdr.func_count);
+    println!("  run_count      : {}", hdr.run_count);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `quench bench`
+// ---------------------------------------------------------------------------
+
+const MAX_BENCH_SIZE_MB: usize = 256;
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut size_mb: usize = 4;
+    let mut target = TargetSpec::Native;
+    let mut threads: Option<usize> = None;
+    let mut compare_cc = false;
+    let mut cc_override: Option<String> = None;
+    let mut cc_funcs: usize = 500;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--size-mb" => {
+                size_mb = parse_usize(next_arg(args, &mut i, a)?, "--size-mb")?;
+                if size_mb == 0 || size_mb > MAX_BENCH_SIZE_MB {
+                    return Err(format!("--size-mb must be in 1..={MAX_BENCH_SIZE_MB}"));
+                }
+            }
+            "--target" => {
+                target = TargetSpec::parse(next_arg(args, &mut i, a)?, true)?;
+            }
+            "--threads" => {
+                let n = parse_usize(next_arg(args, &mut i, a)?, "--threads")?;
+                if n == 0 {
+                    return Err("--threads must be >= 1".to_owned());
+                }
+                threads = Some(n);
+            }
+            "--compare-cc" => compare_cc = true,
+            "--cc" => {
+                let c = next_arg(args, &mut i, a)?;
+                if c != "gcc" && c != "clang" {
+                    return Err(format!("invalid --cc '{c}' (expected gcc or clang)"));
+                }
+                cc_override = Some(c.to_owned());
+            }
+            "--cc-funcs" => {
+                cc_funcs = parse_usize(next_arg(args, &mut i, a)?, "--cc-funcs")?;
+                if cc_funcs == 0 {
+                    return Err("--cc-funcs must be >= 1".to_owned());
+                }
+            }
+            _ => return Err(format!("unknown flag '{a}'")),
+        }
+        i += 1;
+    }
+
+    let targets = target.resolve()?;
+
+    println!("Quench Synthetic Benchmark (ARMv6K + Thumb-1 + VFPv2 corpus)");
+    println!("============================================================");
+    let target_bytes = size_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("--size-mb {size_mb} overflows byte count"))?;
+    let program = generate_synthetic_corpus(DEFAULT_BASE, target_bytes);
+    let text_bytes = program.text.bytes.len();
+    let text_hash = program.text.hash();
+    let guest_mib = text_bytes as f64 / (1024.0 * 1024.0);
+
+    let t_disc = Instant::now();
+    let analysis = discover::analyze(&program);
+    let disc_ms = t_disc.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "Input guest size  : {guest_mib:.2} MiB ({text_bytes} bytes, {} seeds)",
+        program.seeds.len()
+    );
+    println!(
+        "Discovered funcs  : {} (analysis: {disc_ms:.2} ms, {:.2} MB/s)",
+        analysis.functions.len(),
+        (text_bytes as f64 / 1_000_000.0) / (disc_ms / 1000.0).max(1e-9)
+    );
+    println!();
+    println!(
+        "| Target | Entries | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Host (MB/s) | Output (MiB) | Ratio |"
+    );
+    println!(
+        "|--------|--------:|---------------:|-------------------:|-------------:|------------:|-------------:|------:|"
+    );
+
+    for &host_arch in &targets {
+        let options = CompileOptions {
+            target: host_arch,
+            fold_text_literals: true,
+            emit_vfp_vectors: true,
+            threads,
+        };
+        let t_comp = Instant::now();
+        let image = compile_program(0, text_hash, &program, &[], options, |_, _| {});
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+        let secs = (comp_ms / 1000.0).max(1e-9);
+        let out_bytes = image.code.len();
+        let out_mib = out_bytes as f64 / (1024.0 * 1024.0);
+        let guest_mbps = (text_bytes as f64 / 1_000_000.0) / secs;
+        let host_mbps = (out_bytes as f64 / 1_000_000.0) / secs;
+        let ratio = out_bytes as f64 / text_bytes as f64;
+        println!(
+            "| {host_arch:<6} | {:>7} | {disc_ms:>14.2} | {comp_ms:>18.2} | {guest_mbps:>12.2} | {host_mbps:>11.2} | {out_mib:>12.2} | {ratio:>4.2}x |",
+            image.entries.len(),
+        );
+    }
+
+    if compare_cc {
+        println!();
+        run_compare_cc(&targets, threads, cc_override.as_deref(), cc_funcs)?;
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Minimal ARMv6K + Thumb-1 + VFPv2 encoder helpers
+// ---------------------------------------------------------------------------
+
+const COND_EQ: u32 = 0x0;
+const COND_NE: u32 = 0x1;
+const COND_GT: u32 = 0xC;
+const COND_LE: u32 = 0xD;
+const COND_AL: u32 = 0xE;
+
+const OP_EOR: u32 = 0x1;
+const OP_SUB: u32 = 0x2;
+const OP_ADD: u32 = 0x4;
+const OP_CMP: u32 = 0xA;
+const OP_ORR: u32 = 0xC;
+const OP_MOV: u32 = 0xD;
+
+const SP: u32 = 13;
+const LR: u32 = 14;
+const PC: u32 = 15;
+
+#[inline]
+fn arm_dp_imm(cond: u32, op: u32, s: bool, rd: u32, rn: u32, imm8: u32, rot4: u32) -> u32 {
+    (cond << 28)
+        | (1 << 25)
+        | (op << 21)
+        | ((s as u32) << 20)
+        | ((rn & 0xF) << 16)
+        | ((rd & 0xF) << 12)
+        | ((rot4 & 0xF) << 8)
+        | (imm8 & 0xFF)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn arm_dp_reg(
+    cond: u32,
+    op: u32,
+    s: bool,
+    rd: u32,
+    rn: u32,
+    rm: u32,
+    shift_type: u32,
+    shift_imm: u32,
+) -> u32 {
+    (cond << 28)
+        | (op << 21)
+        | ((s as u32) << 20)
+        | ((rn & 0xF) << 16)
+        | ((rd & 0xF) << 12)
+        | ((shift_imm & 0x1F) << 7)
+        | ((shift_type & 3) << 5)
+        | (rm & 0xF)
+}
+
+#[inline]
+fn arm_mov_reg(cond: u32, rd: u32, rm: u32) -> u32 {
+    arm_dp_reg(cond, OP_MOV, false, rd, 0, rm, 0, 0)
+}
+
+#[inline]
+fn arm_mov_imm(cond: u32, rd: u32, imm8: u32) -> u32 {
+    arm_dp_imm(cond, OP_MOV, false, rd, 0, imm8, 0)
+}
+
+#[inline]
+fn arm_add_imm(cond: u32, s: bool, rd: u32, rn: u32, imm8: u32) -> u32 {
+    arm_dp_imm(cond, OP_ADD, s, rd, rn, imm8, 0)
+}
+
+#[inline]
+fn arm_sub_imm(cond: u32, s: bool, rd: u32, rn: u32, imm8: u32) -> u32 {
+    arm_dp_imm(cond, OP_SUB, s, rd, rn, imm8, 0)
+}
+
+#[inline]
+fn arm_cmp_imm(cond: u32, rn: u32, imm8: u32) -> u32 {
+    arm_dp_imm(cond, OP_CMP, true, 0, rn, imm8, 0)
+}
+
+#[inline]
+fn arm_add_reg(cond: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    arm_dp_reg(cond, OP_ADD, false, rd, rn, rm, 0, 0)
+}
+
+#[inline]
+fn arm_eor_reg(cond: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    arm_dp_reg(cond, OP_EOR, false, rd, rn, rm, 0, 0)
+}
+
+#[inline]
+fn arm_orr_reg(cond: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    arm_dp_reg(cond, OP_ORR, false, rd, rn, rm, 0, 0)
+}
+
+#[inline]
+fn arm_mul(cond: u32, rd: u32, rm: u32, rs: u32) -> u32 {
+    (cond << 28) | ((rd & 0xF) << 16) | ((rs & 0xF) << 8) | 0x90 | (rm & 0xF)
+}
+
+#[inline]
+fn arm_ldr_imm(cond: u32, rd: u32, rn: u32, off: i32) -> u32 {
+    let u = u32::from(off >= 0);
+    let abs = off.unsigned_abs();
+    debug_assert!(abs < 4096);
+    (cond << 28) | 0x0510_0000 | (u << 23) | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | abs
+}
+
+#[inline]
+fn arm_str_imm(cond: u32, rd: u32, rn: u32, off: i32) -> u32 {
+    let u = u32::from(off >= 0);
+    let abs = off.unsigned_abs();
+    debug_assert!(abs < 4096);
+    (cond << 28) | 0x0500_0000 | (u << 23) | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | abs
+}
+
+#[cfg(unix)]
+#[inline]
+fn arm_ldr_post_inc(cond: u32, rd: u32, rn: u32, inc: u32) -> u32 {
+    debug_assert!(inc < 4096);
+    (cond << 28) | 0x0490_0000 | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | inc
+}
+
+#[inline]
+fn arm_push(cond: u32, reglist: u32) -> u32 {
+    (cond << 28) | 0x092D_0000 | (reglist & 0xFFFF)
+}
+
+#[inline]
+fn arm_pop(cond: u32, reglist: u32) -> u32 {
+    (cond << 28) | 0x08BD_0000 | (reglist & 0xFFFF)
+}
+
+#[inline]
+fn arm_branch(cond: u32, link: bool, from_addr: u32, target_addr: u32) -> u32 {
+    let diff = target_addr.wrapping_sub(from_addr.wrapping_add(8)) as i32;
+    debug_assert_eq!(diff & 3, 0);
+    let imm24 = ((diff >> 2) as u32) & 0x00FF_FFFF;
+    (cond << 28) | (0b101 << 25) | ((link as u32) << 24) | imm24
+}
+
+#[inline]
+fn arm_bx(cond: u32, rm: u32) -> u32 {
+    (cond << 28) | 0x012F_FF10 | (rm & 0xF)
+}
+
+#[inline]
+fn arm_ldr_pc_lit(rd: u32, from_addr: u32, lit_addr: u32) -> u32 {
+    let off = lit_addr.wrapping_sub(from_addr.wrapping_add(8)) as i32;
+    arm_ldr_imm(COND_AL, rd, PC, off)
+}
+
+#[inline]
+fn vfp_dp_s(base: u32, sd: u32, sn: u32, sm: u32) -> u32 {
+    let vd = sd >> 1;
+    let d = sd & 1;
+    let vn = sn >> 1;
+    let n = sn & 1;
+    let vm = sm >> 1;
+    let m = sm & 1;
+    (COND_AL << 28)
+        | base
+        | (d << 22)
+        | (vn << 16)
+        | (vd << 12)
+        | (0xA << 8)
+        | (n << 7)
+        | (m << 5)
+        | vm
+}
+
+#[inline]
+fn vfp_vmla_s(sd: u32, sn: u32, sm: u32) -> u32 {
+    vfp_dp_s(0x0E00_0000, sd, sn, sm)
+}
+
+#[inline]
+fn vfp_vmul_s(sd: u32, sn: u32, sm: u32) -> u32 {
+    vfp_dp_s(0x0E20_0000, sd, sn, sm)
+}
+
+#[inline]
+fn vfp_vadd_s(sd: u32, sn: u32, sm: u32) -> u32 {
+    vfp_dp_s(0x0E30_0000, sd, sn, sm)
+}
+
+#[inline]
+fn vfp_vsub_s(sd: u32, sn: u32, sm: u32) -> u32 {
+    vfp_dp_s(0x0E30_0040, sd, sn, sm)
+}
+
+#[cfg(unix)]
+#[inline]
+fn vfp_vmov_s(sd: u32, sm: u32) -> u32 {
+    let vd = sd >> 1;
+    let d = sd & 1;
+    let vm = sm >> 1;
+    let m = sm & 1;
+    (COND_AL << 28) | 0x0EB0_0A40 | (d << 22) | (vd << 12) | (m << 5) | vm
+}
+
+#[cfg(unix)]
+#[inline]
+fn vfp_vldmia_s(rn: u32, first_s: u32, count: u32) -> u32 {
+    let vd = first_s >> 1;
+    let d = first_s & 1;
+    (COND_AL << 28)
+        | 0x0C90_0A00
+        | (d << 22)
+        | ((rn & 0xF) << 16)
+        | (vd << 12)
+        | (count & 0xFF)
+}
+
+#[inline]
+fn vfp_vldr_s(sd: u32, rn: u32, off_bytes: i32) -> u32 {
+    let vd = sd >> 1;
+    let d = sd & 1;
+    let u = u32::from(off_bytes >= 0);
+    let imm8 = (off_bytes.unsigned_abs()) / 4;
+    debug_assert!(off_bytes & 3 == 0 && imm8 < 256);
+    (COND_AL << 28) | 0x0D10_0A00 | (u << 23) | (d << 22) | ((rn & 0xF) << 16) | (vd << 12) | imm8
+}
+
+#[inline]
+fn vfp_vstr_s(sd: u32, rn: u32, off_bytes: i32) -> u32 {
+    let vd = sd >> 1;
+    let d = sd & 1;
+    let u = u32::from(off_bytes >= 0);
+    let imm8 = (off_bytes.unsigned_abs()) / 4;
+    debug_assert!(off_bytes & 3 == 0 && imm8 < 256);
+    (COND_AL << 28) | 0x0D00_0A00 | (u << 23) | (d << 22) | ((rn & 0xF) << 16) | (vd << 12) | imm8
+}
+
+#[inline]
+fn vfp_vmov_r_s(rt: u32, sn: u32) -> u32 {
+    let vn = sn >> 1;
+    let n = sn & 1;
+    (COND_AL << 28) | 0x0E10_0A10 | (vn << 16) | ((rt & 0xF) << 12) | (n << 7)
+}
+
+// Thumb-1 helpers (16-bit)
+#[inline]
+fn t_push_r4_lr() -> u16 {
+    0xB510
+}
+#[inline]
+fn t_pop_r4_pc() -> u16 {
+    0xBD10
+}
+#[inline]
+fn t_movs_imm(rd: u16, imm8: u16) -> u16 {
+    0x2000 | (rd << 8) | (imm8 & 0xFF)
+}
+#[inline]
+fn t_adds_imm(rd: u16, imm8: u16) -> u16 {
+    0x3000 | (rd << 8) | (imm8 & 0xFF)
+}
+#[inline]
+fn t_subs_imm(rd: u16, imm8: u16) -> u16 {
+    0x3800 | (rd << 8) | (imm8 & 0xFF)
+}
+#[inline]
+fn t_cmp_imm(rn: u16, imm8: u16) -> u16 {
+    0x2800 | (rn << 8) | (imm8 & 0xFF)
+}
+#[inline]
+fn t_lsls_imm(rd: u16, rm: u16, imm5: u16) -> u16 {
+    ((imm5 & 31) << 6) | (rm << 3) | rd
+}
+#[inline]
+fn t_lsrs_imm(rd: u16, rm: u16, imm5: u16) -> u16 {
+    0x0800 | ((imm5 & 31) << 6) | (rm << 3) | rd
+}
+#[inline]
+fn t_adds_reg(rd: u16, rn: u16, rm: u16) -> u16 {
+    0x1800 | (rm << 6) | (rn << 3) | rd
+}
+#[inline]
+fn t_eors(rd: u16, rm: u16) -> u16 {
+    0x4040 | (rm << 3) | rd
+}
+#[inline]
+fn t_bne(from_addr: u32, target_addr: u32) -> u16 {
+    let off = target_addr.wrapping_sub(from_addr.wrapping_add(4)) as i32;
+    0xD100 | (((off >> 1) as u16) & 0xFF)
+}
+#[inline]
+fn t_nop() -> u16 {
+    0x46C0
+}
+
+struct CodeBuilder {
+    base: u32,
+    bytes: Vec<u8>,
+}
+
+impl CodeBuilder {
+    fn new(base: u32, cap: usize) -> Self {
+        Self {
+            base,
+            bytes: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn here(&self) -> u32 {
+        self.base.wrapping_add(self.bytes.len() as u32)
+    }
+
+    #[inline]
+    fn emit32(&mut self, word: u32) {
+        self.bytes.extend_from_slice(&word.to_le_bytes());
+    }
+
+    #[inline]
+    fn emit16(&mut self, half: u16) {
+        self.bytes.extend_from_slice(&half.to_le_bytes());
+    }
+
+    #[inline]
+    fn align4(&mut self) {
+        if self.bytes.len() & 2 != 0 {
+            self.emit16(t_nop());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic multi-function ARM32 + Thumb-1 + VFPv2 corpus generator
+// ---------------------------------------------------------------------------
+
+fn generate_synthetic_corpus(base: u32, target_bytes: usize) -> Program {
+    let target_bytes = (target_bytes + 3) & !3;
+    let mut b = CodeBuilder::new(base, target_bytes + 256);
+    let mut seeds = Vec::with_capacity(target_bytes / 64);
+    let mut arm_fn_addrs = Vec::with_capacity(target_bytes / 64);
+    let mut idx: u32 = 0;
+
+    while b.bytes.len() + 128 <= target_bytes {
+        b.align4();
+        let fn_addr = b.here();
+        let src = if idx == 0 {
+            SeedSource::Entry
+        } else {
+            SeedSource::Hint
+        };
+        match idx % 6 {
+            0 => {
+                // ARM32 ALU loop + literal pool
+                seeds.push((fn_addr, src));
+                arm_fn_addrs.push(fn_addr);
+                let lit_off_pos = b.bytes.len();
+                let lit_pc = b.here();
+                b.emit32(0); // patched below
+                b.emit32(arm_mov_imm(COND_AL, 2, (idx & 0xFF) | 1));
+                b.emit32(arm_mov_reg(COND_AL, 3, 0));
+                let loop_addr = b.here();
+                b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 3, 3, 3, 1, 7 + (idx % 9)));
+                b.emit32(arm_mul(COND_AL, 12, 3, 1));
+                b.emit32(arm_add_reg(COND_AL, 3, 12, 2));
+                b.emit32(arm_sub_imm(COND_AL, true, 2, 2, 1));
+                b.emit32(arm_branch(COND_NE, false, b.here(), loop_addr));
+                b.emit32(arm_mov_reg(COND_AL, 0, 3));
+                b.emit32(arm_bx(COND_AL, LR));
+                let lit_addr = b.here();
+                b.emit32(0x0100_0193u32.wrapping_add(idx.wrapping_mul(0x101)));
+                let ldr = arm_ldr_pc_lit(1, lit_pc, lit_addr);
+                b.bytes[lit_off_pos..lit_off_pos + 4].copy_from_slice(&ldr.to_le_bytes());
+            }
+            1 => {
+                // ARM32 conditional diamond + memory loads/stores + push/pop
+                seeds.push((fn_addr, src));
+                arm_fn_addrs.push(fn_addr);
+                b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << LR)));
+                b.emit32(arm_ldr_imm(COND_AL, 4, 0, 0));
+                b.emit32(arm_cmp_imm(COND_AL, 4, idx & 0x7F));
+                let beq_pos = b.bytes.len();
+                let beq_addr = b.here();
+                b.emit32(0); // patched
+                b.emit32(arm_ldr_imm(COND_AL, 5, 0, 4));
+                b.emit32(arm_add_reg(COND_AL, 4, 4, 5));
+                b.emit32(arm_str_imm(COND_AL, 4, 0, 8));
+                let b_end_pos = b.bytes.len();
+                let b_end_addr = b.here();
+                b.emit32(0);
+                let else_addr = b.here();
+                b.emit32(arm_sub_imm(COND_AL, false, 4, 4, (idx & 0x3F) + 1));
+                b.emit32(arm_eor_reg(COND_AL, 4, 4, 1));
+                b.emit32(arm_str_imm(COND_AL, 4, 0, 12));
+                let end_addr = b.here();
+                b.emit32(arm_mov_reg(COND_AL, 0, 4));
+                b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << PC)));
+                let beq = arm_branch(COND_EQ, false, beq_addr, else_addr);
+                let b_end = arm_branch(COND_AL, false, b_end_addr, end_addr);
+                b.bytes[beq_pos..beq_pos + 4].copy_from_slice(&beq.to_le_bytes());
+                b.bytes[b_end_pos..b_end_pos + 4].copy_from_slice(&b_end.to_le_bytes());
+            }
+            2 => {
+                // ARM32 direct BL caller (calls two recent ARM functions)
+                seeds.push((fn_addr, src));
+                arm_fn_addrs.push(fn_addr);
+                b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << LR)));
+                b.emit32(arm_mov_reg(COND_AL, 4, 0));
+                if arm_fn_addrs.len() >= 3 {
+                    let t1 = arm_fn_addrs[arm_fn_addrs.len() - 2];
+                    let t2 = arm_fn_addrs[arm_fn_addrs.len() - 3];
+                    b.emit32(arm_branch(COND_AL, true, b.here(), t1));
+                    b.emit32(arm_mov_reg(COND_AL, 5, 0));
+                    b.emit32(arm_mov_reg(COND_AL, 0, 4));
+                    b.emit32(arm_branch(COND_AL, true, b.here(), t2));
+                    b.emit32(arm_eor_reg(COND_AL, 0, 0, 5));
+                } else {
+                    b.emit32(arm_add_imm(COND_AL, false, 0, 4, 17));
+                }
+                b.emit32(arm_add_imm(COND_AL, false, 0, 0, idx & 0xFF));
+                b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << PC)));
+            }
+            3 => {
+                // ARM32 VFPv2 scalar ops
+                seeds.push((fn_addr, src));
+                arm_fn_addrs.push(fn_addr);
+                b.emit32(vfp_vldr_s(0, 0, 0));
+                b.emit32(vfp_vldr_s(1, 0, 4));
+                b.emit32(vfp_vldr_s(2, 0, 8));
+                b.emit32(vfp_vldr_s(3, 0, 12));
+                b.emit32(vfp_vmul_s(4, 0, 1));
+                b.emit32(vfp_vmla_s(4, 2, 3));
+                b.emit32(vfp_vadd_s(5, 4, 0));
+                b.emit32(vfp_vsub_s(6, 5, 1));
+                b.emit32(vfp_vstr_s(6, 0, 16));
+                b.emit32(vfp_vmov_r_s(0, 6));
+                b.emit32(arm_bx(COND_AL, LR));
+            }
+            4 => {
+                // Thumb-1 helper function (seed flagged with bit 0 = 1)
+                seeds.push((fn_addr | 1, src));
+                b.emit16(t_push_r4_lr());
+                b.emit16(t_movs_imm(4, ((idx & 0x1F) + 4) as u16));
+                b.emit16(t_movs_imm(1, (idx & 0x7F) as u16));
+                let loop_addr = b.here();
+                b.emit16(t_lsls_imm(2, 0, 3));
+                b.emit16(t_lsrs_imm(3, 0, 5));
+                b.emit16(t_eors(2, 3));
+                b.emit16(t_adds_reg(0, 0, 2));
+                b.emit16(t_eors(0, 1));
+                b.emit16(t_adds_imm(1, 7));
+                b.emit16(t_subs_imm(4, 1));
+                b.emit16(t_cmp_imm(4, 0));
+                b.emit16(t_bne(b.here(), loop_addr));
+                b.emit16(t_pop_r4_pc());
+                b.align4();
+            }
+            _ => {
+                // ARM32 stack-frame + conditional ALU + field updates
+                seeds.push((fn_addr, src));
+                arm_fn_addrs.push(fn_addr);
+                b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << LR)));
+                b.emit32(arm_sub_imm(COND_AL, false, SP, SP, 16));
+                b.emit32(arm_str_imm(COND_AL, 0, SP, 0));
+                b.emit32(arm_str_imm(COND_AL, 1, SP, 4));
+                b.emit32(arm_ldr_imm(COND_AL, 4, SP, 0));
+                b.emit32(arm_ldr_imm(COND_AL, 5, SP, 4));
+                b.emit32(arm_dp_reg(COND_AL, OP_ADD, false, 6, 4, 5, 0, 2));
+                b.emit32(arm_cmp_imm(COND_AL, 6, idx & 0xFF));
+                b.emit32(arm_add_imm(COND_GT, false, 6, 6, 13));
+                b.emit32(arm_sub_imm(COND_LE, false, 6, 6, 7));
+                b.emit32(arm_orr_reg(COND_AL, 7, 6, 4));
+                b.emit32(arm_str_imm(COND_AL, 7, SP, 8));
+                b.emit32(arm_ldr_imm(COND_AL, 0, SP, 8));
+                b.emit32(arm_add_imm(COND_AL, false, SP, SP, 16));
+                b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << PC)));
+            }
+        }
+        idx += 1;
+    }
+
+    while b.bytes.len() < target_bytes {
+        b.emit32(arm_bx(COND_AL, LR));
+    }
+
+    Program::new(Segment::new(base, b.bytes), seeds)
+}
+
+// ---------------------------------------------------------------------------
+// `--compare-cc`: compiler detection, temp dir guard, compile-time & exec benchmarks
+// ---------------------------------------------------------------------------
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create(prefix: &str) -> Result<Self, String> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("{prefix}_{pid}_{id}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create temp dir '{}': {e}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "failed to create unique temp dir with prefix '{prefix}' after 1024 attempts"
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compiler_available(name: &str) -> bool {
+    Command::new(name)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn detect_compilers(preferred: Option<&str>) -> Result<(String, Option<String>), String> {
+    if let Some(p) = preferred {
+        if !compiler_available(p) {
+            return Err(format!("requested C compiler '{p}' was not found on PATH"));
+        }
+        let other_name = if p == "gcc" { "clang" } else { "gcc" };
+        let other = compiler_available(other_name).then(|| other_name.to_owned());
+        return Ok((p.to_owned(), other));
+    }
+    let has_gcc = compiler_available("gcc");
+    let has_clang = compiler_available("clang");
+    match (has_gcc, has_clang) {
+        (true, true) => Ok(("gcc".to_owned(), Some("clang".to_owned()))),
+        (true, false) => Ok(("gcc".to_owned(), None)),
+        (false, true) => Ok(("clang".to_owned(), None)),
+        (false, false) => Err("neither 'gcc' nor 'clang' was found on PATH".to_owned()),
+    }
+}
+
+fn shared_lib_ext() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "dylib"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "dll"
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        "so"
+    }
+}
+
+fn invoke_cc_shared(cc: &str, opt: &str, src: &Path, out: &Path, extra: &[&str]) -> Result<f64, String> {
+    let mut cmd = Command::new(cc);
+    cmd.arg(opt);
+    cmd.arg("-shared");
+    #[cfg(unix)]
+    cmd.arg("-fPIC");
+    for arg in extra {
+        cmd.arg(arg);
+    }
+    cmd.arg(src).arg("-o").arg(out);
+
+    let t0 = Instant::now();
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to execute '{cc}': {e}"))?;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if !status.success() {
+        return Err(format!("'{cc} {opt}' failed with status {status}"));
+    }
+    Ok(ms)
+}
+
+fn run_compare_cc(
+    targets: &[HostArch],
+    threads: Option<usize>,
+    cc_override: Option<&str>,
+    cc_funcs: usize,
+) -> Result<(), String> {
+    let (primary_cc, secondary_cc) = detect_compilers(cc_override)?;
+    let tmp = TempDir::create("quench_cmp")?;
+
+    println!("Compiler Comparison ({cc_funcs} functions, primary C compiler: {primary_cc})");
+    println!("--------------------------------------------------------------------");
+
+    // 1. Compile-time comparison (identical workload shape: N ARM32 functions vs N recomp-to-C functions)
+    let (arm_prog, c_source) = generate_compare_cc_workload(DEFAULT_BASE, cc_funcs);
+    let text_hash = arm_prog.text.hash();
+    let c_path = tmp.path().join("compile_bench.c");
+    fs::write(&c_path, c_source)
+        .map_err(|e| format!("failed to write '{}': {e}", c_path.display()))?;
+
+    let mut quench_rows: Vec<(String, f64, usize)> = Vec::new();
+    for &host_arch in targets {
+        let options = CompileOptions {
+            target: host_arch,
+            fold_text_literals: true,
+            emit_vfp_vectors: true,
+            threads,
+        };
+        let t0 = Instant::now();
+        let img = compile_program(0, text_hash, &arm_prog, &[], options, |_, _| {});
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        quench_rows.push((format!("quench ({host_arch})"), ms, img.code.len()));
+    }
+
+    let ext = shared_lib_ext();
+    let so_o0 = tmp.path().join(format!("{primary_cc}_O0.{ext}"));
+    let so_o2 = tmp.path().join(format!("{primary_cc}_O2.{ext}"));
+    let cc_o0_ms = invoke_cc_shared(&primary_cc, "-O0", &c_path, &so_o0, &[])?;
+    let cc_o0_size = fs::metadata(&so_o0).map(|m| m.len() as usize).unwrap_or(0);
+    let cc_o2_ms = invoke_cc_shared(&primary_cc, "-O2", &c_path, &so_o2, &[])?;
+    let cc_o2_size = fs::metadata(&so_o2).map(|m| m.len() as usize).unwrap_or(0);
+
+    let mut other_row = None;
+    if let Some(ref other) = secondary_cc {
+        let so_other = tmp.path().join(format!("{other}_O2.{ext}"));
+        let ms = invoke_cc_shared(other, "-O2", &c_path, &so_other, &[])?;
+        let size = fs::metadata(&so_other).map(|m| m.len() as usize).unwrap_or(0);
+        other_row = Some((format!("{other} -O2"), ms, size));
+    }
+
+    println!();
+    println!("### Compile Time ({cc_funcs} ARM32 / recomp-to-C functions)");
+    println!();
+    println!(
+        "| Compiler | Time (ms) | Funcs/sec | Output (KiB) | vs {primary_cc} -O0 | vs {primary_cc} -O2 |"
+    );
+    println!(
+        "|----------|----------:|----------:|-------------:|-----------:|-----------:|"
+    );
+    for (label, ms, bytes) in &quench_rows {
+        let fps = cc_funcs as f64 / (ms / 1000.0).max(1e-9);
+        let sp0 = cc_o0_ms / ms.max(1e-9);
+        let sp2 = cc_o2_ms / ms.max(1e-9);
+        println!(
+            "| {label:<18} | {ms:>9.2} | {fps:>9.0} | {:>12.1} | {sp0:>9.1}x | {sp2:>9.1}x |",
+            *bytes as f64 / 1024.0
+        );
+    }
+    let fps0 = cc_funcs as f64 / (cc_o0_ms / 1000.0).max(1e-9);
+    println!(
+        "| {:<18} | {cc_o0_ms:>9.2} | {fps0:>9.0} | {:>12.1} | {:>10} | {:>10} |",
+        format!("{primary_cc} -O0"),
+        cc_o0_size as f64 / 1024.0,
+        "1.0x",
+        format!("{:.2}x", cc_o2_ms / cc_o0_ms.max(1e-9)),
+    );
+    let fps2 = cc_funcs as f64 / (cc_o2_ms / 1000.0).max(1e-9);
+    println!(
+        "| {:<18} | {cc_o2_ms:>9.2} | {fps2:>9.0} | {:>12.1} | {:>10} | {:>10} |",
+        format!("{primary_cc} -O2"),
+        cc_o2_size as f64 / 1024.0,
+        format!("{:.2}x", cc_o0_ms / cc_o2_ms.max(1e-9)),
+        "1.0x",
+    );
+    if let Some((label, ms, bytes)) = other_row {
+        let fps = cc_funcs as f64 / (ms / 1000.0).max(1e-9);
+        println!(
+            "| {label:<18} | {ms:>9.2} | {fps:>9.0} | {:>12.1} | {:>9.2}x | {:>9.2}x |",
+            bytes as f64 / 1024.0,
+            cc_o0_ms / ms.max(1e-9),
+            cc_o2_ms / ms.max(1e-9),
+        );
+    }
+    println!();
+    println!(
+        "Note: Quench compiles in-memory directly to machine code; {primary_cc} timings include driver, assembler, linker, and `-shared` disk I/O."
+    );
+
+    // 2. Execution-speed comparison (native host only, Unix dlopen)
+    println!();
+    run_exec_compare(tmp.path(), &primary_cc, threads)
+}
+
+fn generate_compare_cc_workload(base: u32, count: usize) -> (Program, String) {
+    let mut b = CodeBuilder::new(base, count * 96);
+    let mut seeds = Vec::with_capacity(count);
+    let mut addrs = Vec::with_capacity(count);
+
+    let mut c = String::with_capacity(count * 512 + 2048);
+    c.push_str(
+        r#"#include <stdint.h>
+#include <stddef.h>
+
+typedef struct Arm32Context Arm32Context;
+typedef struct Arm32Host {
+    uint8_t  (*read8)(Arm32Context*, uint32_t);
+    uint16_t (*read16)(Arm32Context*, uint32_t);
+    uint32_t (*read32)(Arm32Context*, uint32_t);
+    void     (*write8)(Arm32Context*, uint32_t, uint8_t);
+    void     (*write16)(Arm32Context*, uint32_t, uint16_t);
+    void     (*write32)(Arm32Context*, uint32_t, uint32_t);
+    void     (*interpret)(Arm32Context*, uint32_t, uint32_t);
+    void*    (*lookup)(Arm32Context*, uint32_t);
+} Arm32Host;
+
+struct Arm32Context {
+    uint32_t r[16];
+    uint8_t n, z, c, v, q, thumb, ge, exclusive;
+    int32_t budget;
+    uint32_t exit, svc, depth, exclusive_address, tls;
+    uint8_t * const *read_pages;
+    uint8_t * const *write_pages;
+    uint32_t *vfp;
+    uint32_t *fpscr;
+    const Arm32Host *host;
+    void *user;
+};
+
+static inline uint32_t mem_read32(Arm32Context *ctx, uint32_t addr) {
+    uint8_t *p = ctx->read_pages[addr >> 12];
+    uint32_t off = addr & 0xFFFu;
+    if (p && off <= 0xFFCu) {
+        uint32_t v;
+        __builtin_memcpy(&v, p + off, 4);
+        return v;
+    }
+    return ctx->host->read32(ctx, addr);
+}
+
+static inline void mem_write32(Arm32Context *ctx, uint32_t addr, uint32_t val) {
+    uint8_t *p = ctx->write_pages[addr >> 12];
+    uint32_t off = addr & 0xFFFu;
+    if (p && off <= 0xFFCu) {
+        __builtin_memcpy(p + off, &val, 4);
+    } else {
+        ctx->host->write32(ctx, addr, val);
+    }
+}
+
+"#,
+    );
+
+    for i in 0..count {
+        let idx = i as u32;
+        let k = 0x0100_0193u32.wrapping_add(idx.wrapping_mul(0x0010_0001));
+        let shift = (idx % 13) + 1;
+        let threshold = (idx & 0x3F) + 3;
+        let iters = (idx & 7) + 4;
+        let has_callee = i >= 1 && i % 4 == 3;
+        let callee_idx = i.saturating_sub(1);
+
+        // ARM32 function
+        let fn_addr = b.here();
+        seeds.push((fn_addr, if i == 0 { SeedSource::Entry } else { SeedSource::Hint }));
+        addrs.push(fn_addr);
+
+        let lit_off_pos = b.bytes.len();
+        let lit_pc = b.here();
+        b.emit32(0); // patched: LDR r2, [pc, #lit]
+        b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << LR)));
+        b.emit32(arm_mov_reg(COND_AL, 4, 0));
+        b.emit32(arm_mov_reg(COND_AL, 5, 1));
+        b.emit32(arm_mov_imm(COND_AL, 6, iters));
+        let loop_addr = b.here();
+        b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 4, 4, 4, 1, shift));
+        b.emit32(arm_mul(COND_AL, 12, 4, 2));
+        b.emit32(arm_add_reg(COND_AL, 4, 12, 5));
+        b.emit32(arm_cmp_imm(COND_AL, 6, threshold));
+        b.emit32(arm_add_imm(COND_GT, false, 4, 4, 11));
+        b.emit32(arm_sub_imm(COND_LE, false, 4, 4, 5));
+        b.emit32(arm_str_imm(COND_AL, 4, SP, -4));
+        b.emit32(arm_ldr_imm(COND_AL, 5, SP, -4));
+        b.emit32(arm_sub_imm(COND_AL, true, 6, 6, 1));
+        b.emit32(arm_branch(COND_NE, false, b.here(), loop_addr));
+        if has_callee {
+            b.emit32(arm_mov_reg(COND_AL, 0, 4));
+            b.emit32(arm_mov_reg(COND_AL, 1, 5));
+            b.emit32(arm_branch(COND_AL, true, b.here(), addrs[callee_idx]));
+            b.emit32(arm_eor_reg(COND_AL, 4, 4, 0));
+        }
+        b.emit32(arm_mov_reg(COND_AL, 0, 4));
+        b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << PC)));
+        let lit_addr = b.here();
+        b.emit32(k);
+        let ldr = arm_ldr_pc_lit(2, lit_pc, lit_addr);
+        b.bytes[lit_off_pos..lit_off_pos + 4].copy_from_slice(&ldr.to_le_bytes());
+
+        // Matching recomp-to-C function
+        let callee_block = if has_callee {
+            format!(
+                "    ctx->r[0] = r4; ctx->r[1] = r5; ctx->depth++;\n    if (ctx->depth <= 2048u) {{ fn_{callee_idx}(ctx); r4 ^= ctx->r[0]; }}\n    ctx->depth--;\n"
+            )
+        } else {
+            String::new()
+        };
+        c.push_str(&format!(
+            "__attribute__((noinline)) void fn_{i}(Arm32Context *ctx) {{\n\
+             \x20   uint32_t r2 = 0x{k:08X}u;\n\
+             \x20   uint32_t r4 = ctx->r[0], r5 = ctx->r[1], r6 = {iters}u;\n\
+             \x20   uint32_t sp = ctx->r[13];\n\
+             \x20   do {{\n\
+             \x20       r4 ^= (r4 >> {shift}u);\n\
+             \x20       r4 = (r4 * r2) + r5;\n\
+             \x20       if ((int32_t)r6 > (int32_t){threshold}u) r4 += 11u; else r4 -= 5u;\n\
+             \x20       mem_write32(ctx, sp - 4u, r4);\n\
+             \x20       r5 = mem_read32(ctx, sp - 4u);\n\
+             \x20       r6--;\n\
+             \x20   }} while (r6 != 0u);\n\
+             {callee_block}\
+             \x20   ctx->r[0] = r4;\n\
+             }}\n\n"
+        ));
+    }
+
+    c.push_str("typedef void (*bench_fn_t)(Arm32Context*);\n");
+    c.push_str(&format!(
+        "const bench_fn_t quench_bench_table[{count}] = {{\n"
+    ));
+    for i in 0..count {
+        c.push_str(&format!("    fn_{i},\n"));
+    }
+    c.push_str("};\n");
+
+    (Program::new(Segment::new(base, b.bytes), seeds), c)
+}
+
+// ---------------------------------------------------------------------------
+// Kernel execution benchmark (Native C -O2/-O3 vs Recomp-to-C -O2 vs Quench)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn exec_bench_c_source() -> &'static str {
+    r#"#include <stdint.h>
+#include <stddef.h>
+
+typedef struct Arm32Context Arm32Context;
+typedef struct Arm32Host {
+    uint8_t  (*read8)(Arm32Context*, uint32_t);
+    uint16_t (*read16)(Arm32Context*, uint32_t);
+    uint32_t (*read32)(Arm32Context*, uint32_t);
+    void     (*write8)(Arm32Context*, uint32_t, uint8_t);
+    void     (*write16)(Arm32Context*, uint32_t, uint16_t);
+    void     (*write32)(Arm32Context*, uint32_t, uint32_t);
+    void     (*interpret)(Arm32Context*, uint32_t, uint32_t);
+    void*    (*lookup)(Arm32Context*, uint32_t);
+} Arm32Host;
+
+struct Arm32Context {
+    uint32_t r[16];
+    uint8_t n, z, c, v, q, thumb, ge, exclusive;
+    int32_t budget;
+    uint32_t exit, svc, depth, exclusive_address, tls;
+    uint8_t * const *read_pages;
+    uint8_t * const *write_pages;
+    uint32_t *vfp;
+    uint32_t *fpscr;
+    const Arm32Host *host;
+    void *user;
+};
+
+static inline uint32_t mem_read32(Arm32Context *ctx, uint32_t addr) {
+    uint8_t *p = ctx->read_pages[addr >> 12];
+    uint32_t off = addr & 0xFFFu;
+    if (p && off <= 0xFFCu) {
+        uint32_t v;
+        __builtin_memcpy(&v, p + off, 4);
+        return v;
+    }
+    return ctx->host->read32(ctx, addr);
+}
+
+static inline void mem_write32(Arm32Context *ctx, uint32_t addr, uint32_t val) {
+    uint8_t *p = ctx->write_pages[addr >> 12];
+    uint32_t off = addr & 0xFFFu;
+    if (p && off <= 0xFFCu) {
+        __builtin_memcpy(p + off, &val, 4);
+    } else {
+        ctx->host->write32(ctx, addr, val);
+    }
+}
+
+static inline float bits_to_f32(uint32_t u) {
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline uint32_t f32_to_bits(float f) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, 4);
+    return u;
+}
+
+/* ---- Native C kernels ---- */
+
+__attribute__((noinline))
+uint32_t native_alu_mix(uint32_t iters, uint32_t seed) {
+    uint32_t h = seed;
+    const uint32_t prime = 0x01000193u;
+    for (uint32_t i = iters; i != 0u; i--) {
+        h ^= h >> 13;
+        h *= prime;
+        h += (h << 5) ^ i;
+    }
+    return h;
+}
+
+__attribute__((noinline))
+uint32_t native_fib(uint32_t n) {
+    if (n <= 1u) return n;
+    return native_fib(n - 1u) + native_fib(n - 2u);
+}
+
+__attribute__((noinline))
+uint32_t native_mem_sum(const uint32_t *ptr, uint32_t words, uint32_t reps) {
+    uint32_t sum = 0u;
+    for (uint32_t r = 0u; r < reps; r++) {
+        for (uint32_t i = 0u; i < words; i++) {
+            sum += ptr[i];
+        }
+    }
+    return sum;
+}
+
+__attribute__((noinline))
+uint32_t native_matvec(const float *m, const float *v_in, uint32_t reps) {
+    float v0 = v_in[0], v1 = v_in[1], v2 = v_in[2], v3 = v_in[3];
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint32_t r = 0u; r < reps; r++) {
+        float o0 = ((m[0] * v0) + (m[1] * v1)) + (m[2] * v2) + (m[3] * v3);
+        float o1 = ((m[4] * v0) + (m[5] * v1)) + (m[6] * v2) + (m[7] * v3);
+        float o2 = ((m[8] * v0) + (m[9] * v1)) + (m[10] * v2) + (m[11] * v3);
+        float o3 = ((m[12] * v0) + (m[13] * v1)) + (m[14] * v2) + (m[15] * v3);
+        v0 = o0; v1 = o1; v2 = o2; v3 = o3;
+        a0 += o0; a1 += o1; a2 += o2; a3 += o3;
+    }
+    return f32_to_bits(a0) ^ f32_to_bits(a1) ^ f32_to_bits(a2) ^ f32_to_bits(a3);
+}
+
+/* ---- 3dsrecomp-style Recomp-to-C kernels ---- */
+
+__attribute__((noinline))
+void recomp_alu_mix(Arm32Context *ctx) {
+    uint32_t r0 = ctx->r[0];
+    uint32_t r3 = ctx->r[1];
+    uint32_t r2 = 0x01000193u;
+    while (r0 != 0u) {
+        r3 ^= r3 >> 13;
+        uint32_t r1 = r3 * r2;
+        r3 = r1 + (r0 ^ (r1 << 5));
+        r0--;
+    }
+    ctx->r[0] = r3;
+}
+
+__attribute__((noinline))
+void recomp_fib(Arm32Context *ctx) {
+    if (ctx->r[0] <= 1u) return;
+    uint32_t sp = ctx->r[13] - 16u;
+    mem_write32(ctx, sp + 0u, ctx->r[4]);
+    mem_write32(ctx, sp + 4u, ctx->r[5]);
+    mem_write32(ctx, sp + 8u, ctx->r[6]);
+    mem_write32(ctx, sp + 12u, ctx->r[14]);
+    ctx->r[13] = sp;
+    ctx->r[4] = ctx->r[0];
+    ctx->r[0] = ctx->r[4] - 1u;
+    ctx->depth++;
+    if (ctx->depth <= 2048u) recomp_fib(ctx);
+    ctx->depth--;
+    ctx->r[5] = ctx->r[0];
+    ctx->r[0] = ctx->r[4] - 2u;
+    ctx->depth++;
+    if (ctx->depth <= 2048u) recomp_fib(ctx);
+    ctx->depth--;
+    ctx->r[0] = ctx->r[5] + ctx->r[0];
+    sp = ctx->r[13];
+    ctx->r[4] = mem_read32(ctx, sp + 0u);
+    ctx->r[5] = mem_read32(ctx, sp + 4u);
+    ctx->r[6] = mem_read32(ctx, sp + 8u);
+    ctx->r[14] = mem_read32(ctx, sp + 12u);
+    ctx->r[13] = sp + 16u;
+}
+
+__attribute__((noinline))
+void recomp_mem_sum(Arm32Context *ctx) {
+    uint32_t base = ctx->r[0];
+    uint32_t words = ctx->r[1];
+    uint32_t reps = ctx->r[2];
+    uint32_t sum = 0u;
+    for (uint32_t r = 0u; r < reps; r++) {
+        uint32_t addr = base;
+        for (uint32_t i = 0u; i < words; i++) {
+            sum += mem_read32(ctx, addr);
+            addr += 4u;
+        }
+    }
+    ctx->r[0] = sum;
+}
+
+__attribute__((noinline))
+void recomp_matvec(Arm32Context *ctx) {
+    uint32_t mat_addr = ctx->r[0];
+    uint32_t vec_addr = ctx->r[1];
+    uint32_t reps = ctx->r[2];
+    for (uint32_t i = 0u; i < 16u; i++) {
+        ctx->vfp[i] = mem_read32(ctx, mat_addr + i * 4u);
+    }
+    for (uint32_t i = 0u; i < 4u; i++) {
+        ctx->vfp[16u + i] = mem_read32(ctx, vec_addr + i * 4u);
+        ctx->vfp[20u + i] = mem_read32(ctx, vec_addr + 16u + i * 4u);
+    }
+    for (uint32_t r = 0u; r < reps; r++) {
+        float v0 = bits_to_f32(ctx->vfp[16]);
+        float v1 = bits_to_f32(ctx->vfp[17]);
+        float v2 = bits_to_f32(ctx->vfp[18]);
+        float v3 = bits_to_f32(ctx->vfp[19]);
+        float o0 = ((bits_to_f32(ctx->vfp[0]) * v0) + (bits_to_f32(ctx->vfp[1]) * v1))
+                 + (bits_to_f32(ctx->vfp[2]) * v2) + (bits_to_f32(ctx->vfp[3]) * v3);
+        float o1 = ((bits_to_f32(ctx->vfp[4]) * v0) + (bits_to_f32(ctx->vfp[5]) * v1))
+                 + (bits_to_f32(ctx->vfp[6]) * v2) + (bits_to_f32(ctx->vfp[7]) * v3);
+        float o2 = ((bits_to_f32(ctx->vfp[8]) * v0) + (bits_to_f32(ctx->vfp[9]) * v1))
+                 + (bits_to_f32(ctx->vfp[10]) * v2) + (bits_to_f32(ctx->vfp[11]) * v3);
+        float o3 = ((bits_to_f32(ctx->vfp[12]) * v0) + (bits_to_f32(ctx->vfp[13]) * v1))
+                 + (bits_to_f32(ctx->vfp[14]) * v2) + (bits_to_f32(ctx->vfp[15]) * v3);
+        ctx->vfp[16] = f32_to_bits(o0);
+        ctx->vfp[17] = f32_to_bits(o1);
+        ctx->vfp[18] = f32_to_bits(o2);
+        ctx->vfp[19] = f32_to_bits(o3);
+        ctx->vfp[20] = f32_to_bits(bits_to_f32(ctx->vfp[20]) + o0);
+        ctx->vfp[21] = f32_to_bits(bits_to_f32(ctx->vfp[21]) + o1);
+        ctx->vfp[22] = f32_to_bits(bits_to_f32(ctx->vfp[22]) + o2);
+        ctx->vfp[23] = f32_to_bits(bits_to_f32(ctx->vfp[23]) + o3);
+    }
+    ctx->r[0] = ctx->vfp[20] ^ ctx->vfp[21] ^ ctx->vfp[22] ^ ctx->vfp[23];
+}
+"#
+}
+
+#[cfg(unix)]
+/// Builds the 4 real hand-assembled ARMv6K + VFPv2 benchmark kernels.
+/// Returns `(program, [alu_addr, fib_addr, mem_addr, matvec_addr])`.
+fn build_exec_bench_arm32(base: u32) -> (Program, [u32; 4]) {
+    let mut b = CodeBuilder::new(base, 512);
+    let mut seeds = Vec::with_capacity(4);
+
+    // 1. ALU / FNV-style mix loop: r0 = iters, r1 = seed -> r0
+    let alu_addr = b.here();
+    seeds.push((alu_addr, SeedSource::Entry));
+    let lit_pos = b.bytes.len();
+    let lit_pc = b.here();
+    b.emit32(0); // LDR r2, [pc, #lit_prime]
+    b.emit32(arm_mov_reg(COND_AL, 3, 1)); // h = seed
+    b.emit32(arm_cmp_imm(COND_AL, 0, 0));
+    let alu_beq_pos = b.bytes.len();
+    let alu_beq_addr = b.here();
+    b.emit32(0); // BEQ done
+    let alu_loop = b.here();
+    b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 3, 3, 3, 1, 13)); // h ^= h >> 13
+    b.emit32(arm_mul(COND_AL, 1, 3, 2)); // r1 = h * prime
+    b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 3, 0, 1, 0, 5)); // r3 = i ^ (r1 << 5)
+    b.emit32(arm_add_reg(COND_AL, 3, 1, 3)); // h = r1 + r3
+    b.emit32(arm_sub_imm(COND_AL, true, 0, 0, 1)); // subs r0, r0, #1
+    b.emit32(arm_branch(COND_NE, false, b.here(), alu_loop));
+    let alu_done = b.here();
+    b.emit32(arm_mov_reg(COND_AL, 0, 3));
+    b.emit32(arm_bx(COND_AL, LR));
+    let alu_lit = b.here();
+    b.emit32(0x0100_0193);
+    let ldr_lit = arm_ldr_pc_lit(2, lit_pc, alu_lit);
+    let alu_beq = arm_branch(COND_EQ, false, alu_beq_addr, alu_done);
+    b.bytes[lit_pos..lit_pos + 4].copy_from_slice(&ldr_lit.to_le_bytes());
+    b.bytes[alu_beq_pos..alu_beq_pos + 4].copy_from_slice(&alu_beq.to_le_bytes());
+
+    // 2. Recursive Fibonacci: r0 = n -> r0
+    let fib_addr = b.here();
+    seeds.push((fib_addr, SeedSource::Hint));
+    b.emit32(arm_cmp_imm(COND_AL, 0, 1));
+    b.emit32(arm_bx(COND_LE, LR));
+    b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << LR)));
+    b.emit32(arm_mov_reg(COND_AL, 4, 0));
+    b.emit32(arm_sub_imm(COND_AL, false, 0, 4, 1));
+    b.emit32(arm_branch(COND_AL, true, b.here(), fib_addr));
+    b.emit32(arm_mov_reg(COND_AL, 5, 0));
+    b.emit32(arm_sub_imm(COND_AL, false, 0, 4, 2));
+    b.emit32(arm_branch(COND_AL, true, b.here(), fib_addr));
+    b.emit32(arm_add_reg(COND_AL, 0, 5, 0));
+    b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << PC)));
+
+    // 3. Page-table memory stride sum: r0 = base, r1 = words, r2 = reps -> r0
+    let mem_addr = b.here();
+    seeds.push((mem_addr, SeedSource::Hint));
+    b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << LR)));
+    b.emit32(arm_mov_imm(COND_AL, 3, 0)); // sum = 0
+    b.emit32(arm_cmp_imm(COND_AL, 1, 0));
+    let mem_w0_pos = b.bytes.len();
+    let mem_w0_addr = b.here();
+    b.emit32(0); // BEQ done
+    let mem_outer = b.here();
+    b.emit32(arm_cmp_imm(COND_AL, 2, 0));
+    let mem_r0_pos = b.bytes.len();
+    let mem_r0_addr = b.here();
+    b.emit32(0); // BEQ done
+    b.emit32(arm_mov_reg(COND_AL, 4, 0)); // ptr = base
+    b.emit32(arm_mov_reg(COND_AL, 5, 1)); // i = words
+    let mem_inner = b.here();
+    b.emit32(arm_ldr_post_inc(COND_AL, 6, 4, 4)); // ldr r6, [r4], #4
+    b.emit32(arm_add_reg(COND_AL, 3, 3, 6)); // sum += r6
+    b.emit32(arm_sub_imm(COND_AL, true, 5, 5, 1)); // subs r5, r5, #1
+    b.emit32(arm_branch(COND_NE, false, b.here(), mem_inner));
+    b.emit32(arm_sub_imm(COND_AL, false, 2, 2, 1)); // sub r2, r2, #1
+    b.emit32(arm_branch(COND_AL, false, b.here(), mem_outer));
+    let mem_done = b.here();
+    b.emit32(arm_mov_reg(COND_AL, 0, 3));
+    b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << PC)));
+    let mem_w0 = arm_branch(COND_EQ, false, mem_w0_addr, mem_done);
+    let mem_r0 = arm_branch(COND_EQ, false, mem_r0_addr, mem_done);
+    b.bytes[mem_w0_pos..mem_w0_pos + 4].copy_from_slice(&mem_w0.to_le_bytes());
+    b.bytes[mem_r0_pos..mem_r0_pos + 4].copy_from_slice(&mem_r0.to_le_bytes());
+
+    // 4. VFPv2 4x4 matrix-vector multiply loop (1x body, matching Native C & Recomp-to-C):
+    // r0 = mat_addr, r1 = vec_addr, r2 = reps -> r0
+    // Layout at vec_addr: v[0..4] followed by 4 zero floats at vec_addr + 16.
+    // s0..s15 = M, s16..s19 = v, s20..s23 = acc, s24..s27 = next v.
+    let matvec_addr = b.here();
+    seeds.push((matvec_addr, SeedSource::Hint));
+    b.emit32(vfp_vldmia_s(0, 0, 16));
+    b.emit32(vfp_vldmia_s(1, 16, 4));
+    b.emit32(vfp_vldr_s(20, 1, 16));
+    b.emit32(vfp_vldr_s(21, 1, 20));
+    b.emit32(vfp_vldr_s(22, 1, 24));
+    b.emit32(vfp_vldr_s(23, 1, 28));
+    b.emit32(arm_cmp_imm(COND_AL, 2, 0));
+    let mv_z0_pos = b.bytes.len();
+    let mv_z0_addr = b.here();
+    b.emit32(0); // BEQ done
+
+    let mv_loop = b.here();
+    for row in 0u32..4 {
+        let dst = 24 + row;
+        let m = row * 4;
+        b.emit32(vfp_vmul_s(dst, m, 16));
+        b.emit32(vfp_vmla_s(dst, m + 1, 17));
+        b.emit32(vfp_vmla_s(dst, m + 2, 18));
+        b.emit32(vfp_vmla_s(dst, m + 3, 19));
+    }
+    for row in 0u32..4 {
+        b.emit32(vfp_vadd_s(20 + row, 20 + row, 24 + row));
+    }
+    for row in 0u32..4 {
+        b.emit32(vfp_vmov_s(16 + row, 24 + row));
+    }
+    b.emit32(arm_sub_imm(COND_AL, true, 2, 2, 1));
+    b.emit32(arm_branch(COND_NE, false, b.here(), mv_loop));
+
+    let mv_done = b.here();
+    b.emit32(vfp_vmov_r_s(0, 20));
+    b.emit32(vfp_vmov_r_s(1, 21));
+    b.emit32(arm_eor_reg(COND_AL, 0, 0, 1));
+    b.emit32(vfp_vmov_r_s(1, 22));
+    b.emit32(arm_eor_reg(COND_AL, 0, 0, 1));
+    b.emit32(vfp_vmov_r_s(1, 23));
+    b.emit32(arm_eor_reg(COND_AL, 0, 0, 1));
+    b.emit32(arm_bx(COND_AL, LR));
+
+    let mv_z0 = arm_branch(COND_EQ, false, mv_z0_addr, mv_done);
+    b.bytes[mv_z0_pos..mv_z0_pos + 4].copy_from_slice(&mv_z0.to_le_bytes());
+
+    (
+        Program::new(Segment::new(base, b.bytes), seeds),
+        [alu_addr, fib_addr, mem_addr, matvec_addr],
+    )
+}
+
+#[cfg(unix)]
+unsafe extern "C" fn stub_read8(_: *mut Arm32Context, addr: u32) -> u8 {
+    panic!("unexpected slow read8 at 0x{addr:08X}");
+}
+#[cfg(unix)]
+unsafe extern "C" fn stub_read16(_: *mut Arm32Context, addr: u32) -> u16 {
+    panic!("unexpected slow read16 at 0x{addr:08X}");
+}
+#[cfg(unix)]
+unsafe extern "C" fn stub_read32(_: *mut Arm32Context, addr: u32) -> u32 {
+    panic!("unexpected slow read32 at 0x{addr:08X}");
+}
+#[cfg(unix)]
+unsafe extern "C" fn stub_write8(_: *mut Arm32Context, addr: u32, _: u8) {
+    panic!("unexpected slow write8 at 0x{addr:08X}");
+}
+#[cfg(unix)]
+unsafe extern "C" fn stub_write16(_: *mut Arm32Context, addr: u32, _: u16) {
+    panic!("unexpected slow write16 at 0x{addr:08X}");
+}
+#[cfg(unix)]
+unsafe extern "C" fn stub_write32(_: *mut Arm32Context, addr: u32, _: u32) {
+    panic!("unexpected slow write32 at 0x{addr:08X}");
+}
+#[cfg(unix)]
+unsafe extern "C" fn stub_interpret(_: *mut Arm32Context, addr: u32, op: u32) {
+    panic!("unexpected interpret fallback at 0x{addr:08X} opcode 0x{op:08X}");
+}
+#[cfg(unix)]
+unsafe extern "C" fn stub_lookup(_: *mut Arm32Context, _addr: u32) -> Option<quench::Arm32Code> {
+    None
+}
+
+#[cfg(unix)]
+static BENCH_HOST: Arm32Host = Arm32Host {
+    read8: stub_read8,
+    read16: stub_read16,
+    read32: stub_read32,
+    write8: stub_write8,
+    write16: stub_write16,
+    write32: stub_write32,
+    interpret: stub_interpret,
+    lookup: stub_lookup,
+};
+
+#[cfg(unix)]
+fn median_ms(mut samples: Vec<f64>) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+#[cfg(unix)]
+fn bench_fn<F: FnMut() -> u32>(mut f: F) -> (u32, f64) {
+    let mut last = 0u32;
+    for _ in 0..BENCH_WARMUP {
+        last = black_box(f());
+    }
+    let mut samples = Vec::with_capacity(BENCH_RUNS);
+    for _ in 0..BENCH_RUNS {
+        let t0 = Instant::now();
+        last = black_box(f());
+        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    (last, median_ms(samples))
+}
+
+#[cfg(unix)]
+struct DynLib(*mut std::ffi::c_void);
+
+#[cfg(unix)]
+impl DynLib {
+    fn open(path: &Path) -> Result<Self, String> {
+        use std::ffi::{CStr, CString};
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| format!("invalid NUL byte in path '{}'", path.display()))?;
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            let err_ptr = unsafe { libc::dlerror() };
+            let msg = if err_ptr.is_null() {
+                "unknown dlopen error".to_owned()
+            } else {
+                unsafe { CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Err(format!("dlopen('{}') failed: {msg}", path.display()));
+        }
+        Ok(Self(handle))
+    }
+
+    unsafe fn sym<T: Copy>(&self, name: &str) -> Result<T, String> {
+        use std::ffi::{CStr, CString};
+        assert_eq!(
+            std::mem::size_of::<T>(),
+            std::mem::size_of::<*mut std::ffi::c_void>()
+        );
+        let c_name = CString::new(name)
+            .map_err(|_| format!("invalid NUL byte in symbol '{name}'"))?;
+        // Clear stale error before dlsym.
+        unsafe { libc::dlerror() };
+        let ptr = unsafe { libc::dlsym(self.0, c_name.as_ptr()) };
+        if ptr.is_null() {
+            let err_ptr = unsafe { libc::dlerror() };
+            let msg = if err_ptr.is_null() {
+                "symbol not found".to_owned()
+            } else {
+                unsafe { CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            return Err(format!("dlsym('{name}') failed: {msg}"));
+        }
+        Ok(unsafe { std::mem::transmute_copy(&ptr) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DynLib {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { libc::dlclose(self.0) };
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_exec_compare(_tmp_dir: &Path, _cc: &str, _threads: Option<usize>) -> Result<(), String> {
+    println!("### Execution Speed Comparison");
+    println!();
+    println!("(skipped on non-Unix host; runtime .so loading uses dlopen)");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<(), String> {
+    let Some(native_arch) = HostArch::native() else {
+        println!("### Execution Speed Comparison");
+        println!();
+        println!("(skipped: unsupported native host architecture)");
+        return Ok(());
+    };
+
+    let c_path = tmp_dir.join("exec_bench.c");
+    fs::write(&c_path, exec_bench_c_source())
+        .map_err(|e| format!("failed to write '{}': {e}", c_path.display()))?;
+
+    let ext = shared_lib_ext();
+    let so_o2_path = tmp_dir.join(format!("exec_O2.{ext}"));
+    let so_o3_path = tmp_dir.join(format!("exec_O3.{ext}"));
+    // Disable FMA contraction so C matches ARM VFPv2 round-then-add bit-exactly on AArch64 too.
+    invoke_cc_shared(cc, "-O2", &c_path, &so_o2_path, &["-ffp-contract=off"])?;
+    invoke_cc_shared(cc, "-O3", &c_path, &so_o3_path, &["-ffp-contract=off"])?;
+
+    let lib_o2 = DynLib::open(&so_o2_path)?;
+    let lib_o3 = DynLib::open(&so_o3_path)?;
+
+    type AluFn = unsafe extern "C" fn(u32, u32) -> u32;
+    type FibFn = unsafe extern "C" fn(u32) -> u32;
+    type MemFn = unsafe extern "C" fn(*const u32, u32, u32) -> u32;
+    type MatFn = unsafe extern "C" fn(*const f32, *const f32, u32) -> u32;
+    type RecompFn = unsafe extern "C" fn(*mut Arm32Context);
+
+    let (o2_alu, o2_fib, o2_mem, o2_mat): (AluFn, FibFn, MemFn, MatFn) = unsafe {
+        (
+            lib_o2.sym("native_alu_mix")?,
+            lib_o2.sym("native_fib")?,
+            lib_o2.sym("native_mem_sum")?,
+            lib_o2.sym("native_matvec")?,
+        )
+    };
+    let (o3_alu, o3_fib, o3_mem, o3_mat): (AluFn, FibFn, MemFn, MatFn) = unsafe {
+        (
+            lib_o3.sym("native_alu_mix")?,
+            lib_o3.sym("native_fib")?,
+            lib_o3.sym("native_mem_sum")?,
+            lib_o3.sym("native_matvec")?,
+        )
+    };
+    let (rc_alu, rc_fib, rc_mem, rc_mat): (RecompFn, RecompFn, RecompFn, RecompFn) = unsafe {
+        (
+            lib_o2.sym("recomp_alu_mix")?,
+            lib_o2.sym("recomp_fib")?,
+            lib_o2.sym("recomp_mem_sum")?,
+            lib_o2.sym("recomp_matvec")?,
+        )
+    };
+
+    // Compile the 4 ARMv6K + VFPv2 kernels with Quench for the native host.
+    let (arm_prog, [addr_alu, addr_fib, addr_mem, addr_mat]) =
+        build_exec_bench_arm32(DEFAULT_BASE);
+    let options = CompileOptions {
+        target: native_arch,
+        fold_text_literals: true,
+        emit_vfp_vectors: true,
+        threads,
+    };
+    let image = compile_program(0, arm_prog.text.hash(), &arm_prog, &[], options, |_, _| {});
+    let module = image.into_loaded_exec()?;
+
+    // Prepare 4-byte-aligned guest RAM and populate data before deriving raw page pointers.
+    let mut ram_words = vec![0u32; RAM_SIZE / 4];
+    for (i, word) in ram_words.iter_mut().take(MEM_WORDS).enumerate() {
+        *word = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(17);
+    }
+
+    // Exact orthogonal 4x4 matrix (rows unit-norm, all entries nonzero) + non-dyadic input vector.
+    let matrix: [f32; 16] = [
+        0.5, 0.5, 0.5, -0.5, -0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.5, -0.5,
+    ];
+    let vec_in: [f32; 4] = [1.1, -0.3, 0.7, -0.9];
+    let mat_word_off = ((MAT_ADDR - RAM_BASE) / 4) as usize;
+    for (i, &f) in matrix.iter().enumerate() {
+        ram_words[mat_word_off + i] = f.to_bits();
+    }
+    let vec_word_off = ((VEC_ADDR - RAM_BASE) / 4) as usize;
+    for (i, &f) in vec_in.iter().enumerate() {
+        ram_words[vec_word_off + i] = f.to_bits();
+    }
+    let zero_word_off = ((ZERO_VEC_ADDR - RAM_BASE) / 4) as usize;
+    ram_words[zero_word_off..zero_word_off + 4].fill(0);
+
+    // Derive raw pointers once, keeping them valid for the entire benchmark scope.
+    let ram_bytes = ram_words.as_mut_ptr() as *mut u8;
+    let mut pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
+    let ram_page_base = (RAM_BASE >> 12) as usize;
+    for p in 0..(RAM_SIZE / 4096) {
+        pages[ram_page_base + p] = unsafe { ram_bytes.add(p * 4096) };
+    }
+
+    let mut vfp = [0u32; 32];
+    let mut fpscr = 0u32;
+    let make_ctx = |r0: u32, r1: u32, r2: u32, vfp_ptr: *mut u32, fpscr_ptr: *mut u32| -> Arm32Context {
+        let mut r = [0u32; 16];
+        r[0] = r0;
+        r[1] = r1;
+        r[2] = r2;
+        r[13] = STACK_TOP;
+        r[14] = 0;
+        Arm32Context {
+            r,
+            n: 0,
+            z: 0,
+            c: 0,
+            v: 0,
+            q: 0,
+            thumb: 0,
+            ge: 0,
+            exclusive: 0,
+            budget: i32::MAX,
+            exit: EXIT_NONE,
+            svc: 0,
+            depth: 0,
+            exclusive_address: 0,
+            tls: 0,
+            read_pages: pages.as_ptr(),
+            write_pages: pages.as_ptr(),
+            vfp: vfp_ptr,
+            fpscr: fpscr_ptr,
+            host: &BENCH_HOST,
+            user: std::ptr::null_mut(),
+        }
+    };
+
+    let entry_alu = module
+        .lookup(addr_alu)
+        .ok_or_else(|| "missing compiled entry for alu kernel".to_owned())?;
+    let entry_fib = module
+        .lookup(addr_fib)
+        .ok_or_else(|| "missing compiled entry for fib kernel".to_owned())?;
+    let entry_mem = module
+        .lookup(addr_mem)
+        .ok_or_else(|| "missing compiled entry for mem kernel".to_owned())?;
+    let entry_mat = module
+        .lookup(addr_mat)
+        .ok_or_else(|| "missing compiled entry for matvec kernel".to_owned())?;
+
+    let mem_ptr = ram_bytes as *const u32;
+    let mat_ptr = unsafe { (ram_bytes as *const u32).add(mat_word_off) } as *const f32;
+    let vec_ptr = unsafe { (ram_bytes as *const u32).add(vec_word_off) } as *const f32;
+
+    println!(
+        "### Execution Speed Comparison (native {native_arch}, median of {BENCH_RUNS} runs after {BENCH_WARMUP} warmup)"
+    );
+    println!();
+    println!(
+        "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Quench ({native_arch}) | Checksum |"
+    );
+    println!("|--------|----------------:|----------------:|----------------:|----------------:|----------|");
+
+    struct Row {
+        name: &'static str,
+        iters: u64,
+        o2: (u32, f64),
+        o3: (u32, f64),
+        rc: (u32, f64),
+        q: (u32, f64),
+    }
+
+    let rows = vec![
+        Row {
+            name: "ALU mix (100k)",
+            iters: ALU_ITERS as u64,
+            o2: bench_fn(|| unsafe { o2_alu(black_box(ALU_ITERS), black_box(ALU_SEED)) }),
+            o3: bench_fn(|| unsafe { o3_alu(black_box(ALU_ITERS), black_box(ALU_SEED)) }),
+            rc: bench_fn(|| {
+                let mut ctx = make_ctx(
+                    black_box(ALU_ITERS),
+                    black_box(ALU_SEED),
+                    0,
+                    vfp.as_mut_ptr(),
+                    &mut fpscr,
+                );
+                unsafe { rc_alu(&mut ctx) };
+                ctx.r[0]
+            }),
+            q: bench_fn(|| {
+                let mut ctx = make_ctx(
+                    black_box(ALU_ITERS),
+                    black_box(ALU_SEED),
+                    0,
+                    vfp.as_mut_ptr(),
+                    &mut fpscr,
+                );
+                unsafe { module.enter(&mut ctx, entry_alu) };
+                assert_eq!(ctx.exit, EXIT_NONE, "alu kernel exited early: {}", ctx.exit);
+                ctx.r[0]
+            }),
+        },
+        Row {
+            name: "Recursive fib(28)",
+            iters: 1,
+            o2: bench_fn(|| unsafe { o2_fib(black_box(FIB_N)) }),
+            o3: bench_fn(|| unsafe { o3_fib(black_box(FIB_N)) }),
+            rc: bench_fn(|| {
+                let mut ctx = make_ctx(black_box(FIB_N), 0, 0, vfp.as_mut_ptr(), &mut fpscr);
+                unsafe { rc_fib(&mut ctx) };
+                ctx.r[0]
+            }),
+            q: bench_fn(|| {
+                let mut ctx = make_ctx(black_box(FIB_N), 0, 0, vfp.as_mut_ptr(), &mut fpscr);
+                unsafe { module.enter(&mut ctx, entry_fib) };
+                assert_eq!(ctx.exit, EXIT_NONE, "fib kernel exited early: {}", ctx.exit);
+                ctx.r[0]
+            }),
+        },
+        Row {
+            name: "Mem stride sum (64K x200)",
+            iters: (MEM_WORDS as u64) * (MEM_REPS as u64),
+            o2: bench_fn(|| unsafe {
+                o2_mem(black_box(mem_ptr), black_box(MEM_WORDS as u32), black_box(MEM_REPS))
+            }),
+            o3: bench_fn(|| unsafe {
+                o3_mem(black_box(mem_ptr), black_box(MEM_WORDS as u32), black_box(MEM_REPS))
+            }),
+            rc: bench_fn(|| {
+                let mut ctx = make_ctx(
+                    black_box(RAM_BASE),
+                    black_box(MEM_WORDS as u32),
+                    black_box(MEM_REPS),
+                    vfp.as_mut_ptr(),
+                    &mut fpscr,
+                );
+                unsafe { rc_mem(&mut ctx) };
+                ctx.r[0]
+            }),
+            q: bench_fn(|| {
+                let mut ctx = make_ctx(
+                    black_box(RAM_BASE),
+                    black_box(MEM_WORDS as u32),
+                    black_box(MEM_REPS),
+                    vfp.as_mut_ptr(),
+                    &mut fpscr,
+                );
+                unsafe { module.enter(&mut ctx, entry_mem) };
+                assert_eq!(ctx.exit, EXIT_NONE, "mem kernel exited early: {}", ctx.exit);
+                ctx.r[0]
+            }),
+        },
+        Row {
+            name: "VFPv2 4x4 matvec (25k)",
+            iters: MATVEC_REPS as u64,
+            o2: bench_fn(|| unsafe {
+                o2_mat(black_box(mat_ptr), black_box(vec_ptr), black_box(MATVEC_REPS))
+            }),
+            o3: bench_fn(|| unsafe {
+                o3_mat(black_box(mat_ptr), black_box(vec_ptr), black_box(MATVEC_REPS))
+            }),
+            rc: bench_fn(|| {
+                fpscr = 0;
+                let mut ctx = make_ctx(
+                    black_box(MAT_ADDR),
+                    black_box(VEC_ADDR),
+                    black_box(MATVEC_REPS),
+                    vfp.as_mut_ptr(),
+                    &mut fpscr,
+                );
+                unsafe { rc_mat(&mut ctx) };
+                ctx.r[0]
+            }),
+            q: bench_fn(|| {
+                fpscr = 0;
+                let mut ctx = make_ctx(
+                    black_box(MAT_ADDR),
+                    black_box(VEC_ADDR),
+                    black_box(MATVEC_REPS),
+                    vfp.as_mut_ptr(),
+                    &mut fpscr,
+                );
+                unsafe { module.enter(&mut ctx, entry_mat) };
+                assert_eq!(ctx.exit, EXIT_NONE, "matvec kernel exited early: {}", ctx.exit);
+                ctx.r[0]
+            }),
+        },
+    ];
+
+    for r in &rows {
+        if r.o2.0 != r.o3.0 || r.o2.0 != r.rc.0 || r.o2.0 != r.q.0 {
+            return Err(format!(
+                "checksum mismatch in '{}': -O2=0x{:08X}, -O3=0x{:08X}, recomp-C=0x{:08X}, quench=0x{:08X}",
+                r.name, r.o2.0, r.o3.0, r.rc.0, r.q.0
+            ));
+        }
+        let fmt_cell = |ms: f64, base_ms: f64, show_pct: bool| -> String {
+            let ns_iter = (ms * 1_000_000.0) / (r.iters as f64);
+            if show_pct {
+                let pct = (base_ms / ms.max(1e-9)) * 100.0;
+                format!("{ms:.3} ms ({ns_iter:.1} ns, {pct:.0}%)")
+            } else {
+                format!("{ms:.3} ms ({ns_iter:.1} ns, 100%)")
+            }
+        };
+        println!(
+            "| {} | {} | {} | {} | {} | `0x{:08X}` |",
+            r.name,
+            fmt_cell(r.o2.1, r.o2.1, false),
+            fmt_cell(r.o3.1, r.o2.1, true),
+            fmt_cell(r.rc.1, r.o2.1, true),
+            fmt_cell(r.q.1, r.o2.1, true),
+            r.o2.0,
+        );
+    }
+    println!();
+    println!(
+        "Note: percentages report throughput relative to Native {cc} -O2 (100% = parity; higher is faster). Quench runs with `emit_vfp_vectors = true` and per-block budget/return checks; Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body."
+    );
+
+    Ok(())
+}

@@ -1,0 +1,18 @@
+[package]
+name = "quench"
+description = "Fast, zero-C-compiler in-process AOT binary-to-binary micro-compiler for console static recompilation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+log.workspace = true
+rayon.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "horizon")))'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+iced-x86.workspace = true

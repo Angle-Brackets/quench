@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/quench",
+    "crates/quench-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+authors = ["Soupa"]
+
+[workspace.dependencies]
+quench = { path = "crates/quench" }
+log = "0.4"
+rayon = "1"
+libc = "0.2"
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
+
+[profile.dev.package.quench]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
