@@ -621,6 +621,21 @@ impl X64Buf {
         self.alu_imm32(true, op, dst, imm);
     }
 
+    pub fn alu_mem32_r32(&mut self, op: AluOp, base: u8, disp: i32, src: u8) {
+        let opcode = ((op as u8) << 3) | 0x01;
+        self.emit_mem(None, false, opcode, None, src, base, disp, false);
+    }
+
+    pub fn alu_mem32_imm32(&mut self, op: AluOp, base: u8, disp: i32, imm: i32) {
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.emit_mem(None, false, 0x83, None, op as u8, base, disp, false);
+            self.emit_u8(imm8 as u8);
+        } else {
+            self.emit_mem(None, false, 0x81, None, op as u8, base, disp, false);
+            self.emit_u32(imm as u32);
+        }
+    }
+
     pub fn test_r32_r32(&mut self, a: u8, b: u8) {
         self.emit_rr(None, false, 0x85, None, b, a, false);
     }
@@ -744,6 +759,12 @@ impl X64Buf {
         self.emit_rr(Some(0xF2), false, 0x0F, Some(0x10), dst, src, false);
     }
 
+    /// Moves a full 128-bit XMM register (3 bytes for low regs; avoids false
+    /// upper-lane dependencies and enables 0-cycle move elimination).
+    pub fn movaps_xmm_xmm(&mut self, dst: u8, src: u8) {
+        self.emit_rr(None, false, 0x0F, Some(0x28), dst, src, false);
+    }
+
     pub fn movss_load(&mut self, xmm: u8, base: u8, disp: i32) {
         self.emit_mem(Some(0xF3), false, 0x0F, Some(0x10), xmm, base, disp, false);
     }
@@ -776,6 +797,22 @@ impl X64Buf {
         self.emit_rr(Some(0xF3), false, 0x0F, Some(0x5E), dst, src, false);
     }
 
+    pub fn addss_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem(Some(0xF3), false, 0x0F, Some(0x58), dst, base, disp, false);
+    }
+
+    pub fn subss_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem(Some(0xF3), false, 0x0F, Some(0x5C), dst, base, disp, false);
+    }
+
+    pub fn mulss_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem(Some(0xF3), false, 0x0F, Some(0x59), dst, base, disp, false);
+    }
+
+    pub fn divss_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem(Some(0xF3), false, 0x0F, Some(0x5E), dst, base, disp, false);
+    }
+
     pub fn sqrtss(&mut self, dst: u8, src: u8) {
         self.emit_rr(Some(0xF3), false, 0x0F, Some(0x51), dst, src, false);
     }
@@ -794,6 +831,22 @@ impl X64Buf {
 
     pub fn divsd(&mut self, dst: u8, src: u8) {
         self.emit_rr(Some(0xF2), false, 0x0F, Some(0x5E), dst, src, false);
+    }
+
+    pub fn addsd_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem(Some(0xF2), false, 0x0F, Some(0x58), dst, base, disp, false);
+    }
+
+    pub fn subsd_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem(Some(0xF2), false, 0x0F, Some(0x5C), dst, base, disp, false);
+    }
+
+    pub fn mulsd_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem(Some(0xF2), false, 0x0F, Some(0x59), dst, base, disp, false);
+    }
+
+    pub fn divsd_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem(Some(0xF2), false, 0x0F, Some(0x5E), dst, base, disp, false);
     }
 
     pub fn sqrtsd(&mut self, dst: u8, src: u8) {
@@ -1229,6 +1282,10 @@ mod tests {
         c.emit("movq   r8,xmm15", |b| b.movq_r64_xmm(R8, XMM15));
         c.emit("movss  xmm1,xmm10", |b| b.movss_xmm_xmm(XMM1, XMM10));
         c.emit("movsd  xmm11,xmm2", |b| b.movsd_xmm_xmm(XMM11, XMM2));
+        c.emit("movaps xmm0,xmm1", |b| b.movaps_xmm_xmm(XMM0, XMM1));
+        c.emit("movaps xmm1,xmm10", |b| b.movaps_xmm_xmm(XMM1, XMM10));
+        c.emit("movaps xmm11,xmm2", |b| b.movaps_xmm_xmm(XMM11, XMM2));
+        c.emit("movaps xmm8,xmm15", |b| b.movaps_xmm_xmm(XMM8, XMM15));
         c.emit("movss  xmm0,DWORD PTR [rsp]", |b| b.movss_load(XMM0, RSP, 0));
         c.emit("movss  xmm8,DWORD PTR [rbp+0x0]", |b| b.movss_load(XMM8, RBP, 0));
         c.emit("movss  DWORD PTR [r12],xmm0", |b| b.movss_store(R12, 0, XMM0));
@@ -1240,12 +1297,38 @@ mod tests {
         c.emit("subss  xmm8,xmm9", |b| b.subss(XMM8, XMM9));
         c.emit("mulss  xmm2,xmm10", |b| b.mulss(XMM2, XMM10));
         c.emit("divss  xmm11,xmm3", |b| b.divss(XMM11, XMM3));
+        c.emit("addss  xmm0,DWORD PTR [rsp]", |b| b.addss_mem(XMM0, RSP, 0));
+        c.emit("subss  xmm8,DWORD PTR [rbp+0x0]", |b| b.subss_mem(XMM8, RBP, 0));
+        c.emit("mulss  xmm2,DWORD PTR [r12+0x10]", |b| b.mulss_mem(XMM2, R12, 0x10));
+        c.emit("divss  xmm11,DWORD PTR [r13+0x200]", |b| b.divss_mem(XMM11, R13, 0x200));
         c.emit("sqrtss xmm4,xmm12", |b| b.sqrtss(XMM4, XMM12));
         c.emit("addsd  xmm0,xmm1", |b| b.addsd(XMM0, XMM1));
         c.emit("subsd  xmm8,xmm9", |b| b.subsd(XMM8, XMM9));
         c.emit("mulsd  xmm2,xmm10", |b| b.mulsd(XMM2, XMM10));
         c.emit("divsd  xmm11,xmm3", |b| b.divsd(XMM11, XMM3));
+        c.emit("addsd  xmm0,QWORD PTR [rsp]", |b| b.addsd_mem(XMM0, RSP, 0));
+        c.emit("subsd  xmm8,QWORD PTR [rbp+0x0]", |b| b.subsd_mem(XMM8, RBP, 0));
+        c.emit("mulsd  xmm2,QWORD PTR [r12-0x8]", |b| b.mulsd_mem(XMM2, R12, -8));
+        c.emit("divsd  xmm11,QWORD PTR [r13+0x0]", |b| b.divsd_mem(XMM11, R13, 0));
         c.emit("sqrtsd xmm4,xmm12", |b| b.sqrtsd(XMM4, XMM12));
+
+        // 32-bit memory-destination ALU RMW
+        c.emit("add    DWORD PTR [rax],ecx", |b| b.alu_mem32_r32(AluOp::Add, RAX, 0, RCX));
+        c.emit("or     DWORD PTR [rsp],r8d", |b| b.alu_mem32_r32(AluOp::Or, RSP, 0, R8));
+        c.emit("adc    DWORD PTR [rbp+0x0],edx", |b| b.alu_mem32_r32(AluOp::Adc, RBP, 0, RDX));
+        c.emit("sbb    DWORD PTR [r12],r9d", |b| b.alu_mem32_r32(AluOp::Sbb, R12, 0, R9));
+        c.emit("and    DWORD PTR [r13+0x0],r10d", |b| b.alu_mem32_r32(AluOp::And, R13, 0, R10));
+        c.emit("sub    DWORD PTR [rbx+0x20],esi", |b| b.alu_mem32_r32(AluOp::Sub, RBX, 0x20, RSI));
+        c.emit("xor    DWORD PTR [r12+0x100],r15d", |b| b.alu_mem32_r32(AluOp::Xor, R12, 0x100, R15));
+        c.emit("cmp    DWORD PTR [r13-0x100],eax", |b| b.alu_mem32_r32(AluOp::Cmp, R13, -0x100, RAX));
+        c.emit("add    DWORD PTR [rsp],0x7f", |b| b.alu_mem32_imm32(AluOp::Add, RSP, 0, 127));
+        c.emit("or     DWORD PTR [rbp+0x0],0xffffff80", |b| b.alu_mem32_imm32(AluOp::Or, RBP, 0, -128));
+        c.emit("adc    DWORD PTR [r12],0x80", |b| b.alu_mem32_imm32(AluOp::Adc, R12, 0, 128));
+        c.emit("sbb    DWORD PTR [r13+0x0],0xffffff7f", |b| b.alu_mem32_imm32(AluOp::Sbb, R13, 0, -129));
+        c.emit("and    DWORD PTR [rbx+0x10],0x12345678", |b| b.alu_mem32_imm32(AluOp::And, RBX, 0x10, 0x1234_5678));
+        c.emit("sub    DWORD PTR [rsp+0x200],0x1", |b| b.alu_mem32_imm32(AluOp::Sub, RSP, 0x200, 1));
+        c.emit("xor    DWORD PTR [r12-0x80],0x7f", |b| b.alu_mem32_imm32(AluOp::Xor, R12, -0x80, 0x7F));
+        c.emit("cmp    DWORD PTR [r13+0x7f],0x1000", |b| b.alu_mem32_imm32(AluOp::Cmp, R13, 0x7F, 0x1000));
 
         c.emit("xorps  xmm0,xmm8", |b| b.xorps(XMM0, XMM8));
         c.emit("andps  xmm9,xmm1", |b| b.andps(XMM9, XMM1));
@@ -1443,6 +1526,35 @@ mod tests {
         t.bytes.clear();
         t.alu_r64_imm32(AluOp::Cmp, RAX, 0x1000);
         assert_eq!(t.bytes(), &[0x48, 0x3D, 0x00, 0x10, 0x00, 0x00]);
+
+        // Exact encoding of alu_mem32_imm32 imm8 vs imm32 and RSP/RBP/R12/R13 rules.
+        t.bytes.clear();
+        t.alu_mem32_imm32(AluOp::Sub, RSP, 0, 127);
+        assert_eq!(t.bytes(), &[0x83, 0x2C, 0x24, 0x7F]);
+
+        t.bytes.clear();
+        t.alu_mem32_imm32(AluOp::Sub, R12, 0, -128);
+        assert_eq!(t.bytes(), &[0x41, 0x83, 0x2C, 0x24, 0x80]);
+
+        t.bytes.clear();
+        t.alu_mem32_imm32(AluOp::Add, RBP, 0, 128);
+        assert_eq!(t.bytes(), &[0x81, 0x45, 0x00, 0x80, 0x00, 0x00, 0x00]);
+
+        t.bytes.clear();
+        t.alu_mem32_imm32(AluOp::Cmp, R13, 0, -129);
+        assert_eq!(t.bytes(), &[0x41, 0x81, 0x7D, 0x00, 0x7F, 0xFF, 0xFF, 0xFF]);
+
+        t.bytes.clear();
+        t.alu_mem32_r32(AluOp::Add, R13, 0, R12);
+        assert_eq!(t.bytes(), &[0x45, 0x01, 0x65, 0x00]);
+
+        t.bytes.clear();
+        t.addss_mem(XMM8, R12, 0);
+        assert_eq!(t.bytes(), &[0xF3, 0x45, 0x0F, 0x58, 0x04, 0x24]);
+
+        t.bytes.clear();
+        t.divsd_mem(XMM2, RBP, 0);
+        assert_eq!(t.bytes(), &[0xF2, 0x0F, 0x5E, 0x55, 0x00]);
 
         // Verify all 16 condition codes invert cleanly and encode without bad opcodes.
         for cond in 0..16u8 {

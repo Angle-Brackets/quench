@@ -17,9 +17,16 @@ use cache::MAX_ORIGIN_SPAN_BYTES;
 
 pub mod cache;
 pub mod exec_buf;
+pub mod fastmem;
 
-pub use cache::{CacheHeader, CompiledImage, CACHE_MAGIC, FORMAT_VERSION};
+pub use cache::{
+    CacheHeader, CompiledImage, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED,
+    CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET, CACHE_MAGIC,
+    FORMAT_VERSION,
+};
 pub use exec_buf::ExecBuffer;
+#[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+pub use fastmem::FastmemArena;
 
 /// Native Rust function override signature invoked from compiled machine code.
 #[cfg(target_arch = "x86_64")]
@@ -39,6 +46,20 @@ pub const MAX_OVERRIDES: usize = 64;
 /// Number of direct-mapped entries in the per-module indirect-branch cache.
 pub const ICACHE_SLOTS: usize = 8192;
 
+/// Guest memory access strategy emitted by the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryMode {
+    /// Two-level software page table with slow-path fallback helpers.
+    #[default]
+    PageTable,
+    /// Direct 4 GiB virtual fastmem arena (optionally masking guest addresses).
+    ///
+    /// With `mask: Some(m)`, unaligned multi-byte scalar accesses mask only the
+    /// start address and require at least 4 trailing mapped or guard bytes past
+    /// `m + 1` (while `LDM`/`STM`/`VLDM`/`VSTM` wrap per-word).
+    Fastmem { mask: Option<u32> },
+}
+
 /// Compilation knobs controlling target backend, optimizations, and threading.
 #[derive(Debug, Clone, Copy)]
 pub struct CompileOptions {
@@ -50,6 +71,12 @@ pub struct CompileOptions {
     pub emit_vfp_vectors: bool,
     /// Optional worker thread count (`None` uses the platform default).
     pub threads: Option<usize>,
+    /// Guest memory access lowering mode (`MemoryMode::PageTable` by default).
+    pub memory_mode: MemoryMode,
+    /// Emit cooperative cycle-budget checks on back-edges and call sites.
+    pub emit_budget_checks: bool,
+    /// Verify guest return PC matches the caller return site on indirect returns.
+    pub verify_return_pc: bool,
 }
 
 impl Default for CompileOptions {
@@ -59,6 +86,49 @@ impl Default for CompileOptions {
             fold_text_literals: true,
             emit_vfp_vectors: true,
             threads: None,
+            memory_mode: MemoryMode::PageTable,
+            emit_budget_checks: true,
+            verify_return_pc: true,
+        }
+    }
+}
+
+impl CompileOptions {
+    /// Computes the `QUENCH01` header flags corresponding to these options.
+    pub fn cache_flags(&self) -> u16 {
+        let mut flags = 0u16;
+        match self.memory_mode {
+            MemoryMode::PageTable => {}
+            MemoryMode::Fastmem { mask } => {
+                flags |= CACHE_FLAG_FASTMEM;
+                if mask.is_some() {
+                    flags |= CACHE_FLAG_FASTMEM_MASKED;
+                }
+            }
+        }
+        if !self.emit_budget_checks {
+            flags |= CACHE_FLAG_NO_BUDGET;
+        }
+        if !self.verify_return_pc {
+            flags |= CACHE_FLAG_NO_VERIFY_RET;
+        }
+        flags
+    }
+
+    /// Aggressive native-host configuration using a 4 GiB fastmem arena with
+    /// budget checks, return-PC verification, and VFP short-vector checks disabled.
+    ///
+    /// Assumes AAPCS caller behavior: return CPSR flags are unspecified and
+    /// `r[15]`/`thumb` are not updated on normal return when `verify_return_pc == false`.
+    pub fn turbo_fastmem(mask: Option<u32>) -> Self {
+        Self {
+            target: HostArch::native().unwrap_or(HostArch::X86_64),
+            fold_text_literals: true,
+            emit_vfp_vectors: false,
+            threads: None,
+            memory_mode: MemoryMode::Fastmem { mask },
+            emit_budget_checks: false,
+            verify_return_pc: false,
         }
     }
 }
@@ -173,6 +243,7 @@ pub unsafe fn call_original(
 pub struct LoadedModule {
     guest_arch: GuestArch,
     host_arch: HostArch,
+    flags: u16,
     pub program_id: u64,
     pub text_hash: u64,
     enter_offset: u32,
@@ -225,6 +296,7 @@ impl LoadedModule {
         Self {
             guest_arch,
             host_arch,
+            flags: 0,
             program_id,
             text_hash,
             enter_offset,
@@ -239,6 +311,17 @@ impl LoadedModule {
             plugin_state: UnsafeCell::new(PluginState::default()),
             in_enter: Cell::new(false),
         }
+    }
+
+    /// Attaches the `QUENCH01` header flags describing compilation options used.
+    pub fn with_flags(mut self, flags: u16) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    #[inline]
+    pub fn flags(&self) -> u16 {
+        self.flags
     }
 
     /// Attaches normalized override slot keys (`guest_pc | thumb`) for each slot index.
@@ -562,6 +645,7 @@ mod tests {
         let image = CompiledImage {
             guest_arch: GuestArch::Arm32,
             host_arch: host,
+            flags: CACHE_FLAG_FASTMEM,
             program_id: 0x0004_0000_0003_0100,
             text_hash: 0xD6E0_28C6_175A_2B07,
             enter_offset: 0x40,
@@ -614,6 +698,7 @@ mod tests {
 
         assert_eq!(loaded.guest_arch(), GuestArch::Arm32);
         assert_eq!(loaded.host_arch(), host);
+        assert_eq!(loaded.flags(), CACHE_FLAG_FASTMEM);
         assert_eq!(loaded.program_id, image.program_id);
         assert_eq!(loaded.text_hash, image.text_hash);
         assert_eq!(loaded.enter_offset, image.enter_offset);
@@ -680,6 +765,7 @@ mod tests {
         let image = CompiledImage {
             guest_arch: GuestArch::Arm32,
             host_arch: host,
+            flags: 0,
             program_id: 1,
             text_hash: 2,
             enter_offset: 0,
@@ -703,10 +789,21 @@ mod tests {
             Ok(unsafe { ExecBuffer::from_external(ptr, len, Some(Box::new(move || drop(mem)))) })
         };
 
-        // Non-zero flags (offset 8 magic + 4 version + 2 arch = 14..16).
+        // Unknown flag bit (offset 8 magic + 4 version + 2 arch = 14..16).
         let mut bad_flags = buf.clone();
-        bad_flags[14] = 1;
+        bad_flags[14..16].copy_from_slice(&0x8000u16.to_le_bytes());
         assert!(LoadedModule::read_streaming(Cursor::new(&bad_flags), make_exec).is_err());
+
+        // CACHE_FLAG_FASTMEM_MASKED without CACHE_FLAG_FASTMEM is rejected.
+        let mut bad_combo = buf.clone();
+        bad_combo[14..16].copy_from_slice(&CACHE_FLAG_FASTMEM_MASKED.to_le_bytes());
+        assert!(LoadedModule::read_streaming(Cursor::new(&bad_combo), make_exec).is_err());
+
+        // Known CACHE_FLAG_FASTMEM flag is accepted and preserved.
+        let mut fastmem_flags = buf.clone();
+        fastmem_flags[14..16].copy_from_slice(&CACHE_FLAG_FASTMEM.to_le_bytes());
+        let loaded = LoadedModule::read_streaming(Cursor::new(&fastmem_flags), make_exec).unwrap();
+        assert_eq!(loaded.flags(), CACHE_FLAG_FASTMEM);
 
         // Short ExecBuffer returned by allocator.
         let err = LoadedModule::read_streaming(Cursor::new(&buf), |len, fill| {

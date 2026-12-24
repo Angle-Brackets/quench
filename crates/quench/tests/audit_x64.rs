@@ -11,7 +11,7 @@ use iced_x86::{
 };
 use quench::arch::arm32::abi::offsets;
 use quench::binary::{Program, Segment, SeedSource};
-use quench::{compile_program, CompileOptions, CompiledImage, GuestArch, HostArch};
+use quench::{compile_program, CompileOptions, CompiledImage, GuestArch, HostArch, MemoryMode};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AuditStats {
@@ -146,21 +146,21 @@ fn locate_stubs(code: &[u8], enter_offset: u32, min_entry_off: Option<usize>) ->
         );
     }
     if stub_bytes < code.len() {
-        let mut d = Decoder::with_ip(64, &code[stub_bytes..], stub_bytes as u64, DecoderOptions::NONE);
+        let mut first_fn = stub_bytes;
+        let aligned_end = stub_bytes.next_multiple_of(32).min(code.len());
+        while first_fn < aligned_end && code[first_fn] == 0x90 {
+            first_fn += 1;
+        }
+        let mut d = Decoder::with_ip(64, &code[first_fn..], first_fn as u64, DecoderOptions::NONE);
         let i0 = d.decode();
-        let i1 = d.decode();
         assert!(
-            i0.mnemonic() == Mnemonic::Push
+            i0.mnemonic() == Mnemonic::Sub
                 && i0.op0_kind() == OpKind::Register
-                && i0.op0_register() == Register::RBP
-                && i1.mnemonic() == Mnemonic::Mov
-                && i1.op0_kind() == OpKind::Register
-                && i1.op0_register() == Register::RBP
-                && i1.op1_kind() == OpKind::Register
-                && i1.op1_register() == Register::RSP,
-            "expected first compiled function prologue `push rbp; mov rbp, rsp` at stub_bytes={stub_bytes:#x}, got:\n{}\n{}",
+                && i0.op0_register() == Register::RSP
+                && matches!(i0.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+                && i0.immediate(1) == 8,
+            "expected first compiled function prologue `sub rsp, 8` at stub_bytes={stub_bytes:#x}, got:\n{}",
             fmt_insn(&i0),
-            fmt_insn(&i1),
         );
     }
 
@@ -222,25 +222,26 @@ fn verify_stub_stack_alignment(code: &[u8], layout: &StubLayout) {
         }
     }
 
-    // `indirect_jump` (immediately after `indirect_call`'s `push rbp; mov rbp, rsp`) is
+    // `indirect_jump` (immediately after `indirect_call`'s `sub rsp, 8`) is
     // entered by tail-jumps with `RSP % 16 == 0`.
     let mut found_indirect_jump = false;
-    for w in insns.windows(3) {
+    for w in insns.windows(2) {
         if w[0].ip() >= layout.enter_end
-            && w[0].mnemonic() == Mnemonic::Push
-            && w[0].op0_register() == Register::RBP
+            && w[0].mnemonic() == Mnemonic::Sub
+            && w[0].op0_kind() == OpKind::Register
+            && w[0].op0_register() == Register::RSP
+            && matches!(w[0].op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+            && w[0].immediate(1) == 8
             && w[1].mnemonic() == Mnemonic::Mov
-            && w[1].op0_register() == Register::RBP
-            && w[1].op1_register() == Register::RSP
-            && w[2].mnemonic() == Mnemonic::Mov
-            && w[2].op0_register() == Register::EAX
+            && w[1].op0_kind() == OpKind::Register
+            && w[1].op0_register() == Register::EAX
+            && w[1].op1_kind() == OpKind::Memory
+            && w[1].memory_base() == Register::RBX
+            && w[1].memory_displacement64() == (offsets::CTX_R0 + 15 * 4) as u64
         {
-            // Confirm `indirect_call` -> `indirect_jump`: the next instruction reads `[rbx + CTX_R15]`
-            if w[2].op1_kind() == OpKind::Memory && w[2].memory_base() == Register::RBX {
-                seed_ip(w[2].ip() as usize, 0);
-                found_indirect_jump = true;
-                break;
-            }
+            seed_ip(w[1].ip() as usize, 0);
+            found_indirect_jump = true;
+            break;
         }
     }
     assert!(found_indirect_jump, "failed to locate indirect_jump stub entry");
@@ -449,8 +450,7 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
     let mut enter_saved_host_mxcsr = false;
     let mut enter_restored_host_mxcsr = false;
     let mut enter_pops = Vec::new();
-    let mut pending_mov_rbp_rsp = false;
-    let mut pending_ret_after_pop_rbp = false;
+    let mut pending_ret_after_add_rsp_8 = false;
 
     let mut decoder = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
     while decoder.can_decode() {
@@ -464,34 +464,19 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
             live_flags = 0;
         }
 
-        // Verify paired prologue/epilogue invariants in compiled code.
-        let mut was_push_rbp = false;
+        // Verify paired epilogue invariants (`add rsp, 8; ret`) in compiled code.
         if !in_stubs {
-            if pending_mov_rbp_rsp {
-                assert!(
-                    instr.mnemonic() == Mnemonic::Mov
-                        && instr.op0_kind() == OpKind::Register
-                        && instr.op0_register() == Register::RBP
-                        && instr.op1_kind() == OpKind::Register
-                        && instr.op1_register() == Register::RSP,
-                    "compiled `push rbp` not immediately followed by `mov rbp, rsp` at {}\n{}",
-                    fmt_insn(&instr),
-                    dump_window(code, ip)
-                );
-                pending_mov_rbp_rsp = false;
-                was_push_rbp = true;
-            }
-            if pending_ret_after_pop_rbp {
+            if pending_ret_after_add_rsp_8 {
                 assert!(
                     instr.flow_control() == FlowControl::Return,
-                    "compiled `pop rbp` not immediately followed by `ret` at {}\n{}",
+                    "compiled `add rsp, 8` not immediately followed by `ret` at {}\n{}",
                     fmt_insn(&instr),
                     dump_window(code, ip)
                 );
-                pending_ret_after_pop_rbp = false;
+                pending_ret_after_add_rsp_8 = false;
             } else if instr.flow_control() == FlowControl::Return {
                 panic!(
-                    "compiled `ret` not immediately preceded by `pop rbp` at {}\n{}",
+                    "compiled `ret` not immediately preceded by `add rsp, 8` at {}\n{}",
                     fmt_insn(&instr),
                     dump_window(code, ip)
                 );
@@ -572,7 +557,8 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
             ) {
                 continue;
             }
-            let full = reg_info.register().full_register();
+            let reg = reg_info.register();
+            let full = reg.full_register();
             if full == Register::RBX && !in_enter {
                 panic!(
                     "RBX written outside `enter` at {}\n{}",
@@ -580,19 +566,45 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
                     dump_window(code, ip)
                 );
             }
-            if (full == Register::R12 || full == Register::R13) && !in_enter && !in_sync_in {
+            if full == Register::R12 && !in_enter && !in_sync_in {
                 panic!(
                     "{full:?} written outside `enter`/`sync_in` at {}\n{}",
                     fmt_insn(&instr),
                     dump_window(code, ip)
                 );
             }
+            if !in_enter && full == Register::RBP && reg != Register::EBP {
+                // `iced-x86` may report the full 64-bit register `RBP` on 32-bit writes to `EBP`
+                // because x86_64 zero-extends the upper 32 bits; allow only true 32-bit `EBP` writes.
+                let is_32bit_ebp_write = instr.op_count() >= 1
+                    && instr.op0_kind() == OpKind::Register
+                    && instr.op0_register() == Register::EBP;
+                if !is_32bit_ebp_write {
+                    panic!(
+                        "RBP (guest r2) written with non-32-bit register {reg:?} outside `enter` at {}\n{}",
+                        fmt_insn(&instr),
+                        dump_window(code, ip)
+                    );
+                }
+            }
+            if !in_enter && full == Register::R13 && reg != Register::R13D {
+                let is_32bit_r13d_write = instr.op_count() >= 1
+                    && instr.op0_kind() == OpKind::Register
+                    && instr.op0_register() == Register::R13D;
+                if !is_32bit_r13d_write {
+                    panic!(
+                        "R13 (guest r3) written with non-32-bit register {reg:?} outside `enter` at {}\n{}",
+                        fmt_insn(&instr),
+                        dump_window(code, ip)
+                    );
+                }
+            }
             if !in_stubs {
                 if full == Register::R14
                     && !matches!(instr.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
                 {
                     panic!(
-                        "R14 (budget) written by non-Add/Sub at {}\n{}",
+                        "R14 (budget/depth) written by non-Add/Sub at {}\n{}",
                         fmt_insn(&instr),
                         dump_window(code, ip)
                     );
@@ -606,32 +618,29 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
                         dump_window(code, ip)
                     );
                 }
-                if full == Register::RSP || full == Register::RBP {
-                    let is_push_rbp = instr.mnemonic() == Mnemonic::Push
+                // `RBP` and `R13` are permanently pinned guest `r2` and `r3` and may be written freely.
+                if full == Register::RSP {
+                    let is_sub_rsp_8 = instr.mnemonic() == Mnemonic::Sub
                         && instr.op0_kind() == OpKind::Register
-                        && instr.op0_register() == Register::RBP;
-                    let is_mov_rbp_rsp = instr.mnemonic() == Mnemonic::Mov
+                        && instr.op0_register() == Register::RSP
+                        && matches!(instr.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+                        && instr.immediate(1) == 8;
+                    let is_add_rsp_8 = instr.mnemonic() == Mnemonic::Add
                         && instr.op0_kind() == OpKind::Register
-                        && instr.op0_register() == Register::RBP
-                        && instr.op1_kind() == OpKind::Register
-                        && instr.op1_register() == Register::RSP;
-                    let is_pop_rbp = instr.mnemonic() == Mnemonic::Pop
-                        && instr.op0_kind() == OpKind::Register
-                        && instr.op0_register() == Register::RBP;
+                        && instr.op0_register() == Register::RSP
+                        && matches!(instr.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+                        && instr.immediate(1) == 8;
                     let is_ret = instr.flow_control() == FlowControl::Return;
-                    let is_call_rsp = full == Register::RSP
-                        && matches!(
-                            instr.flow_control(),
-                            FlowControl::Call | FlowControl::IndirectCall
-                        );
+                    let is_call_rsp = matches!(
+                        instr.flow_control(),
+                        FlowControl::Call | FlowControl::IndirectCall
+                    );
 
-                    if is_push_rbp {
-                        pending_mov_rbp_rsp = true;
-                    } else if is_pop_rbp {
-                        pending_ret_after_pop_rbp = true;
-                    } else if !(is_ret || is_call_rsp || (is_mov_rbp_rsp && was_push_rbp)) {
+                    if is_add_rsp_8 {
+                        pending_ret_after_add_rsp_8 = true;
+                    } else if !(is_sub_rsp_8 || is_ret || is_call_rsp) {
                         panic!(
-                            "compiled instruction illegally writes {full:?} at {}\n{}",
+                            "compiled instruction illegally writes RSP at {}\n{}",
                             fmt_insn(&instr),
                             dump_window(code, ip)
                         );
@@ -671,8 +680,7 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
         prev_instr = Some(instr);
     }
 
-    assert!(!pending_mov_rbp_rsp, "trailing `push rbp` at end of buffer");
-    assert!(!pending_ret_after_pop_rbp, "trailing `pop rbp` at end of buffer");
+    assert!(!pending_ret_after_add_rsp_8, "trailing `add rsp, 8` at end of buffer");
     assert!(enter_saved_host_mxcsr, "`enter` did not save HOST_MXCSR");
     assert!(enter_restored_host_mxcsr, "`enter` did not restore HOST_MXCSR");
     assert_eq!(
@@ -962,12 +970,135 @@ fn audit_synthetic_x64_image_with_overrides_vfp_thumb_and_slowpaths() {
         fold_text_literals: true,
         emit_vfp_vectors: true,
         threads: None,
+        ..CompileOptions::default()
     };
     let overrides = [arm_ovr, thumb_ovr | 1];
     let image = compile_program(0xCAFE_BABE, 0x1234_5678, &program, &overrides, options, |_, _| {});
+    assert_eq!(image.flags, options.cache_flags());
     let stats = audit_aot_image(&image);
     println!("Synthetic x64 AOT audit passed: {stats:?}");
     assert!(stats.total_insns > 100);
     assert!(stats.total_branches > 10);
     assert!(stats.total_host_calls >= 10);
+}
+
+#[test]
+fn audit_fastmem_and_turbo_x64_images() {
+    use synth::*;
+
+    const SYNTH_BASE: u32 = 0x0020_0000;
+    let mut b = Builder::new(SYNTH_BASE);
+
+    // Pure-return leaf with fused `cmp r0, #1; bxle lr` and unpinned RMW (`r5..r8`).
+    let pure_leaf = b.addr();
+    b.arm(dp_imm(AL, 10, true, 0, 0, 1, 0)); // cmp r0, #1
+    b.arm(bx(13, 14)); // bxle lr
+    b.arm(dp_imm(AL, OP_ADD, false, 5, 5, 3, 0)); // add r5, r5, #3 (mem RMW imm)
+    b.arm(dp_imm(AL, 2, false, 6, 6, 1, 0)); // sub r6, r6, #1 (mem RMW imm)
+    b.arm(dp_imm(AL, 0, false, 7, 7, 0xFF, 0)); // and r7, r7, #0xFF (mem RMW imm)
+    b.arm(dp_imm(AL, 12, false, 8, 8, 0x10, 0)); // orr r8, r8, #0x10 (mem RMW imm)
+    b.arm(dp_imm(AL, 1, false, 9, 9, 0x55, 0)); // eor r9, r9, #0x55 (mem RMW imm)
+    b.arm(dp_imm(AL, 10, true, 5, 0, 42, 0)); // cmp r5, #42 (mem cmp imm)
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 5, 5, 2, LSL, 0)); // add r5, r5, r2 (mem RMW reg pinned r2=RBP)
+    b.arm(dp_reg_imm(AL, 2, false, 6, 6, 3, LSL, 0)); // sub r6, r6, r3 (mem RMW reg pinned r3=R13)
+    b.arm(0x01A0_F00E); // moveq pc, lr
+    b.arm(bx(AL, 14));
+
+    // Main exercising r2/r3 memory base/index, LDM/STM, contiguous VFP vector run, and 13+ live VFP slots.
+    let main_fn = b.addr();
+    b.arm(0xE92D_403C); // push {r2, r3, r4, r5, lr}
+    b.arm(0xE582_3000); // str r3, [r2]
+    b.arm(0xE592_3004); // ldr r3, [r2, #4]
+    b.arm(0xE593_2000); // ldr r2, [r3]
+    b.arm(0xE792_0003); // ldr r0, [r2, r3]
+    b.arm(0xE1C2_00F0); // strd r0, [r2]
+    b.arm(0xE1C3_00D0); // ldrd r0, [r3]
+    b.arm(0xE892_000F); // ldmia r2, {r0-r3}
+    b.arm(0xE883_000F); // stmia r3, {r0-r3}
+
+    // Fill 13+ VFP slots then issue VMLA/VADD/VMUL/VSUB/VDIV to trigger memory-source SSE2 ops.
+    for s in 0..15u32 {
+        b.arm(vfp_dp(AL, false, 0b0011, false, s, s, s));
+    }
+    b.arm(vfp_dp(AL, false, 0b0000, false, 0, 15, 16)); // vmla.f32 s0, s15, s16
+    b.arm(vfp_dp(AL, false, 0b0011, false, 1, 17, 18)); // vadd.f32 s1, s17, s18
+    b.arm(vfp_dp(AL, false, 0b0010, false, 2, 2, 19)); // vmul.f32 s2, s2, s19
+    b.arm(vfp_dp(AL, false, 0b0011, true, 3, 20, 3)); // vsub.f32 s3, s20, s3
+    b.arm(vfp_dp(AL, false, 0b1000, false, 4, 21, 22)); // vdiv.f32 s4, s21, s22
+
+    // Contiguous FPSCR.LEN vector run (>= 2 ops with rd >= 8, including unary ops).
+    b.arm(vfp_dp(AL, false, 0b0011, false, 8, 9, 10)); // vadd.f32 s8, s9, s10
+    b.arm(vfp_dp(AL, false, 0b0010, false, 11, 12, 13)); // vmul.f32 s11, s12, s13
+    b.arm(vfp_dp(AL, false, 0b0000, false, 14, 15, 16)); // vmla.f32 s14, s15, s16
+    b.arm(vfp_ext(AL, false, 0b0000, true, 16 >> 1, 16 & 1, 8 >> 1, 8 & 1)); // vabs.f32 s16, s8
+    b.arm(vfp_ext(AL, false, 0b0001, false, 17 >> 1, 17 & 1, 11 >> 1, 11 & 1)); // vneg.f32 s17, s11
+    b.arm(vfp_ext(AL, false, 0b0001, true, 18 >> 1, 18 & 1, 14 >> 1, 14 & 1)); // vsqrt.f32 s18, s14
+
+    // Direct call to pure-return leaf (elides return-PC verification).
+    let j_call = b.arm(0);
+    b.patch_arm(j_call, bl_cond(AL, j_call, pure_leaf));
+    b.arm(0xE8BD_803C); // pop {r2, r3, r4, r5, pc}
+
+    // Tight mem-style loop (promotes r5 -> R10D, r6 -> R11D, forwards r6 in EAX if unpromoted).
+    let mem_loop_fn = b.addr();
+    b.arm(dp_imm(AL, OP_MOV, false, 0, 3, 0, 0)); // mov r3, #0 (preheader)
+    let mem_hdr = b.addr();
+    b.arm(0xE494_6004); // ldr r6, [r4], #4
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 3, 3, 6, LSL, 0)); // add r3, r3, r6
+    b.arm(dp_imm(AL, 2, true, 5, 5, 1, 0)); // subs r5, r5, #1
+    let j_mem_back = b.arm(0);
+    b.patch_arm(j_mem_back, b_cond(NE, j_mem_back, mem_hdr));
+    b.arm(bx(AL, 14));
+
+    // Tight VFP matvec-style loop (<= 13 VFP regs: loop-persistent locked VfpCache).
+    let vfp_loop_fn = b.addr();
+    b.arm(dp_imm(AL, OP_ADD, false, 0, 0, 0, 0)); // add r0, r0, #0 (preheader)
+    let vfp_hdr = b.addr();
+    b.arm(0xED90_1A00); // vldr s2, [r0, #0]
+    b.arm(vfp_dp(AL, false, 0b0000, false, 0, 2, 1)); // vmla.f32 s0, s2, s1
+    b.arm(dp_imm(AL, OP_ADD, false, 0, 0, 4, 0)); // add r0, r0, #4
+    b.arm(dp_imm(AL, 2, true, 5, 5, 1, 0)); // subs r5, r5, #1
+    let j_vfp_back = b.arm(0);
+    b.patch_arm(j_vfp_back, b_cond(NE, j_vfp_back, vfp_hdr));
+    b.arm(bx(AL, 14));
+
+    // Recursive callee that kills flags on entry (`cmp r0, #1; bxle lr; ...; bl fib`).
+    let fib_fn = b.addr();
+    b.arm(dp_imm(AL, 10, true, 0, 0, 1, 0)); // cmp r0, #1
+    b.arm(bx(13, 14)); // bxle lr
+    b.arm(0xE92D_4010); // push {r4, lr}
+    b.arm(dp_reg_imm(AL, OP_MOV, false, 0, 4, 0, LSL, 0)); // mov r4, r0
+    b.arm(dp_imm(AL, 2, false, 0, 0, 1, 0)); // sub r0, r0, #1
+    let j_fib1 = b.arm(0);
+    b.patch_arm(j_fib1, bl_cond(AL, j_fib1, fib_fn));
+    b.arm(0xE8BD_8010); // pop {r4, pc}
+
+    let program = Program {
+        text: Segment { base: SYNTH_BASE, bytes: b.bytes },
+        seeds: vec![
+            (main_fn, SeedSource::Entry),
+            (pure_leaf, SeedSource::Call),
+            (mem_loop_fn, SeedSource::Entry),
+            (vfp_loop_fn, SeedSource::Entry),
+            (fib_fn, SeedSource::Entry),
+        ],
+        slots: None,
+    };
+
+    for options in [
+        CompileOptions::default(),
+        CompileOptions::turbo_fastmem(None),
+        CompileOptions {
+            memory_mode: MemoryMode::Fastmem { mask: Some(0x00FF_FFFF) },
+            emit_budget_checks: false,
+            verify_return_pc: false,
+            ..CompileOptions::default()
+        },
+    ] {
+        let image = compile_program(0xDEAD_BEEF, 0xABCD_EF01, &program, &[], options, |_, _| {});
+        assert_eq!(image.flags, options.cache_flags());
+        let stats = audit_aot_image(&image);
+        println!("Turbo/Fastmem x64 audit ({:?}) passed: {stats:?}", options.memory_mode);
+        assert!(stats.total_insns > 50);
+    }
 }

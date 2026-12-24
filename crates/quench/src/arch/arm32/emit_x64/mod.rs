@@ -2,18 +2,19 @@
 //!
 //! Register allocation inside x86_64 AOT execution (`extern "sysv64"`):
 //! - `rbx`:   `*mut ExecContext` (`offset 0` is `Arm32Context`, so `[rbx + CTX_R0 + i*4]` holds `r[0..15]`)
-//! - `r12`:   `ctx.read_pages` (`*const *mut u8`)
-//! - `r13`:   `ctx.write_pages` (`*const *mut u8`)
+//! - `r12`:   `ctx.read_pages` (`*const *mut u8`) or `Fastmem` arena base (`*mut u8`)
 //! - `r14d`:  `ctx.budget` (`i32`)
 //! - `r15d`:  Packed guest `NZCV` in bits `[31:28]` (`N=31, Z=30, C=29, V=28`), bits `[27:0] == 0`
 //! - `edi`:   Pinned guest `r0`
 //! - `esi`:   Pinned guest `r1`
-//! - `r8d`:   Pinned guest `r13` (`sp`)
+//! - `ebp`:   Pinned guest `r2`
+//! - `r13d`:  Pinned guest `r3`
 //! - `r9d`:   Pinned guest `r4`
+//! - `r8d`:   Pinned guest `r13` (`sp`)
 //! - `rax, rcx, rdx, r10, r11`: Scratch GPRs (caller-saved; `r10`/`r11` preserved across memory helpers)
-//! - `xmm0..xmm7`: Scalar SSE2 float/double scratch (`vfp` array lives at `[rbx + CTX_VFP]`)
-//! - `xmm8..xmm15`: Per-basic-block VFP register cache (preserved across memory & `VfpToInt` slow stubs)
-//! - `rsp`: 16-byte aligned inside every AOT function body (`push rbp; mov rbp, rsp` on entry).
+//! - `xmm0..xmm2`: Scalar SSE2 float/double scratch (`vfp` array lives at `[rbx + CTX_VFP]`)
+//! - `xmm3..xmm15`: Per-basic-block 13-slot VFP register cache (preserved across memory, `VfpToInt`, `VfpVector`, & `MediaParallel` stubs)
+//! - `rsp`: 16-byte aligned inside every AOT function body (`sub rsp, 8` on entry, `add rsp, 8; ret` on exit).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -25,11 +26,14 @@ use crate::arch::arm32::discover::{
 use crate::arch::GuestArch;
 use crate::backend::x64::{
     cc, AluOp, ShiftOp, X64Buf, R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX,
-    RSI, RSP, XMM8,
+    RSI, RSP, XMM3,
 };
 use crate::backend::HostArch;
 use crate::binary::{BinaryLayout, NO_ORIGIN};
-use crate::runtime::{CompileOptions, CompiledImage, MAX_OVERRIDES};
+use crate::runtime::{CompileOptions, CompiledImage, MemoryMode, MAX_OVERRIDES};
+
+pub(crate) const VFP_BASE_XMM: u8 = XMM3;
+pub(crate) const VFP_SLOTS: usize = 13;
 
 mod mem_media;
 mod vfp_thumb;
@@ -235,13 +239,15 @@ pub(crate) fn cmp_eax_imm32(buf: &mut X64Buf, imm: u32) {
     buf.emit_u32(imm);
 }
 
-/// Returns the permanently pinned host GPR for the top-4 hot guest registers
-/// (`r0 -> RDI`, `r1 -> RSI`, `r4 -> R9`, `r13/sp -> R8`).
+/// Returns the permanently pinned host GPR for the top-6 hot guest registers
+/// (`r0 -> RDI`, `r1 -> RSI`, `r2 -> RBP`, `r3 -> R13`, `r4 -> R9`, `r13/sp -> R8`).
 #[inline(always)]
 pub(crate) const fn pinned_gpr(guest_reg: u32) -> Option<u8> {
     match guest_reg {
         0 => Some(RDI),
         1 => Some(RSI),
+        2 => Some(RBP),
+        3 => Some(R13),
         4 => Some(R9),
         13 => Some(R8),
         _ => None,
@@ -379,6 +385,7 @@ struct FnScratch {
     label_map: Vec<(u32, u32)>,
     resumable_labels: Vec<u32>,
     spans: Vec<(u32, u32)>,
+    has_simple_loop: bool,
 }
 
 pub(crate) struct LocalPatch {
@@ -400,6 +407,9 @@ pub(crate) struct BudgetExit {
     pub disp_pos: usize,
     pub guest_addr: u32,
     pub count: u32,
+    pub vfp_flush: Vec<(u8, VfpReg)>,
+    pub promoted_r10: Option<u32>,
+    pub promoted_r11: Option<u32>,
 }
 
 #[allow(dead_code)]
@@ -473,8 +483,16 @@ pub(crate) enum ColdTail {
         j_vec: usize,
         resume_pos: usize,
         packed: u32,
-        pre_slots: [Option<VfpSlot>; 8],
-        post_slots: [Option<VfpSlot>; 8],
+        pre_slots: [Option<VfpSlot>; VFP_SLOTS],
+        post_slots: [Option<VfpSlot>; VFP_SLOTS],
+        reload_vfp_ptr: bool,
+    },
+    VfpVectorRun {
+        j_vec: usize,
+        resume_pos: usize,
+        packed_ops: Vec<u32>,
+        pre_slots: [Option<VfpSlot>; VFP_SLOTS],
+        post_slots: [Option<VfpSlot>; VFP_SLOTS],
         reload_vfp_ptr: bool,
     },
     VfpToInt {
@@ -486,6 +504,21 @@ pub(crate) enum ColdTail {
         src_idx: u8,
         dst_xmm: u8,
         dst_sd: u8,
+    },
+    LoopExitLocal {
+        j_exit: usize,
+        target_label: u32,
+        vfp_slots: [Option<VfpSlot>; VFP_SLOTS],
+        promoted_r10: Option<u32>,
+        promoted_r11: Option<u32>,
+    },
+    LoopExitJump {
+        j_exit: usize,
+        target: u32,
+        target_thumb: bool,
+        vfp_slots: [Option<VfpSlot>; VFP_SLOTS],
+        promoted_r10: Option<u32>,
+        promoted_r11: Option<u32>,
     },
 }
 
@@ -528,7 +561,7 @@ pub(crate) struct VfpSlot {
 
 #[derive(Default)]
 pub(crate) struct VfpCache {
-    pub(crate) slots: [Option<VfpSlot>; 8], // slot i -> XMM8 + i
+    pub(crate) slots: [Option<VfpSlot>; VFP_SLOTS], // slot i -> VFP_BASE_XMM + i (XMM3..XMM15)
     clock: u32,
 }
 
@@ -539,10 +572,34 @@ impl VfpCache {
     }
 
     #[inline(always)]
+    pub(crate) fn is_full(&self) -> bool {
+        self.slots.iter().all(|s| s.is_some())
+    }
+
+    #[inline(always)]
     fn next_tick(&mut self) -> u32 {
         self.clock = self.clock.wrapping_add(1);
         self.clock
     }
+}
+
+struct SimpleLoop {
+    header_idx: usize,
+    back_idx: usize,
+    header_addr: u32,
+    vfp_regs: Vec<VfpReg>,
+    vfp_written_regs: Vec<VfpReg>,
+    promoted_r10: Option<u32>,
+    promoted_r11: Option<u32>,
+}
+
+pub(crate) struct ActiveLoop {
+    #[allow(dead_code)]
+    pub(crate) header_idx: usize,
+    pub(crate) back_idx: usize,
+    pub(crate) header_addr: u32,
+    pub(crate) body_pos: usize,
+    pub(crate) vfp_written_regs: Vec<VfpReg>,
 }
 
 pub(crate) struct FnEmitter<'a> {
@@ -550,6 +607,7 @@ pub(crate) struct FnEmitter<'a> {
     pub text: &'a Segment,
     pub(crate) known_targets: &'a AddrBitSet,
     pub(crate) leaf_targets: &'a AddrBitSet,
+    pub(crate) pure_return_targets: &'a AddrBitSet,
     pub labels: &'a [u32],
     pub mode: Mode,
     #[allow(dead_code)]
@@ -567,12 +625,17 @@ pub(crate) struct FnEmitter<'a> {
     pub current_live_flags: u8,
     pub defer_flags: bool,
     pub deferred_kind: Option<FlagKind>,
+    pub suppress_vfp_vector_check: bool,
     pub vfp_ptr_live: bool,
     pub next_vfp_ptr_live: bool,
     pub fwd_gpr: Option<(u32, u8)>,
     pub last_store: Option<(u32, u8)>,
     pub next_fwd_gpr: Option<(u32, u8)>,
     pub vfp_cache: VfpCache,
+    pub(crate) locked_vfp_mask: u16,
+    pub(crate) promoted_r10: Option<u32>,
+    pub(crate) promoted_r11: Option<u32>,
+    pub(crate) active_loop: Option<ActiveLoop>,
 }
 
 /// Compiles a guest binary image described by `layout` and `raw` into a position-independent x86_64 [`CompiledImage`].
@@ -735,22 +798,39 @@ pub fn compile_program(
     let done_funcs = AtomicUsize::new(0);
     const CHUNK: usize = 256;
 
-    let compile_all = |leaf_targets_out: &mut AddrBitSet| -> Vec<CompiledChunk> {
-        let leaf_flags: Vec<bool> = dedup_funcs
+    let compile_all = |leaf_targets_out: &mut AddrBitSet,
+                       pure_return_targets_out: &mut AddrBitSet,
+                       kills_flags_out: &mut AddrBitSet|
+     -> Vec<CompiledChunk> {
+        let flags: Vec<(bool, bool, bool)> = dedup_funcs
             .par_iter()
             .map(|func| {
                 let f_key = key(func.entry, func.mode);
-                known_targets.contains(f_key)
-                    && !override_map.contains(f_key)
-                    && is_pure_leaf_function(&program.text, func)
+                if known_targets.contains(f_key) && !override_map.contains(f_key) {
+                    let is_leaf = is_pure_leaf_function(&program.text, func);
+                    let is_pure_ret = is_leaf && is_pure_return_function(&program.text, func);
+                    let kills_flags = is_kills_flags_on_entry(&program.text, func);
+                    (is_leaf, is_pure_ret, kills_flags)
+                } else {
+                    (false, false, false)
+                }
             })
             .collect();
-        for (func, is_leaf) in dedup_funcs.iter().zip(leaf_flags) {
+        for (func, (is_leaf, is_pure_ret, kills_flags)) in dedup_funcs.iter().zip(flags) {
+            let f_key = key(func.entry, func.mode);
             if is_leaf {
-                leaf_targets_out.insert(key(func.entry, func.mode));
+                leaf_targets_out.insert(f_key);
+                if is_pure_ret {
+                    pure_return_targets_out.insert(f_key);
+                }
+            }
+            if kills_flags {
+                kills_flags_out.insert(f_key);
             }
         }
         let leaf_targets: &AddrBitSet = leaf_targets_out;
+        let pure_return_targets: &AddrBitSet = pure_return_targets_out;
+        let kills_flags_on_entry: &AddrBitSet = kills_flags_out;
 
         dedup_funcs
             .par_chunks(CHUNK)
@@ -769,6 +849,8 @@ pub fn compile_program(
                         program,
                         &known_targets,
                         leaf_targets,
+                        pure_return_targets,
+                        kills_flags_on_entry,
                         (base_idx + i) as u32,
                         func,
                         options,
@@ -785,15 +867,25 @@ pub fn compile_program(
     };
 
     let mut leaf_targets = AddrBitSet::for_segment(&program.text);
-    let compile_seq = |leaf_targets_out: &mut AddrBitSet| -> Vec<CompiledChunk> {
+    let mut pure_return_targets = AddrBitSet::for_segment(&program.text);
+    let mut kills_flags_on_entry = AddrBitSet::for_segment(&program.text);
+    let compile_seq = |leaf_targets_out: &mut AddrBitSet,
+                       pure_return_targets_out: &mut AddrBitSet,
+                       kills_flags_out: &mut AddrBitSet|
+     -> Vec<CompiledChunk> {
         let mut scratch = FnScratch::default();
         for func in &dedup_funcs {
             let f_key = key(func.entry, func.mode);
-            if known_targets.contains(f_key)
-                && !override_map.contains(f_key)
-                && is_pure_leaf_function(&program.text, func)
-            {
-                leaf_targets_out.insert(f_key);
+            if known_targets.contains(f_key) && !override_map.contains(f_key) {
+                if is_pure_leaf_function(&program.text, func) {
+                    leaf_targets_out.insert(f_key);
+                    if is_pure_return_function(&program.text, func) {
+                        pure_return_targets_out.insert(f_key);
+                    }
+                }
+                if is_kills_flags_on_entry(&program.text, func) {
+                    kills_flags_out.insert(f_key);
+                }
             }
         }
         dedup_funcs
@@ -813,6 +905,8 @@ pub fn compile_program(
                         program,
                         &known_targets,
                         leaf_targets_out,
+                        pure_return_targets_out,
+                        kills_flags_out,
                         (base_idx + i) as u32,
                         func,
                         options,
@@ -836,19 +930,29 @@ pub fn compile_program(
             .thread_name(|i| format!("aot-{i}"))
             .build();
         match pool {
-            Ok(pool) => pool.install(|| compile_all(&mut leaf_targets)),
-            Err(_) => compile_seq(&mut leaf_targets),
+            Ok(pool) => pool.install(|| {
+                compile_all(&mut leaf_targets, &mut pure_return_targets, &mut kills_flags_on_entry)
+            }),
+            Err(_) => {
+                compile_seq(&mut leaf_targets, &mut pure_return_targets, &mut kills_flags_on_entry)
+            }
         }
     } else if dedup_funcs.len() < CHUNK * 2 {
-        compile_seq(&mut leaf_targets)
+        compile_seq(&mut leaf_targets, &mut pure_return_targets, &mut kills_flags_on_entry)
     } else {
-        compile_all(&mut leaf_targets)
+        compile_all(&mut leaf_targets, &mut pure_return_targets, &mut kills_flags_on_entry)
     };
 
     #[cfg(debug_assertions)]
     for chunk in &compiled_chunks {
         for fm in &chunk.funcs {
             let f_key = key(fm.entry, fm.mode);
+            if pure_return_targets.contains(f_key) {
+                assert!(
+                    leaf_targets.contains(f_key),
+                    "pure_return_targets must be a subset of leaf_targets for 0x{f_key:08X}"
+                );
+            }
             if leaf_targets.contains(f_key) {
                 let rs = fm.reloc_start as usize;
                 let re = rs + fm.reloc_len as usize;
@@ -872,7 +976,7 @@ pub fn compile_program(
     let total_labels: usize = compiled_chunks.iter().map(|c| c.labels.len()).sum();
     let total_relocs: usize = compiled_chunks.iter().map(|c| c.relocs.len()).sum();
     let mut final_buf = X64Buf::with_capacity(4096 + total_code + override_keys.len() * 96);
-    let stubs = emit_runtime_stubs(&mut final_buf);
+    let stubs = emit_runtime_stubs(&mut final_buf, options.emit_budget_checks);
 
     let mut prologue_bytes = FxU32Map::with_capacity(total_funcs);
     let mut body_bytes = FxU32Map::with_capacity(total_funcs);
@@ -885,6 +989,10 @@ pub fn compile_program(
 
     let mut func_idx: u32 = 0;
     for chunk in compiled_chunks {
+        let pad = (32 - (final_buf.pos() & 31)) & 31;
+        if pad != 0 {
+            final_buf.nop_n(pad);
+        }
         let chunk_base = final_buf.pos();
         final_buf.bytes.extend_from_slice(&chunk.code);
         for &(disp_pos, kind) in &chunk.relocs {
@@ -963,6 +1071,7 @@ pub fn compile_program(
     CompiledImage {
         guest_arch: GuestArch::Arm32,
         host_arch: HostArch::X86_64,
+        flags: options.cache_flags(),
         program_id,
         text_hash,
         enter_offset: stubs.enter as u32,
@@ -1046,9 +1155,11 @@ pub(crate) fn emit_restore_host_mxcsr_buf(buf: &mut X64Buf) {
     buf.emit_u32((offsets::HOST_MXCSR as i32) as u32);
 }
 
-fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
-    // 1. sync_out: flushes r15d (NZCV), r14d (budget), and pinned GPRs (r0=edi, r1=esi, r4=r9d, r13=r8d).
-    //    Uses ONLY RAX so RCX, RDX, RSI, RDI, R8, R9, R10, R11 are preserved.
+fn emit_runtime_stubs(buf: &mut X64Buf, emit_budget_checks: bool) -> RuntimeStubs {
+    let r14_off = if emit_budget_checks { offsets::CTX_BUDGET } else { offsets::CTX_DEPTH };
+    // 1. sync_out: flushes r15d (NZCV), r14d (budget or depth), and pinned GPRs
+    //    (r0=edi, r1=esi, r2=ebp, r3=r13d, r4=r9d, r13=r8d).
+    //    Uses ONLY RAX so RCX, RDX, RSI, RDI, RBP, R13, R8, R9, R10, R11 are preserved.
     let sync_out = buf.pos();
     for (shift, off) in [
         (31u8, offsets::CTX_N),
@@ -1063,14 +1174,17 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
         }
         buf.str_r8_mem(RAX, RBX, off as i32);
     }
-    buf.str_r32_mem(R14, RBX, offsets::CTX_BUDGET as i32);
+    buf.str_r32_mem(R14, RBX, r14_off as i32);
     buf.str_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
     buf.str_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
+    buf.str_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
+    buf.str_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
     buf.str_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
     buf.str_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
     buf.ret();
 
-    // 2. sync_in: reloads r15d (NZCV), r14d (budget), r12/r13 (pages), and pinned GPRs (r0, r1, r4, r13).
+    // 2. sync_in: reloads r15d (NZCV), r14d (budget or depth), r12 (read_pages / fastmem base),
+    //    and pinned GPRs (r0, r1, r2, r3, r4, r13).
     //    Uses ONLY RAX so caller-held scratch registers remain intact.
     let sync_in = buf.pos();
     for (i, (shift, off)) in [
@@ -1091,19 +1205,19 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
             buf.alu_r32_r32(AluOp::Or, R15, RAX);
         }
     }
-    buf.ldr_r32_mem(R14, RBX, offsets::CTX_BUDGET as i32);
+    buf.ldr_r32_mem(R14, RBX, r14_off as i32);
     buf.ldr_r64_mem(R12, RBX, offsets::CTX_READ_PAGES as i32);
-    buf.ldr_r64_mem(R13, RBX, offsets::CTX_WRITE_PAGES as i32);
     buf.ldr_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
     buf.ldr_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
+    buf.ldr_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
+    buf.ldr_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
     buf.ldr_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
     buf.ldr_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
     buf.ret();
 
-    // invoke_r11 helper: establishes matching [rbp] frame before jumping into target body.
+    // invoke_r11 helper: establishes matching 8-byte frame (RSP % 16 == 0) before jumping into target body.
     let invoke_r11 = buf.pos();
-    buf.push_r64(RBP);
-    buf.mov_r64_r64(RBP, RSP);
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
     buf.jmp_r64(R11);
 
     // 3. enter(rdi = ec, rsi = target_body_rx)
@@ -1142,16 +1256,15 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
     buf.ret();
 
     // 4. Slow memory read stubs (input: r10d = addr; output: eax = val;
-    //    preserves RDI, RSI, R8, R9, R10, R11, XMM8..XMM15, RBX, R12..R15)
+    //    preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15)
     let emit_slow_read = |buf: &mut X64Buf, fn_off: u16| -> usize {
         let start = buf.pos();
-        buf.push_r64(RBP);
-        buf.mov_r64_r64(RBP, RSP);
-        buf.alu_r64_imm32(AluOp::Sub, RSP, 96);
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 144);
         buf.str_r64_mem(R10, RSP, 0);
         buf.str_r64_mem(R11, RSP, 8);
-        for i in 0..8u8 {
-            buf.movsd_store(RSP, 32 + (i as i32) * 8, XMM8 + i);
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_store(RSP, 32 + (i as i32) * 8, VFP_BASE_XMM + i);
         }
         buf.call_to(sync_out);
         buf.mov_r64_r64(RDI, RBX);
@@ -1161,14 +1274,14 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
         buf.str_r32_mem(RAX, RSP, 16);
         buf.call_to(sync_in);
         emit_sync_mxcsr_from_fpscr(buf);
-        for i in 0..8u8 {
-            buf.movsd_load(XMM8 + i, RSP, 32 + (i as i32) * 8);
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_load(VFP_BASE_XMM + i, RSP, 32 + (i as i32) * 8);
         }
         buf.ldr_r32_mem(RAX, RSP, 16);
         buf.ldr_r64_mem(R10, RSP, 0);
         buf.ldr_r64_mem(R11, RSP, 8);
-        buf.alu_r64_imm32(AluOp::Add, RSP, 96);
-        buf.pop_r64(RBP);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 144);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 8);
         buf.ret();
         start
     };
@@ -1177,16 +1290,15 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
     let slow_read32 = emit_slow_read(buf, offsets::FN_SLOW_READ32);
 
     // 5. Slow write / interpret / VFP helper stubs (input: r10d = arg1, r11d = arg2;
-    //    preserves RDI, RSI, R8, R9, R10, R11, XMM8..XMM15, RBX, R12..R15)
+    //    preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15)
     let emit_slow_write = |buf: &mut X64Buf, fn_off: u16, use_host_mxcsr: bool| -> usize {
         let start = buf.pos();
-        buf.push_r64(RBP);
-        buf.mov_r64_r64(RBP, RSP);
-        buf.alu_r64_imm32(AluOp::Sub, RSP, 80);
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 128);
         buf.str_r64_mem(R10, RSP, 0);
         buf.str_r64_mem(R11, RSP, 8);
-        for i in 0..8u8 {
-            buf.movsd_store(RSP, 16 + (i as i32) * 8, XMM8 + i);
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_store(RSP, 16 + (i as i32) * 8, VFP_BASE_XMM + i);
         }
         buf.call_to(sync_out);
         buf.mov_r64_r64(RDI, RBX);
@@ -1200,13 +1312,13 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
         if use_host_mxcsr {
             emit_sync_mxcsr_from_fpscr(buf);
         }
-        for i in 0..8u8 {
-            buf.movsd_load(XMM8 + i, RSP, 16 + (i as i32) * 8);
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
         }
         buf.ldr_r64_mem(R10, RSP, 0);
         buf.ldr_r64_mem(R11, RSP, 8);
-        buf.alu_r64_imm32(AluOp::Add, RSP, 80);
-        buf.pop_r64(RBP);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 128);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 8);
         buf.ret();
         start
     };
@@ -1214,10 +1326,9 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
     let slow_write16 = emit_slow_write(buf, offsets::FN_SLOW_WRITE16, true);
     let slow_write32 = emit_slow_write(buf, offsets::FN_SLOW_WRITE32, true);
 
-    // 6. Indirect call & indirect jump (uses 8192-slot direct-mapped icache; preserves RDI/RSI/R8/R9)
+    // 6. Indirect call & indirect jump (uses 8192-slot direct-mapped icache; preserves RDI/RSI/RBP/R13/R8/R9)
     let indirect_call = buf.pos();
-    buf.push_r64(RBP);
-    buf.mov_r64_r64(RBP, RSP);
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
     let indirect_jump = buf.pos();
     buf.ldr_r32_mem(RAX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
     buf.ldr_u8_mem(RCX, RBX, offsets::CTX_THUMB as i32);
@@ -1258,19 +1369,21 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
     buf.patch_rel32(j_unw1, unwind_pos);
     buf.patch_rel32(j_unw2, unwind_pos);
     buf.str_imm32_mem(RBX, offsets::CTX_EXIT as i32, EXIT_UNWIND);
-    buf.pop_r64(RBP);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
     buf.ret();
 
     // 7. Interpret stub (input: r10d = addr, r11d = op)
     let interpret = emit_slow_write(buf, offsets::FN_INTERPRET, true);
 
     // 8. Media parallel helper stub (input: eax = packed, r10d = a, r11d = b -> eax = res;
-    //    preserves RDI, RSI, R8, R9 via sync_out/sync_in)
+    //    preserves RDI, RSI, RBP, R13, R8, R9, XMM3..XMM15 via sync_out/sync_in + stack spill)
     let media_parallel = buf.pos();
-    buf.push_r64(RBP);
-    buf.mov_r64_r64(RBP, RSP);
-    buf.alu_r64_imm32(AluOp::Sub, RSP, 16);
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 128);
     buf.str_r32_mem(RAX, RSP, 0);
+    for i in 0..VFP_SLOTS as u8 {
+        buf.movsd_store(RSP, 16 + (i as i32) * 8, VFP_BASE_XMM + i);
+    }
     buf.call_to(sync_out);
     buf.mov_r64_r64(RDI, RBX);
     buf.ldr_r32_mem(RSI, RSP, 0);
@@ -1281,9 +1394,12 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
     buf.str_r32_mem(RAX, RSP, 0);
     buf.call_to(sync_in);
     emit_sync_mxcsr_from_fpscr(buf);
+    for i in 0..VFP_SLOTS as u8 {
+        buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
+    }
     buf.ldr_r32_mem(RAX, RSP, 0);
-    buf.alu_r64_imm32(AluOp::Add, RSP, 16);
-    buf.pop_r64(RBP);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 128);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
     buf.ret();
 
     // 9. VFP vector & float-to-int helper stubs (input: r10d = packed)
@@ -1377,8 +1493,7 @@ fn emit_runtime_stubs(buf: &mut X64Buf) -> RuntimeStubs {
     buf.alu_r32_imm32(AluOp::And, RDX, !1u32 as i32);
     buf.str_r32_mem(RDX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
     buf.str_imm32_mem(RBX, offsets::CTX_EXIT as i32, EXIT_UNWIND);
-    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
-    buf.pop_r64(RBP);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 16);
     buf.ret();
     buf.patch_rel8(j_not_stale, buf.pos());
     buf.ret();
@@ -1414,8 +1529,7 @@ fn emit_override_wrapper(
 ) -> (usize, usize, Vec<Reloc>) {
     let mut relocs = Vec::new();
     let prologue = buf.pos();
-    buf.push_r64(RBP);
-    buf.mov_r64_r64(RBP, RSP);
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
     let body = buf.pos();
 
     buf.ldr_r64_mem(RAX, RBX, (offsets::OVERRIDES_BASE + (ovr_idx as u16) * 8) as i32);
@@ -1436,7 +1550,7 @@ fn emit_override_wrapper(
     relocs.push(Reloc { local_disp_pos: s2 as u32, kind: RelocKind::StubCall(StubId::SyncIn) });
     emit_sync_mxcsr_from_fpscr(buf);
 
-    buf.pop_r64(RBP);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
     buf.ret();
 
     // Null override slot fallback (e.g. modded `.code` without attached override):
@@ -1858,11 +1972,287 @@ fn is_pure_leaf_function(text: &Segment, func: &DedupFunc) -> bool {
     true
 }
 
+/// Returns true iff `func` is a guaranteed pure-return leaf (a strict subset of
+/// [`is_pure_leaf_function`]):
+/// - Its ONLY non-fallthrough exits are `BX lr` or `MOV pc, lr` (conditional or unconditional),
+/// - It NEVER writes `r14` (`lr`).
+///
+/// Same-mode callers (`caller_thumb == callee_thumb`) can elide the post-call return-PC check.
+fn is_pure_return_function(text: &Segment, func: &DedupFunc) -> bool {
+    for &addr in &func.instructions {
+        match func.mode {
+            Mode::Thumb => {
+                let Some(op16) = text.read16(addr) else {
+                    return false;
+                };
+                let op = op16 as u32;
+                match op >> 13 {
+                    0b010 if (op & (1 << 12)) == 0 && (op & (1 << 11)) == 0 && (op & (1 << 10)) != 0 => {
+                        let rd = (op & 7) | ((op >> 4) & 8);
+                        let rs = (op >> 3) & 0xF;
+                        match (op >> 8) & 3 {
+                            0 | 2 if rd == 14 => return false, // ADD/MOV lr, Rs
+                            2 if rd == 15 && rs != 14 => return false,
+                            3 if (op & (1 << 7)) != 0 || rs != 14 => return false,
+                            _ => {}
+                        }
+                    }
+                    0b101
+                        if (op & (1 << 12)) != 0
+                            && matches!((op >> 8) & 0xF, 0b1100 | 0b1101)
+                            && (op & (1 << 8)) != 0 =>
+                    {
+                        return false; // POP {..., pc}
+                    }
+                    _ => {}
+                }
+            }
+            Mode::Arm => {
+                let Some(op) = text.read32(addr) else {
+                    return false;
+                };
+                if (op >> 28) == 0xF {
+                    continue;
+                }
+                match (op >> 25) & 7 {
+                    0b000 => {
+                        if (op & 0x90) == 0x90 {
+                            if ((op >> 5) & 3) != 0 {
+                                let rn = (op >> 16) & 0xF;
+                                let rd = (op >> 12) & 0xF;
+                                let pre = (op & (1 << 24)) != 0;
+                                let load = (op & (1 << 20)) != 0;
+                                let writeback = !pre || (op & (1 << 21)) != 0;
+                                let kind = (op >> 5) & 3;
+                                let pair = kind >= 2 && !load;
+                                if (writeback && rn == 14)
+                                    || (load && rd == 14)
+                                    || (kind == 2 && !load && (rd == 13 || rd == 14))
+                                    || (pair && writeback && rn == 14)
+                                {
+                                    return false;
+                                }
+                            } else if (op & (1 << 24)) != 0 {
+                                let rd = (op >> 12) & 0xF;
+                                if rd == 14 {
+                                    return false;
+                                }
+                                if (op & (1 << 23)) != 0 {
+                                    let size = (op >> 21) & 3;
+                                    let load = (op & (1 << 20)) != 0;
+                                    if load && size == 0b01 && rd == 13 {
+                                        return false; // LDREXD r13, r14
+                                    }
+                                }
+                            } else {
+                                match (op >> 21) & 7 {
+                                    0b000 | 0b001 if ((op >> 16) & 0xF) == 14 => return false,
+                                    0b010 | 0b100..=0b111
+                                        if ((op >> 16) & 0xF) == 14 || ((op >> 12) & 0xF) == 14 =>
+                                    {
+                                        return false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if ((op >> 23) & 3) == 0b10 && (op & (1 << 20)) == 0 {
+                            let rd = (op >> 12) & 0xF;
+                            match (op >> 4) & 0xF {
+                                0b0000 => {
+                                    if (op & (1 << 21)) == 0 && rd == 14 {
+                                        return false; // MRS lr, CPSR
+                                    }
+                                }
+                                0b0001 if ((op >> 21) & 3) == 0b11 => {
+                                    if rd == 14 {
+                                        return false; // CLZ lr, Rm
+                                    }
+                                }
+                                0b0001 => {
+                                    if (op & 0x0FFF_FFFF) != 0x012F_FF1E {
+                                        return false;
+                                    }
+                                }
+                                0b0101 => {
+                                    if rd == 14 {
+                                        return false; // saturating into lr
+                                    }
+                                }
+                                kind if (kind & 0b1001) == 0b1000 => {
+                                    let rd_h = (op >> 16) & 0xF;
+                                    let rn_h = (op >> 12) & 0xF;
+                                    let hkind = (op >> 21) & 3;
+                                    if rd_h == 14 || (hkind == 0b10 && rn_h == 14) {
+                                        return false;
+                                    }
+                                }
+                                _ => return false,
+                            }
+                        } else {
+                            let opcode = (op >> 21) & 0xF;
+                            let rd = (op >> 12) & 0xF;
+                            let compare = (8..=11).contains(&opcode);
+                            if !compare && rd == 14 {
+                                return false;
+                            }
+                            if !compare && rd == 15 && (op & 0x0FFF_FFFF) != 0x01A0_F00E {
+                                return false;
+                            }
+                        }
+                    }
+                    0b001 if !((op >> 23) & 3 == 0b10 && (op & (1 << 20)) == 0) => {
+                        let opcode = (op >> 21) & 0xF;
+                        let rd = (op >> 12) & 0xF;
+                        if !(8..=11).contains(&opcode) && (rd == 14 || rd == 15) {
+                            return false;
+                        }
+                    }
+                    0b010 | 0b011 if (op >> 25) & 7 == 0b010 || (op & 0x10) == 0 => {
+                        let rn = (op >> 16) & 0xF;
+                        let rd = (op >> 12) & 0xF;
+                        let pre = (op & (1 << 24)) != 0;
+                        let writeback = !pre || (op & (1 << 21)) != 0;
+                        let load = (op & (1 << 20)) != 0;
+                        if (writeback && rn == 14) || (load && (rd == 14 || rd == 15)) {
+                            return false;
+                        }
+                    }
+                    0b011 => {
+                        let op1 = (op >> 20) & 0x1F;
+                        match op1 >> 3 {
+                            0b00 | 0b01 if ((op >> 12) & 0xF) == 14 => return false,
+                            0b10 if ((op >> 16) & 0xF) == 14
+                                || (op1 == 0b10100 && ((op >> 12) & 0xF) == 14) =>
+                            {
+                                return false;
+                            }
+                            0b11 if ((op >> 16) & 0xF) == 14 => return false,
+                            _ => {}
+                        }
+                    }
+                    0b100 => {
+                        let rn = (op >> 16) & 0xF;
+                        let writeback = (op & (1 << 21)) != 0;
+                        let load = (op & (1 << 20)) != 0;
+                        let list = op & 0xFFFF;
+                        if (writeback && rn == 14) || (load && (list & ((1 << 14) | (1 << 15))) != 0)
+                        {
+                            return false;
+                        }
+                    }
+                    0b110 => {
+                        if ((op >> 21) & 0x7F) == 0b110_0010 {
+                            let load = (op & (1 << 20)) != 0;
+                            let rt = (op >> 12) & 0xF;
+                            let rt2 = (op >> 16) & 0xF;
+                            if load && (rt == 14 || rt2 == 14) {
+                                return false;
+                            }
+                        } else {
+                            let writeback = (op & (1 << 21)) != 0;
+                            let rn = (op >> 16) & 0xF;
+                            if writeback && rn == 14 {
+                                return false;
+                            }
+                        }
+                    }
+                    0b111 if (op & 0x10) != 0 && matches!((op >> 8) & 0xF, 10 | 11) => {
+                        let load = (op & (1 << 20)) != 0;
+                        let rt = (op >> 12) & 0xF;
+                        if load && rt == 14 {
+                            return false;
+                        }
+                    }
+                    0b111
+                        if (op & 0x10) != 0
+                            && (op & 0x0FFF_0FFF) == 0x0E1D_0F70
+                            && ((op >> 12) & 0xF) == 14 =>
+                    {
+                        return false; // MRC TLS into lr
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Returns true iff starting from `func.entry`, linear straight-line flag-neutral ops reach an
+/// unconditional `FLAG_ALL` writer with `reads == 0` before any branch, call, or flag reader.
+fn is_kills_flags_on_entry(text: &Segment, func: &DedupFunc) -> bool {
+    let insns = &func.instructions;
+    let Ok(start_idx) = insns.binary_search(&func.entry) else {
+        return false;
+    };
+    let mut expected = func.entry;
+    for &addr in &insns[start_idx..insns.len().min(start_idx + 16)] {
+        if addr != expected {
+            return false;
+        }
+        let (reads, writes, falls_through, sz) = insn_flag_effect(func.mode, text, addr);
+        if reads != 0 {
+            return false;
+        }
+        if writes == FLAG_ALL {
+            return true;
+        }
+        if !falls_through {
+            return false;
+        }
+        expected = addr.wrapping_add(sz);
+    }
+    false
+}
+
+/// If `addr` is an unconditional direct `BL`/`BLX` targeting a `kills_flags_on_entry` function,
+/// returns `Some((0, FLAG_ALL))`.
+fn direct_bl_kills_flags(
+    mode: Mode,
+    text: &Segment,
+    addr: u32,
+    kills_flags_on_entry: &AddrBitSet,
+) -> Option<(u8, u8)> {
+    let t_key = match mode {
+        Mode::Arm => {
+            let op = text.read32(addr)?;
+            if op & 0xFE00_0000 == 0xFA00_0000 {
+                let s24 = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
+                let offset = (s24 << 2) | (((op >> 24) & 1) << 1);
+                key(addr.wrapping_add(8).wrapping_add(offset) & !1, Mode::Thumb)
+            } else if (op >> 28) == 0xE && ((op >> 25) & 7) == 0b101 && (op & (1 << 24)) != 0 {
+                let s24 = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
+                key(addr.wrapping_add(8).wrapping_add(s24 << 2), Mode::Arm)
+            } else {
+                return None;
+            }
+        }
+        Mode::Thumb => {
+            let op = text.read16(addr)? as u32;
+            if (op >> 11) != 0b11110 {
+                return None;
+            }
+            let second = text.read16(addr.checked_add(2)?)? as u32;
+            let high = ((((op & 0x7FF) << 21) as i32 >> 21) << 12) as u32;
+            let pc4 = addr.wrapping_add(4);
+            let target = pc4.wrapping_add(high).wrapping_add((second & 0x7FF) << 1);
+            match second >> 11 {
+                0b11111 => key(target, Mode::Thumb),
+                0b11101 => key(target & !3, Mode::Arm),
+                _ => return None,
+            }
+        }
+    };
+    kills_flags_on_entry.contains(t_key).then_some((0, FLAG_ALL))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_one_function_into(
     program: &Program,
     known_targets: &AddrBitSet,
     leaf_targets: &AddrBitSet,
+    pure_return_targets: &AddrBitSet,
+    kills_flags_on_entry: &AddrBitSet,
     func_idx: u32,
     func: &DedupFunc,
     options: CompileOptions,
@@ -1873,6 +2263,8 @@ fn compile_one_function_into(
         program,
         known_targets,
         leaf_targets,
+        pure_return_targets,
+        kills_flags_on_entry,
         func_idx,
         func,
         &func.labels,
@@ -1899,6 +2291,8 @@ fn compile_one_function_into(
             program,
             known_targets,
             leaf_targets,
+            pure_return_targets,
+            kills_flags_on_entry,
             func_idx,
             func,
             &resumable,
@@ -1908,6 +2302,12 @@ fn compile_one_function_into(
         scratch.resumable_labels = resumable;
     }
 
+    if scratch.has_simple_loop {
+        let pad = (32 - (chunk.code.len() & 31)) & 31;
+        if pad != 0 {
+            chunk.code.resize(chunk.code.len() + pad, 0x90);
+        }
+    }
     let base_off = chunk.code.len() as u32;
     chunk.code.extend_from_slice(scratch.buf.bytes());
 
@@ -2278,6 +2678,7 @@ fn compute_live_flags(
     text: &Segment,
     insns: &[u32],
     labels: &[u32],
+    kills_flags_on_entry: &AddrBitSet,
     live_after: &mut Vec<u8>,
     live_in: &mut Vec<u8>,
 ) {
@@ -2289,6 +2690,13 @@ fn compute_live_flags(
     let mut lbl_end = labels.len();
     for i in (0..insns.len()).rev() {
         let addr = insns[i];
+        if let Some((reads, writes)) = direct_bl_kills_flags(mode, text, addr, kills_flags_on_entry)
+        {
+            live_after[i] = FLAG_ALL;
+            live = (FLAG_ALL & !writes) | reads;
+            live_in[i] = live;
+            continue;
+        }
         let (reads, writes, falls_through, size) = insn_flag_effect(mode, text, addr);
         let next_in_same_block = match insns.get(i + 1) {
             Some(&next_addr) => {
@@ -2426,11 +2834,1091 @@ fn local_cond_branch(mode: Mode, op: u32, addr: u32, labels: &[u32]) -> Option<(
     }
 }
 
+#[inline(always)]
+fn cond_arm_return(op: u32) -> Option<(u32, bool)> {
+    let cond = op >> 28;
+    if cond >= 0xE {
+        return None;
+    }
+    match op & 0x0FFF_FFFF {
+        0x012F_FF1E => Some((cond, true)),  // BX<cond> lr
+        0x01A0_F00E => Some((cond, false)), // MOV<cond> pc, lr
+        _ => None,
+    }
+}
+
+fn loop_insn_size(mode: Mode, text: &Segment, addr: u32) -> u32 {
+    if mode == Mode::Thumb {
+        let op16 = text.read16(addr).unwrap_or(0);
+        let sec16 = addr.checked_add(2).and_then(|n| text.read16(n));
+        decode_thumb(op16, sec16, addr).1
+    } else {
+        4
+    }
+}
+
+/// Returns `(target, is_cond, is_call)` for direct `B`/`B<cond>`/`BL`/`BLX imm` instructions.
+fn direct_branch_target(mode: Mode, text: &Segment, addr: u32) -> Option<(u32, bool, bool)> {
+    match mode {
+        Mode::Arm => {
+            let op = text.read32(addr)?;
+            let cond = op >> 28;
+            if cond == 0xF {
+                if op & 0xFE00_0000 == 0xFA00_0000 {
+                    let s24 = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
+                    let offset = (s24 << 2) | (((op >> 24) & 1) << 1);
+                    return Some((addr.wrapping_add(8).wrapping_add(offset) & !1, false, true));
+                }
+                return None;
+            }
+            if ((op >> 25) & 7) == 0b101 {
+                let s24 = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
+                let target = addr.wrapping_add(8).wrapping_add(s24 << 2);
+                let is_call = (op & (1 << 24)) != 0;
+                return Some((target, cond < 0xE, is_call));
+            }
+            None
+        }
+        Mode::Thumb => {
+            let op = text.read16(addr)? as u32;
+            match op >> 13 {
+                0b110 if (op & (1 << 12)) != 0 => {
+                    let c = (op >> 8) & 0xF;
+                    if c < 14 {
+                        let s8 = (((op & 0xFF) << 24) as i32 >> 24) as u32;
+                        Some((addr.wrapping_add(4).wrapping_add(s8 << 1), true, false))
+                    } else {
+                        None
+                    }
+                }
+                0b111 => match op >> 11 {
+                    0b11100 => {
+                        let s11 = (((op & 0x7FF) << 21) as i32 >> 21) as u32;
+                        Some((addr.wrapping_add(4).wrapping_add(s11 << 1), false, false))
+                    }
+                    0b11110 => {
+                        let second = text.read16(addr.checked_add(2)?)? as u32;
+                        if !matches!(second >> 11, 0b11111 | 0b11101) {
+                            return None;
+                        }
+                        let high = ((((op & 0x7FF) << 21) as i32 >> 21) << 12) as u32;
+                        let pc4 = addr.wrapping_add(4);
+                        let target = pc4.wrapping_add(high).wrapping_add((second & 0x7FF) << 1);
+                        let target = if (second >> 11) == 0b11111 { target } else { target & !3 };
+                        Some((target, false, true))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+    }
+}
+
+fn prev_may_fallthrough(mode: Mode, text: &Segment, addr: u32) -> bool {
+    match mode {
+        Mode::Arm => {
+            let Some(op) = text.read32(addr) else { return false };
+            let cond = op >> 28;
+            if cond == 0xF {
+                return (op & 0xFE00_0000) == 0xFA00_0000
+                    || (op & 0xFFF0_00F0) == 0xF570_0010
+                    || matches!((op >> 25) & 7, 0b010 | 0b011);
+            }
+            if cond < 0xE {
+                return true;
+            }
+            match (op >> 25) & 7 {
+                0b101 => (op & (1 << 24)) != 0, // BL falls through; B does not
+                0b000 if ((op >> 23) & 3) == 0b10 && (op & (1 << 20)) == 0 => {
+                    !matches!((op >> 4) & 0xF, 0b0001) || ((op >> 21) & 3) == 0b11
+                }
+                0b000 | 0b001 => {
+                    let opcode = (op >> 21) & 0xF;
+                    let rd = (op >> 12) & 0xF;
+                    rd != 15 || (8..=11).contains(&opcode)
+                }
+                0b010 | 0b011 if (op >> 25) & 7 == 0b010 || (op & 0x10) == 0 => {
+                    let load = (op & (1 << 20)) != 0;
+                    let rd = (op >> 12) & 0xF;
+                    !(load && rd == 15)
+                }
+                0b100 => {
+                    let load = (op & (1 << 20)) != 0;
+                    let list = op & 0xFFFF;
+                    !(load && (list & (1 << 15)) != 0)
+                }
+                0b111 if (op & (1 << 24)) != 0 => false, // SVC
+                _ => true,
+            }
+        }
+        Mode::Thumb => {
+            let Some(op16) = text.read16(addr) else { return false };
+            let op = op16 as u32;
+            match op >> 13 {
+                0b010 if (op & (1 << 12)) == 0 && (op & (1 << 11)) == 0 && (op & (1 << 10)) != 0 => {
+                    let rd = (op & 7) | ((op >> 4) & 8);
+                    match (op >> 8) & 3 {
+                        0 | 2 => rd != 15,
+                        1 => true,
+                        _ => (op & (1 << 7)) != 0, // BLX falls through; BX does not
+                    }
+                }
+                0b101 if (op & (1 << 12)) != 0 && matches!((op >> 8) & 0xF, 0b1100 | 0b1101) => {
+                    (op & (1 << 8)) == 0
+                }
+                0b110 if (op & (1 << 12)) != 0 => ((op >> 8) & 0xF) < 14,
+                0b111 => (op >> 11) != 0b11100,
+                _ => true,
+            }
+        }
+    }
+}
+
+/// Conservative check for whether an instruction is allowed inside a single-basic-block simple loop
+/// (no calls, no indirect jumps, no `SVC`/`UDF`/interpret, no `LDM`/`STM`/`VLDM`/`VSTM`/`VMSR`/`VMRS`/
+/// `media_parallel`, no non-branch predicated ARM instructions, no unconditional `B` before `back_idx`).
+fn insn_allowed_in_simple_loop(mode: Mode, text: &Segment, addr: u32, is_back: bool) -> bool {
+    match mode {
+        Mode::Thumb => {
+            let Some(op16) = text.read16(addr) else { return false };
+            let op = op16 as u32;
+            match op >> 13 {
+                0b000 | 0b001 | 0b011 | 0b100 => true,
+                0b010 if (op & (1 << 12)) != 0 || (op & (1 << 11)) != 0 => true,
+                0b010 if (op & (1 << 10)) != 0 => {
+                    let rd = (op & 7) | ((op >> 4) & 8);
+                    match (op >> 8) & 3 {
+                        0 | 2 => rd != 15,
+                        1 => true,
+                        _ => false, // BX / BLX
+                    }
+                }
+                0b010 => true,
+                0b101 if (op & (1 << 12)) == 0 => true,
+                0b101 => matches!((op >> 8) & 0xF, 0b0000 | 0b0010 | 0b0110 | 0b1111)
+                    || (((op >> 8) & 0xF) == 0b1010 && ((op >> 6) & 3) != 2),
+                0b110 if (op & (1 << 12)) != 0 => ((op >> 8) & 0xF) < 14, // B<cond> only
+                0b110 => false, // LDMIA / STMIA
+                _ => is_back && (op >> 11) == 0b11100, // unconditional B only at back_idx
+            }
+        }
+        Mode::Arm => {
+            let Some(op) = text.read32(addr) else { return false };
+            let cond = op >> 28;
+            if cond == 0xF {
+                return (op & 0xFFF0_00F0) == 0xF570_0010 || matches!((op >> 25) & 7, 0b010 | 0b011);
+            }
+            if ((op >> 25) & 7) == 0b101 {
+                if (op & (1 << 24)) != 0 {
+                    return false; // BL
+                }
+                return cond < 0xE || is_back;
+            }
+            // Reject non-branch predicated instructions (they call `flush_vfp_cache()`).
+            if cond < 0xE {
+                return false;
+            }
+            match (op >> 25) & 7 {
+                0b000 => {
+                    if (op & 0x90) == 0x90 {
+                        if ((op >> 5) & 3) != 0 {
+                            let rn = (op >> 16) & 0xF;
+                            let rd = (op >> 12) & 0xF;
+                            let pre = (op & (1 << 24)) != 0;
+                            let load = (op & (1 << 20)) != 0;
+                            let writeback = !pre || (op & (1 << 21)) != 0;
+                            let kind = (op >> 5) & 3;
+                            let pair = kind >= 2 && !load;
+                            !(writeback && rn == 15 || load && rd == 15)
+                                && !(pair && ((rd & 1) != 0 || rd == 14))
+                        } else if (op & (1 << 24)) != 0 {
+                            let rd = (op >> 12) & 0xF;
+                            if (op & (1 << 23)) != 0 {
+                                let rm = op & 0xF;
+                                let size = (op >> 21) & 3;
+                                let load = (op & (1 << 20)) != 0;
+                                rd != 15 && !(size == 0b01 && (if load { rd } else { rm }) >= 14)
+                            } else {
+                                rd != 15
+                            }
+                        } else {
+                            match (op >> 21) & 7 {
+                                0b000 | 0b001 => ((op >> 16) & 0xF) != 15,
+                                0b010 | 0b100..=0b111 => {
+                                    ((op >> 16) & 0xF) != 15 && ((op >> 12) & 0xF) != 15
+                                }
+                                _ => false,
+                            }
+                        }
+                    } else if ((op >> 23) & 3) == 0b10 && (op & (1 << 20)) == 0 {
+                        let rd = (op >> 12) & 0xF;
+                        match (op >> 4) & 0xF {
+                            0b0000 => {
+                                if (op & (1 << 22)) != 0 {
+                                    false
+                                } else if (op & (1 << 21)) == 0 {
+                                    rd != 15
+                                } else {
+                                    (((op >> 16) & 0xF) & 0b0011) == 0
+                                }
+                            }
+                            0b0001 if ((op >> 21) & 3) == 0b11 => rd != 15,
+                            0b0101 => rd != 15,
+                            kind if (kind & 0b1001) == 0b1000 => {
+                                let rd_h = (op >> 16) & 0xF;
+                                let rn_h = (op >> 12) & 0xF;
+                                let hkind = (op >> 21) & 3;
+                                rd_h != 15 && !(hkind == 0b10 && rn_h == 15)
+                            }
+                            _ => false, // BX / BLX / other
+                        }
+                    } else {
+                        let opcode = (op >> 21) & 0xF;
+                        let rd = (op >> 12) & 0xF;
+                        rd != 15 || (8..=11).contains(&opcode)
+                    }
+                }
+                0b001 if (op >> 23) & 3 == 0b10 && (op & (1 << 20)) == 0 => {
+                    if (op & (1 << 21)) != 0 && ((op >> 16) & 0xF) == 0 {
+                        true
+                    } else {
+                        (op & (1 << 22)) == 0
+                            && !((op & (1 << 21)) == 0 && ((op >> 12) & 0xF) == 15)
+                            && !((op & (1 << 21)) != 0 && (((op >> 16) & 0xF) & 0b0011) != 0)
+                    }
+                }
+                0b001 => {
+                    let opcode = (op >> 21) & 0xF;
+                    let rd = (op >> 12) & 0xF;
+                    rd != 15 || (8..=11).contains(&opcode)
+                }
+                0b010 | 0b011 if (op >> 25) & 7 == 0b010 || (op & 0x10) == 0 => {
+                    let rn = (op >> 16) & 0xF;
+                    let rd = (op >> 12) & 0xF;
+                    let pre = (op & (1 << 24)) != 0;
+                    let writeback = !pre || (op & (1 << 21)) != 0;
+                    let load = (op & (1 << 20)) != 0;
+                    !(writeback && rn == 15 || load && rd == 15)
+                }
+                0b011 => {
+                    // Reject `media_parallel` (`op1 >> 3 == 0b00`).
+                    let op1 = (op >> 20) & 0x1F;
+                    let op2 = (op >> 5) & 7;
+                    match op1 >> 3 {
+                        0b01 => {
+                            let rd = (op >> 12) & 0xF;
+                            rd != 15
+                                && (matches!(
+                                    (op1 & 7, op2),
+                                    (0b000, 0 | 2 | 4 | 6) if op1 == 0b01000
+                                ) || matches!(
+                                    (op1 & 7, op2),
+                                    (0b000 | 0b010 | 0b011 | 0b100 | 0b110 | 0b111, 0b011)
+                                        | (0b011, 0b001 | 0b101)
+                                        | (0b111, 0b001 | 0b101)
+                                        | (0b010 | 0b110, 0b001)
+                                ) || (op1 == 0b01000 && op2 == 0b101)
+                                    || ((op2 & 1) == 0
+                                        && matches!((op1 >> 2) & 0b111, 0b010 | 0b011)))
+                        }
+                        0b10 => {
+                            let rd = (op >> 16) & 0xF;
+                            let ra = (op >> 12) & 0xF;
+                            rd != 15
+                                && !(op1 == 0b10100 && ra == 15)
+                                && matches!(op1, 0b10000 | 0b10100 | 0b10101)
+                        }
+                        _ => op1 == 0b11000 && op2 == 0 && ((op >> 16) & 0xF) != 15,
+                    }
+                }
+                0b100 => false, // LDM / STM
+                0b101 => false,
+                0b110 => {
+                    let coproc = (op >> 8) & 0xF;
+                    if coproc != 10 && coproc != 11 {
+                        return false;
+                    }
+                    if ((op >> 21) & 0x7F) == 0b110_0010 {
+                        // VMOV s, s+1, r, r2
+                        ((op >> 12) & 0xF) != 15 && ((op >> 16) & 0xF) != 15
+                    } else {
+                        // Allow scalar VLDR / VSTR only (reject VLDM / VSTM).
+                        let pre = (op & (1 << 24)) != 0;
+                        let writeback = (op & (1 << 21)) != 0;
+                        pre && !writeback
+                    }
+                }
+                0b111 if (op & (1 << 24)) != 0 => false, // SVC
+                0b111 if (op & 0x10) != 0 && matches!((op >> 8) & 0xF, 10 | 11) => {
+                    // Allow VMOV s, r / VMOV r, s only (reject VMSR / VMRS).
+                    let coproc = (op >> 8) & 0xF;
+                    let rt = (op >> 12) & 0xF;
+                    matches!((coproc, (op >> 21) & 7), (10 | 11, 0) | (11, 1)) && rt != 15
+                }
+                0b111 if (op & 0x10) != 0 => {
+                    let rd = (op >> 12) & 0xF;
+                    let data_cache =
+                        (op & 0x0FFF_0F10) == 0x0E07_0F10 && !matches!(op & 0xF, 5 | 7 | 13);
+                    ((op & 0x0FFF_0FFF) == 0x0E1D_0F70 && rd != 15) || data_cache
+                }
+                _ => {
+                    let coproc = (op >> 8) & 0xF;
+                    let negate = (op & (1 << 6)) != 0;
+                    let opc = (op >> 20) & 0b1011;
+                    if (coproc == 10 || coproc == 11)
+                        && matches!((opc, negate), (0b0000..=0b0011, _) | (0b1000, false))
+                    {
+                        true
+                    } else if (coproc == 10 || coproc == 11) && (opc, negate) == (0b1011, true) {
+                        let top = (op & (1 << 7)) != 0;
+                        matches!(
+                            ((op >> 16) & 0xF, top),
+                            (0b0000 | 0b0001 | 0b0100 | 0b0101 | 0b1000 | 0b1100 | 0b1101, _)
+                                | (0b0111, true)
+                        )
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LoopVfpStat {
+    reg: VfpReg,
+    read: bool,
+    write: bool,
+    no_lock: bool,
+    count: u32,
+}
+
+fn record_vfp_stat(stats: &mut Vec<LoopVfpStat>, reg: VfpReg, read: bool, write: bool, no_lock: bool) {
+    if let Some(s) = stats.iter_mut().find(|s| s.reg == reg) {
+        s.read |= read;
+        s.write |= write;
+        s.no_lock |= no_lock;
+        s.count = s.count.saturating_add(1);
+    } else {
+        stats.push(LoopVfpStat { reg, read, write, no_lock, count: 1 });
+    }
+}
+
+fn collect_loop_vfp_regs(
+    mode: Mode,
+    text: &Segment,
+    insns: &[u32],
+    header_idx: usize,
+    back_idx: usize,
+) -> (Vec<VfpReg>, Vec<VfpReg>) {
+    if mode != Mode::Arm {
+        return (Vec::new(), Vec::new());
+    }
+    let mut stats: Vec<LoopVfpStat> = Vec::new();
+    // Ops whose operands must ALL be locked if > VFP_SLOTS distinct regs exist:
+    let mut dp_dsts: Vec<VfpReg> = Vec::new();
+    let mut non_stream_regs: Vec<VfpReg> = Vec::new();
+    for &addr in &insns[header_idx..=back_idx] {
+        let Some(op) = text.read32(addr) else { continue };
+        if (op >> 28) != 0xE {
+            continue;
+        }
+        let coproc = (op >> 8) & 0xF;
+        if coproc != 10 && coproc != 11 {
+            continue;
+        }
+        let double = coproc == 11;
+        let sreg = |vd: u32, b: bool| -> u8 { (((vd << 1) | (b as u32)) & 31) as u8 };
+        let dreg = |vd: u32, b: bool| -> u8 { ((((b as u32) << 4) | vd) & 15) as u8 };
+        let vreg = |dbl: bool, idx: u8| if dbl { VfpReg::D(idx) } else { VfpReg::S(idx) };
+        match (op >> 25) & 7 {
+            0b110 => {
+                if ((op >> 21) & 0x7F) == 0b110_0010 {
+                    let load = (op & (1 << 20)) != 0;
+                    let (vm, m_bit) = (op & 0xF, (op & (1 << 5)) != 0);
+                    let (lo, hi) = if double {
+                        let dm = dreg(vm, m_bit);
+                        ((dm * 2) & 31, (dm * 2 + 1) & 31)
+                    } else {
+                        let sm = sreg(vm, m_bit);
+                        (sm, (sm + 1) & 31)
+                    };
+                    record_vfp_stat(&mut stats, VfpReg::S(lo), load, !load, false);
+                    record_vfp_stat(&mut stats, VfpReg::S(hi), load, !load, false);
+                    non_stream_regs.push(VfpReg::S(lo));
+                    non_stream_regs.push(VfpReg::S(hi));
+                } else {
+                    let load = (op & (1 << 20)) != 0;
+                    let (vd, d_bit) = ((op >> 12) & 0xF, (op & (1 << 22)) != 0);
+                    if double {
+                        let dd = dreg(vd, d_bit);
+                        record_vfp_stat(&mut stats, VfpReg::D(dd), !load, load, true);
+                    } else {
+                        let sd = sreg(vd, d_bit);
+                        record_vfp_stat(&mut stats, VfpReg::S(sd), !load, load, false);
+                    }
+                }
+            }
+            0b111 if (op & 0x10) != 0 => {
+                let load = (op & (1 << 20)) != 0;
+                let sn = sreg(
+                    (op >> 16) & 0xF,
+                    (coproc == 11 && ((op >> 21) & 7) == 1) || (op & (1 << 7)) != 0,
+                );
+                let r = VfpReg::S(sn);
+                record_vfp_stat(&mut stats, r, load, !load, false);
+                non_stream_regs.push(r);
+            }
+            0b111 => {
+                let (vd, vn, vm) = ((op >> 12) & 0xF, (op >> 16) & 0xF, op & 0xF);
+                let (d_bit, n_bit, m_bit) = (
+                    (op & (1 << 22)) != 0,
+                    (op & (1 << 7)) != 0,
+                    (op & (1 << 5)) != 0,
+                );
+                let (rd, rn, rm) = if double {
+                    (dreg(vd, d_bit), dreg(vn, n_bit), dreg(vm, m_bit))
+                } else {
+                    (sreg(vd, d_bit), sreg(vn, n_bit), sreg(vm, m_bit))
+                };
+                let negate = (op & (1 << 6)) != 0;
+                match ((op >> 20) & 0b1011, negate) {
+                    (0b0000..=0b0001, _) => {
+                        let (r_d, r_n, r_m) = (vreg(double, rd), vreg(double, rn), vreg(double, rm));
+                        record_vfp_stat(&mut stats, r_d, true, true, false);
+                        record_vfp_stat(&mut stats, r_n, true, false, false);
+                        record_vfp_stat(&mut stats, r_m, true, false, false);
+                        dp_dsts.push(r_d);
+                    }
+                    (0b0010..=0b0011, _) | (0b1000, false) => {
+                        let (r_d, r_n, r_m) = (vreg(double, rd), vreg(double, rn), vreg(double, rm));
+                        record_vfp_stat(&mut stats, r_d, false, true, false);
+                        record_vfp_stat(&mut stats, r_n, true, false, false);
+                        record_vfp_stat(&mut stats, r_m, true, false, false);
+                        dp_dsts.push(r_d);
+                    }
+                    (0b1011, true) => {
+                        let top = (op & (1 << 7)) != 0;
+                        match ((op >> 16) & 0xF, top) {
+                            (0b0000 | 0b0001, _) => {
+                                let (r_d, r_m) = (vreg(double, rd), vreg(double, rm));
+                                record_vfp_stat(&mut stats, r_d, false, true, false);
+                                record_vfp_stat(&mut stats, r_m, true, false, false);
+                                non_stream_regs.push(r_d);
+                                non_stream_regs.push(r_m);
+                            }
+                            (0b0100, _) => {
+                                let (r_d, r_m) = (vreg(double, rd), vreg(double, rm));
+                                record_vfp_stat(&mut stats, r_d, true, false, false);
+                                record_vfp_stat(&mut stats, r_m, true, false, false);
+                                non_stream_regs.push(r_d);
+                                non_stream_regs.push(r_m);
+                            }
+                            (0b0101, _) => {
+                                let r_d = vreg(double, rd);
+                                record_vfp_stat(&mut stats, r_d, true, false, false);
+                                non_stream_regs.push(r_d);
+                            }
+                            (0b0111, true) => {
+                                let (r_d, r_m) = if double {
+                                    (VfpReg::S(sreg(vd, d_bit)), VfpReg::D(rm))
+                                } else {
+                                    (VfpReg::D(dreg(vd, d_bit)), VfpReg::S(sreg(vm, m_bit)))
+                                };
+                                record_vfp_stat(&mut stats, r_d, false, true, false);
+                                record_vfp_stat(&mut stats, r_m, true, false, false);
+                                non_stream_regs.push(r_d);
+                                non_stream_regs.push(r_m);
+                            }
+                            (0b1000, _) => {
+                                let r_d = vreg(double, rd);
+                                let r_m = VfpReg::S(sreg(vm, m_bit));
+                                record_vfp_stat(&mut stats, r_d, false, true, false);
+                                record_vfp_stat(&mut stats, r_m, true, false, false);
+                                non_stream_regs.push(r_d);
+                                non_stream_regs.push(r_m);
+                            }
+                            (0b1100 | 0b1101, _) => {
+                                let r_d = VfpReg::S(sreg(vd, d_bit));
+                                let r_m = vreg(double, rm);
+                                record_vfp_stat(&mut stats, r_d, false, true, false);
+                                record_vfp_stat(&mut stats, r_m, true, false, false);
+                                non_stream_regs.push(r_d);
+                                non_stream_regs.push(r_m);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if stats.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    // Reject VFP loop persistence if any conflicting S/D alias widths appear in the loop.
+    for i in 0..stats.len() {
+        for j in (i + 1)..stats.len() {
+            if stats[i].reg.aliases(stats[j].reg) {
+                return (Vec::new(), Vec::new());
+            }
+        }
+    }
+    let mut lockable: Vec<LoopVfpStat> = stats.iter().copied().filter(|s| !s.no_lock).collect();
+    lockable.sort_unstable_by_key(|s| {
+        let tier = if s.read && s.write {
+            0u8
+        } else if s.write {
+            1u8
+        } else {
+            2u8
+        };
+        let (dbl, idx) = match s.reg {
+            VfpReg::S(x) => (0u8, x),
+            VfpReg::D(x) => (1u8, x),
+        };
+        (tier, std::cmp::Reverse(s.count), dbl, idx)
+    });
+    let cap = if stats.len() <= VFP_SLOTS {
+        VFP_SLOTS
+    } else {
+        let top13: Vec<VfpReg> = lockable.iter().take(VFP_SLOTS).map(|s| s.reg).collect();
+        let all_streamable = dp_dsts.iter().all(|r| top13.contains(r))
+            && non_stream_regs.iter().all(|r| top13.contains(r));
+        if all_streamable { VFP_SLOTS } else { VFP_SLOTS - 3 }
+    };
+    let chosen: Vec<LoopVfpStat> = lockable.into_iter().take(cap).collect();
+    let vfp_regs: Vec<VfpReg> = chosen.iter().map(|s| s.reg).collect();
+    let vfp_written: Vec<VfpReg> = chosen.iter().filter(|s| s.write).map(|s| s.reg).collect();
+    (vfp_regs, vfp_written)
+}
+
+#[inline(always)]
+fn cand_gpr_reg(g: u32, cand_r10: Option<u32>, cand_r11: Option<u32>) -> Option<u8> {
+    if let Some(p) = pinned_gpr(g) {
+        Some(p)
+    } else if cand_r10 == Some(g) {
+        Some(R10)
+    } else if cand_r11 == Some(g) {
+        Some(R11)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loop_promo_is_safe(
+    text: &Segment,
+    options: CompileOptions,
+    insns: &[u32],
+    labels: &[u32],
+    live_in: &[u8],
+    header_idx: usize,
+    back_idx: usize,
+    header_addr: u32,
+    cand_r10: Option<u32>,
+    cand_r11: Option<u32>,
+) -> bool {
+    let check_r10 = cand_r10.is_some();
+    let check_r11 = cand_r11.is_some();
+    for i in header_idx..=back_idx {
+        let addr = insns[i];
+        let Some(op) = text.read32(addr) else { return false };
+        let cond = op >> 28;
+        if cond == 0xF {
+            if (op & 0xFFF0_00F0) == 0xF570_0010 || matches!((op >> 25) & 7, 0b010 | 0b011) {
+                continue;
+            }
+            return false;
+        }
+        if ((op >> 25) & 7) == 0b101 {
+            continue; // B / B<cond> (emit_cond_test only uses RAX)
+        }
+        if cond < 0xE {
+            return false;
+        }
+        match (op >> 25) & 7 {
+            0b010 | 0b011 if (op >> 25) & 7 == 0b010 || (op & 0x10) == 0 => {
+                // Single transfer: allow immediate offset only.
+                if (op & (1 << 25)) != 0 {
+                    return false;
+                }
+                let rn = (op >> 16) & 0xF;
+                let rd = (op >> 12) & 0xF;
+                let pre = (op & (1 << 24)) != 0;
+                let writeback = !pre || (op & (1 << 21)) != 0;
+                let load = (op & (1 << 20)) != 0;
+                let imm = op & 0xFFF;
+                if rd == 15 {
+                    return false;
+                }
+                if options.fold_text_literals && load && rn == 15 && pre && !writeback {
+                    continue;
+                }
+                let rn_reg = cand_gpr_reg(rn, cand_r10, cand_r11);
+                let rd_reg = cand_gpr_reg(rd, cand_r10, cand_r11);
+                if check_r10 {
+                    if !pre {
+                        if rn_reg.is_none() || (load && rn == rd) {
+                            return false;
+                        }
+                    } else if !writeback && imm == 0 {
+                        if rn_reg.is_none() {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                if check_r11 && !load && rd_reg.is_none() {
+                    return false;
+                }
+            }
+            0b000 if (op & 0x90) == 0x90 => {
+                // Extra transfer: allow immediate halfword/signed-byte only (non-pair).
+                let kind = (op >> 5) & 3;
+                let load = (op & (1 << 20)) != 0;
+                let pair = kind >= 2 && !load;
+                let is_imm = (op & (1 << 22)) != 0;
+                if kind == 0 || pair || !is_imm {
+                    return false;
+                }
+                let rn = (op >> 16) & 0xF;
+                let rd = (op >> 12) & 0xF;
+                let pre = (op & (1 << 24)) != 0;
+                let writeback = !pre || (op & (1 << 21)) != 0;
+                let imm = ((op >> 4) & 0xF0) | (op & 0xF);
+                let rn_reg = cand_gpr_reg(rn, cand_r10, cand_r11);
+                let rd_reg = cand_gpr_reg(rd, cand_r10, cand_r11);
+                if check_r10 {
+                    if !pre {
+                        if rn_reg.is_none() || (load && rn == rd) {
+                            return false;
+                        }
+                    } else if !writeback && imm == 0 {
+                        if rn_reg.is_none() {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                if check_r11 && !load && rd_reg.is_none() {
+                    return false;
+                }
+            }
+            0b000 | 0b001 => {
+                if ((op >> 23) & 3) == 0b10 && (op & (1 << 20)) == 0 {
+                    if ((op >> 25) & 7) == 0b001 && (op & (1 << 21)) != 0 && ((op >> 16) & 0xF) == 0
+                    {
+                        continue; // NOP
+                    }
+                    return false;
+                }
+                let is_imm = (op & (1 << 25)) != 0;
+                if !is_imm
+                    && ((op & (1 << 4)) != 0
+                        || ((op >> 5) & 3) != 0
+                        || ((op >> 7) & 0x1F) != 0)
+                {
+                    return false; // shifted / reg-shift DP excluded
+                }
+                let opcode = (op >> 21) & 0xF;
+                let set_flags = (op & (1 << 20)) != 0;
+                let rn = (op >> 16) & 0xF;
+                let rd = (op >> 12) & 0xF;
+                let compare = (8..=11).contains(&opcode);
+                let logical = matches!(opcode, 0 | 1 | 8 | 9 | 12..=15);
+                if rd == 15 && !compare {
+                    return false;
+                }
+                let rn_reg = cand_gpr_reg(rn, cand_r10, cand_r11);
+                let rd_reg = cand_gpr_reg(rd, cand_r10, cand_r11);
+                // Check if `i == back_idx - 1` fuses with `back_idx -> header_addr` (so `set_nzcv` only
+                // runs on fallthrough exit AFTER promoted GPR write-back).
+                let fused_at_back = set_flags
+                    && i + 1 == back_idx
+                    && insns[i + 1] == addr.wrapping_add(4)
+                    && !has_label(labels, insns[i + 1])
+                    && fusable_flag_setter(Mode::Arm, op).is_some_and(|fk| {
+                        let bop = text.read32(insns[i + 1]).unwrap_or(0);
+                        local_cond_branch(Mode::Arm, bop, insns[i + 1], labels)
+                            .is_some_and(|(bc, tgt)| {
+                                tgt == header_addr
+                                    && fused_x86_cc(bc, fk).is_some()
+                                    && live_in[header_idx] == 0
+                            })
+                    });
+                if check_r11 && set_flags && !logical && !fused_at_back {
+                    return false;
+                }
+                if is_imm {
+                    match opcode {
+                        0 | 1 | 2 | 4 | 12 | 14 => {
+                            let mem_rmw = opcode != 14 && rd == rn && rd < 15 && rd_reg.is_none();
+                            if check_r10 && !mem_rmw && rd_reg.is_none() {
+                                return false;
+                            }
+                        }
+                        3 | 7 => {
+                            if check_r11 {
+                                return false;
+                            }
+                            if check_r10 && (rn_reg.is_none() || rd_reg.is_none()) {
+                                return false;
+                            }
+                        }
+                        5 | 6 => {
+                            if check_r10 && rd_reg.is_none() {
+                                return false;
+                            }
+                        }
+                        8 | 10 => {
+                            if check_r10 && rn_reg.is_none() {
+                                return false;
+                            }
+                        }
+                        9 | 11 => {
+                            if check_r10 {
+                                return false;
+                            }
+                        }
+                        13 | 15 => {
+                            if check_r10 && rd_reg.is_none() && set_flags {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                } else {
+                    let rm = op & 0xF;
+                    let rm_reg = cand_gpr_reg(rm, cand_r10, cand_r11);
+                    if check_r11 && rm_reg.is_none() {
+                        return false;
+                    }
+                    let mem_rmw = rd == rn
+                        && rd < 15
+                        && rd_reg.is_none()
+                        && rm_reg.is_some()
+                        && matches!(opcode, 0 | 1 | 2 | 4 | 12);
+                    match opcode {
+                        3 | 7 | 14 => {
+                            if check_r11 {
+                                return false;
+                            }
+                            if check_r10 && (rd_reg.is_none() || (opcode != 14 && rn_reg.is_none()))
+                            {
+                                return false;
+                            }
+                        }
+                        8 | 10 => {
+                            if check_r10 && rn_reg.is_none() {
+                                return false;
+                            }
+                        }
+                        9 | 11 => {
+                            if check_r10 {
+                                return false;
+                            }
+                        }
+                        13 => {}
+                        _ => {
+                            if check_r10 && !mem_rmw {
+                                match rd_reg {
+                                    None => return false,
+                                    Some(p)
+                                        if p == rm_reg.unwrap_or(R11)
+                                            && rd != rn
+                                            && opcode != 15 =>
+                                    {
+                                        return false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            0b110 => {
+                // Allow scalar VLDR/VSTR only when R11 isn't promoted; R10 only safe if imm==0 and rn pinned/promoted.
+                if ((op >> 21) & 0x7F) == 0b110_0010 || check_r11 {
+                    return false;
+                }
+                let coproc = (op >> 8) & 0xF;
+                let pre = (op & (1 << 24)) != 0;
+                let writeback = (op & (1 << 21)) != 0;
+                let rn = (op >> 16) & 0xF;
+                let imm = op & 0xFF;
+                if coproc != 10 || !pre || writeback {
+                    return false;
+                }
+                if check_r10 && (imm != 0 || cand_gpr_reg(rn, cand_r10, cand_r11).is_none()) {
+                    return false;
+                }
+            }
+            0b111 if (op & 0x10) == 0 => {
+                let coproc = (op >> 8) & 0xF;
+                if coproc != 10 && coproc != 11 {
+                    return false;
+                }
+                if check_r10 && options.emit_vfp_vectors {
+                    if let Some((_, true)) = vfp_thumb::decode_vfp_vec_packed(op) {
+                        return false; // VfpVector cold tail clobbers R10
+                    }
+                }
+                let opc = (op >> 20) & 0b1011;
+                let negate = (op & (1 << 6)) != 0;
+                if check_r10
+                    && (opc, negate) == (0b1011, true)
+                    && matches!((op >> 16) & 0xF, 0b1100 | 0b1101)
+                {
+                    return false; // VfpToInt cold tail clobbers R10
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_loop_gprs(
+    mode: Mode,
+    text: &Segment,
+    options: CompileOptions,
+    insns: &[u32],
+    labels: &[u32],
+    live_in: &[u8],
+    header_idx: usize,
+    back_idx: usize,
+    header_addr: u32,
+) -> (Option<u32>, Option<u32>) {
+    if mode != Mode::Arm {
+        return (None, None);
+    }
+    let mut reads = [0u32; 15];
+    let mut writes = [0u32; 15];
+    let mut bump_r = |r: u32| {
+        if r < 15 && pinned_gpr(r).is_none() {
+            reads[r as usize] = reads[r as usize].saturating_add(1);
+        }
+    };
+    let mut bump_w = |r: u32| {
+        if r < 15 && pinned_gpr(r).is_none() {
+            writes[r as usize] = writes[r as usize].saturating_add(1);
+        }
+    };
+    for &addr in &insns[header_idx..=back_idx] {
+        let Some(op) = text.read32(addr) else { continue };
+        if (op >> 28) != 0xE {
+            continue;
+        }
+        match (op >> 25) & 7 {
+            0b010 | 0b011 if (op >> 25) & 7 == 0b010 || (op & 0x10) == 0 => {
+                let rn = (op >> 16) & 0xF;
+                let rd = (op >> 12) & 0xF;
+                let pre = (op & (1 << 24)) != 0;
+                let writeback = !pre || (op & (1 << 21)) != 0;
+                let load = (op & (1 << 20)) != 0;
+                bump_r(rn);
+                if writeback {
+                    bump_w(rn);
+                }
+                if load {
+                    bump_w(rd);
+                } else {
+                    bump_r(rd);
+                }
+            }
+            0b000 if (op & 0x90) == 0x90 && ((op >> 5) & 3) != 0 => {
+                let rn = (op >> 16) & 0xF;
+                let rd = (op >> 12) & 0xF;
+                let pre = (op & (1 << 24)) != 0;
+                let writeback = !pre || (op & (1 << 21)) != 0;
+                let load = (op & (1 << 20)) != 0;
+                bump_r(rn);
+                if writeback {
+                    bump_w(rn);
+                }
+                if load {
+                    bump_w(rd);
+                } else {
+                    bump_r(rd);
+                }
+            }
+            0b000 | 0b001 if !(((op >> 23) & 3) == 0b10 && (op & (1 << 20)) == 0) => {
+                let opcode = (op >> 21) & 0xF;
+                let compare = (8..=11).contains(&opcode);
+                if !matches!(opcode, 13 | 15) {
+                    bump_r((op >> 16) & 0xF);
+                }
+                if (op & (1 << 25)) == 0 {
+                    bump_r(op & 0xF);
+                }
+                if !compare {
+                    bump_w((op >> 12) & 0xF);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut cands: Vec<u32> = (0..15u32)
+        .filter(|&g| pinned_gpr(g).is_none() && (reads[g as usize] > 0 || writes[g as usize] > 0))
+        .collect();
+    cands.sort_unstable_by_key(|&g| {
+        let w = writes[g as usize];
+        let tot = reads[g as usize].saturating_add(w);
+        (std::cmp::Reverse(w > 0), std::cmp::Reverse(tot), g)
+    });
+    let mut chosen_r10 = None;
+    for &c in &cands {
+        if loop_promo_is_safe(
+            text,
+            options,
+            insns,
+            labels,
+            live_in,
+            header_idx,
+            back_idx,
+            header_addr,
+            Some(c),
+            None,
+        ) {
+            chosen_r10 = Some(c);
+            break;
+        }
+    }
+    let mut chosen_r11 = None;
+    for &c in &cands {
+        if chosen_r10 == Some(c) {
+            continue;
+        }
+        if loop_promo_is_safe(
+            text,
+            options,
+            insns,
+            labels,
+            live_in,
+            header_idx,
+            back_idx,
+            header_addr,
+            chosen_r10,
+            Some(c),
+        ) {
+            chosen_r11 = Some(c);
+            break;
+        }
+    }
+    (chosen_r10, chosen_r11)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_simple_loops(
+    text: &Segment,
+    func: &DedupFunc,
+    known_targets: &AddrBitSet,
+    labels: &[u32],
+    live_in: &[u8],
+    options: CompileOptions,
+) -> Vec<SimpleLoop> {
+    let insns = &func.instructions;
+    let mode = func.mode;
+    let mut loops = Vec::new();
+    let mut min_next_header = 0usize;
+
+    for (header_idx, &header_addr) in insns.iter().enumerate() {
+        if header_idx < min_next_header || header_idx == 0 || header_addr == func.entry {
+            continue;
+        }
+        if !has_label(labels, header_addr) || known_targets.contains(key(header_addr, mode)) {
+            continue;
+        }
+        let prev_addr = insns[header_idx - 1];
+        let prev_sz = loop_insn_size(mode, text, prev_addr);
+        if prev_addr.wrapping_add(prev_sz) != header_addr
+            || !prev_may_fallthrough(mode, text, prev_addr)
+        {
+            continue;
+        }
+
+        // Scan forward through contiguous, label-free instructions to find the furthest direct back-edge.
+        let mut back_idx = None;
+        let mut expected = header_addr;
+        for (idx, &addr) in insns.iter().enumerate().skip(header_idx) {
+            if idx > header_idx && (addr != expected || has_label(labels, addr)) {
+                break;
+            }
+            if let Some((tgt, _is_cond, false)) = direct_branch_target(mode, text, addr) {
+                if tgt == header_addr && idx > header_idx {
+                    back_idx = Some(idx);
+                }
+            }
+            expected = addr.wrapping_add(loop_insn_size(mode, text, addr));
+        }
+        let Some(back_idx) = back_idx else {
+            continue;
+        };
+
+        // Ensure every instruction in `[header_idx..=back_idx]` is allowed.
+        if !(header_idx..=back_idx)
+            .all(|k| insn_allowed_in_simple_loop(mode, text, insns[k], k == back_idx))
+        {
+            continue;
+        }
+
+        // Ensure NO instruction outside `[header_idx..=back_idx]` directly branches/calls to `header_addr`.
+        let external_branch_to_header = (0..header_idx)
+            .chain((back_idx + 1)..insns.len())
+            .any(|k| {
+                direct_branch_target(mode, text, insns[k])
+                    .is_some_and(|(tgt, _, _)| tgt == header_addr)
+            });
+        if external_branch_to_header {
+            continue;
+        }
+
+        let (vfp_regs, vfp_written_regs) =
+            collect_loop_vfp_regs(mode, text, insns, header_idx, back_idx);
+        let (promoted_r10, promoted_r11) = plan_loop_gprs(
+            mode,
+            text,
+            options,
+            insns,
+            labels,
+            live_in,
+            header_idx,
+            back_idx,
+            header_addr,
+        );
+        if vfp_regs.is_empty() && promoted_r10.is_none() && promoted_r11.is_none() {
+            continue;
+        }
+        loops.push(SimpleLoop {
+            header_idx,
+            back_idx,
+            header_addr,
+            vfp_regs,
+            vfp_written_regs,
+            promoted_r10,
+            promoted_r11,
+        });
+        min_next_header = back_idx + 1;
+    }
+    loops
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_function_pass(
     program: &Program,
     known_targets: &AddrBitSet,
     leaf_targets: &AddrBitSet,
+    pure_return_targets: &AddrBitSet,
+    kills_flags_on_entry: &AddrBitSet,
     func_idx: u32,
     func: &DedupFunc,
     labels: &[u32],
@@ -2446,9 +3934,21 @@ fn emit_function_pass(
         &program.text,
         insns,
         labels,
+        kills_flags_on_entry,
         &mut scratch.live_after,
         &mut scratch.live_in,
     );
+
+    let simple_loops = find_simple_loops(
+        &program.text,
+        func,
+        known_targets,
+        labels,
+        &scratch.live_in,
+        options,
+    );
+    scratch.has_simple_loop = !simple_loops.is_empty();
+    let mut loop_cursor = 0usize;
 
     scratch.buf.bytes.clear();
     scratch.relocs.clear();
@@ -2466,6 +3966,7 @@ fn emit_function_pass(
         text: &program.text,
         known_targets,
         leaf_targets,
+        pure_return_targets,
         labels,
         mode: func.mode,
         options,
@@ -2482,17 +3983,21 @@ fn emit_function_pass(
         current_live_flags: FLAG_ALL,
         defer_flags: false,
         deferred_kind: None,
+        suppress_vfp_vector_check: false,
         vfp_ptr_live: false,
         next_vfp_ptr_live: false,
         fwd_gpr: None,
         last_store: None,
         next_fwd_gpr: None,
         vfp_cache: VfpCache::default(),
+        locked_vfp_mask: 0,
+        promoted_r10: None,
+        promoted_r11: None,
+        active_loop: None,
     };
 
     if has_label(em.labels, entry) {
-        em.buf.push_r64(RBP);
-        em.buf.mov_r64_r64(RBP, RSP);
+        em.buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
         if insns.first().copied() != Some(entry) {
             let p = em.buf.jmp_rel32();
             em.local_patches.push(LocalPatch { disp_pos: p, target_label: entry, cc: None });
@@ -2520,6 +4025,41 @@ fn emit_function_pass(
                 let j_stale = em.buf.jcc_rel32(cc::NZ);
                 let resume_entry = em.buf.pos();
                 em.stale_check = Some((j_stale, resume_entry, entry, func_idx));
+            }
+            while loop_cursor < simple_loops.len() && simple_loops[loop_cursor].header_idx < i {
+                loop_cursor += 1;
+            }
+            if loop_cursor < simple_loops.len() && simple_loops[loop_cursor].header_idx == i {
+                let plan = &simple_loops[loop_cursor];
+                for &reg in &plan.vfp_regs {
+                    let xmm = em.vfp_read(reg, em.locked_vfp_mask);
+                    em.locked_vfp_mask |= 1u16 << xmm;
+                }
+                if let Some(g) = plan.promoted_r10 {
+                    em.buf.ldr_r32_mem(R10, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+                }
+                if let Some(g) = plan.promoted_r11 {
+                    em.buf.ldr_r32_mem(R11, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+                }
+                em.promoted_r10 = plan.promoted_r10;
+                em.promoted_r11 = plan.promoted_r11;
+                em.vfp_ptr_live = false;
+                em.next_vfp_ptr_live = false;
+                em.fwd_gpr = None;
+                em.next_fwd_gpr = None;
+                let pad = (32 - (em.buf.pos() & 31)) & 31;
+                if pad != 0 {
+                    em.buf.nop_n(pad);
+                }
+                let body_pos = em.buf.pos();
+                em.active_loop = Some(ActiveLoop {
+                    header_idx: plan.header_idx,
+                    back_idx: plan.back_idx,
+                    header_addr: plan.header_addr,
+                    body_pos,
+                    vfp_written_regs: plan.vfp_written_regs.clone(),
+                });
+                loop_cursor += 1;
             }
             let mut run = 1u32;
             let mut lc = lbl_cursor + 1;
@@ -2592,19 +4132,75 @@ fn emit_function_pass(
                             let got = em.deferred_kind.take();
                             em.defer_flags = false;
                             debug_assert_eq!(got, Some(kind));
-                            em.flush_vfp_cache();
-                            let p = em.buf.jcc_rel32(x86_cc);
-                            em.local_patches.push(LocalPatch {
-                                disp_pos: p,
-                                target_label: target,
-                                cc: Some(x86_cc),
-                            });
-                            if fallthrough_live != 0 {
-                                em.current_live_flags = fallthrough_live;
-                                match kind {
-                                    FlagKind::Sub => em.set_nzcv(true),
-                                    FlagKind::Add => em.set_nzcv(false),
-                                    FlagKind::Logical => em.update_logical_flags(None),
+                            if let Some((active_header, active_back, active_body)) = em
+                                .active_loop
+                                .as_ref()
+                                .map(|l| (l.header_addr, l.back_idx, l.body_pos))
+                            {
+                                if target == active_header {
+                                    em.vfp_flush_unlocked();
+                                    let p = em.buf.jcc_rel32(x86_cc);
+                                    em.buf.patch_rel32(p, active_body);
+                                    if i + 2 > active_back {
+                                        // Write back promoted GPRs BEFORE `set_nzcv` (which may clobber R11).
+                                        em.writeback_promoted_gprs();
+                                        if fallthrough_live != 0 {
+                                            em.current_live_flags = fallthrough_live;
+                                            match kind {
+                                                FlagKind::Sub => em.set_nzcv(true),
+                                                FlagKind::Add => em.set_nzcv(false),
+                                                FlagKind::Logical => em.update_logical_flags(None),
+                                            }
+                                            em.vfp_ptr_live = false;
+                                        }
+                                        em.flush_vfp_cache();
+                                        em.reset_active_loop_state();
+                                    } else if fallthrough_live != 0 {
+                                        em.current_live_flags = fallthrough_live;
+                                        match kind {
+                                            FlagKind::Sub => em.set_nzcv(true),
+                                            FlagKind::Add => em.set_nzcv(false),
+                                            FlagKind::Logical => em.update_logical_flags(None),
+                                        }
+                                        em.vfp_ptr_live = false;
+                                    }
+                                } else {
+                                    let j_exit = em.buf.jcc_rel32(x86_cc);
+                                    em.cold_tails.push(ColdTail::LoopExitLocal {
+                                        j_exit,
+                                        target_label: target,
+                                        vfp_slots: em.vfp_cache.slots,
+                                        promoted_r10: em.promoted_r10,
+                                        promoted_r11: em.promoted_r11,
+                                    });
+                                    if fallthrough_live != 0 {
+                                        em.current_live_flags = fallthrough_live;
+                                        match kind {
+                                            FlagKind::Sub => em.set_nzcv(true),
+                                            FlagKind::Add => em.set_nzcv(false),
+                                            FlagKind::Logical => em.update_logical_flags(None),
+                                        }
+                                        em.vfp_ptr_live = false;
+                                    }
+                                    if i + 2 > active_back {
+                                        em.exit_active_loop();
+                                    }
+                                }
+                            } else {
+                                em.flush_vfp_cache();
+                                let p = em.buf.jcc_rel32(x86_cc);
+                                em.local_patches.push(LocalPatch {
+                                    disp_pos: p,
+                                    target_label: target,
+                                    cc: Some(x86_cc),
+                                });
+                                if fallthrough_live != 0 {
+                                    em.current_live_flags = fallthrough_live;
+                                    match kind {
+                                        FlagKind::Sub => em.set_nzcv(true),
+                                        FlagKind::Add => em.set_nzcv(false),
+                                        FlagKind::Logical => em.update_logical_flags(None),
+                                    }
                                 }
                             }
                             em.current_live_flags = FLAG_ALL;
@@ -2628,11 +4224,161 @@ fn emit_function_pass(
                             fused = true;
                         }
                     }
+                } else if !thumb {
+                    if let Some((r_cond, is_bx_lr)) = cond_arm_return(b_op) {
+                        if let Some(x86_cc) = fused_x86_cc(r_cond, kind) {
+                            let next_b = next_addr.wrapping_add(4);
+                            let fallthrough_live = if i + 2 < insns.len()
+                                && insns[i + 2] == next_b
+                                && !has_label(labels, next_b)
+                            {
+                                scratch.live_in[i + 2]
+                            } else {
+                                FLAG_ALL
+                            };
+                            // Require dead flags on the fallthrough so `skip_ret` needs no `setcc`s
+                            // and stays free of cross-branch EFLAGS hazards.
+                            if fallthrough_live == 0 {
+                                em.defer_flags = true;
+                                em.deferred_kind = None;
+                                em.current_live_flags = FLAG_ALL;
+                                let _ = em.lower_arm(address, op);
+                                let got = em.deferred_kind.take();
+                                em.defer_flags = false;
+                                debug_assert_eq!(got, Some(kind));
+                                em.flush_vfp_cache();
+                                let j_skip = em.buf.jcc_rel32(cc::invert(x86_cc));
+
+                                // Taken return path: preserve exact caller-visible NZCV in `r15d` in Default mode;
+                                // elide when `!options.verify_return_pc` (Turbo AAPCS mode).
+                                if em.options.verify_return_pc {
+                                    em.current_live_flags = FLAG_ALL;
+                                    match kind {
+                                        FlagKind::Sub => em.set_nzcv(true),
+                                        FlagKind::Add => em.set_nzcv(false),
+                                        FlagKind::Logical => em.update_logical_flags(None),
+                                    }
+                                    em.load_gpr(RAX, 14, next_addr.wrapping_add(8));
+                                    if is_bx_lr {
+                                        let _ = em.emit_return_to_reg(RAX);
+                                    } else {
+                                        em.buf.alu_r32_imm32(AluOp::And, RAX, !3u32 as i32);
+                                        em.buf.str_r32_mem(RAX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
+                                        em.buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+                                        em.buf.ret();
+                                    }
+                                } else {
+                                    em.buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+                                    em.buf.ret();
+                                }
+
+                                em.buf.patch_rel32(j_skip, em.buf.pos());
+                                em.current_live_flags = FLAG_ALL;
+                                em.next_vfp_ptr_live = false;
+                                em.next_fwd_gpr = None;
+
+                                let end_a = address.saturating_add(4);
+                                match scratch.spans.last_mut() {
+                                    Some(last) if last.1 == address => last.1 = end_a,
+                                    _ => scratch.spans.push((address, end_a)),
+                                }
+                                let end_b = next_addr.saturating_add(4);
+                                match scratch.spans.last_mut() {
+                                    Some(last) if last.1 == next_addr => last.1 = end_b,
+                                    _ => scratch.spans.push((next_addr, end_b)),
+                                }
+                                if insns.get(i + 2) != Some(&next_b) {
+                                    em.emit_jump(next_b, false);
+                                }
+                                i += 2;
+                                fused = true;
+                            }
+                        }
+                    }
                 }
             }
         }
         if fused {
             continue;
+        }
+
+        // Block-level contiguous `FPSCR.LEN != 0` run hoist for unconditional ARM VFP vector ops.
+        if options.emit_vfp_vectors && !thumb {
+            if let Some((packed0, true)) = vfp_thumb::decode_vfp_vec_packed(op) {
+                let mut packed_ops = Vec::new();
+                let mut j = i + 1;
+                while j < insns.len() && packed_ops.len() + 1 < 64 {
+                    let expected = address.wrapping_add(((j - i) as u32) * 4);
+                    if insns[j] != expected || has_label(labels, expected) {
+                        break;
+                    }
+                    let op_j = program.text.read32(expected).unwrap_or(0);
+                    match vfp_thumb::decode_vfp_vec_packed(op_j) {
+                        Some((packed_j, true)) => {
+                            if packed_ops.is_empty() {
+                                packed_ops.push(packed0);
+                            }
+                            packed_ops.push(packed_j);
+                            j += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if packed_ops.len() >= 2 {
+                    let run_len = packed_ops.len();
+                    let pre_slots = em.vfp_cache.slots;
+                    em.clear_fwd_gpr();
+                    em.buf.ldr_r64_mem(RCX, RBX, offsets::CTX_FPSCR as i32);
+                    // test dword ptr [rcx], 0x0007_0000
+                    em.buf.emit_u8(0xF7);
+                    em.buf.emit_u8(0x01);
+                    em.buf.emit_u32(0x0007_0000);
+                    let j_vec = em.buf.jcc_rel32(cc::NZ);
+
+                    em.suppress_vfp_vector_check = true;
+                    for k in 0..run_len {
+                        let addr_k = address.wrapping_add((k as u32) * 4);
+                        let op_k = program.text.read32(addr_k).unwrap_or(0);
+                        if k > 0 {
+                            em.vfp_ptr_live = em.next_vfp_ptr_live;
+                            em.next_vfp_ptr_live = false;
+                            em.fwd_gpr = em.next_fwd_gpr;
+                            em.next_fwd_gpr = None;
+                            em.last_store = None;
+                        }
+                        em.current_live_flags = scratch.live_after[i + k];
+                        let _ = em.lower_arm(addr_k, op_k);
+                        em.current_live_flags = FLAG_ALL;
+                        let end_k = addr_k.saturating_add(4);
+                        match scratch.spans.last_mut() {
+                            Some(last) if last.1 == addr_k => last.1 = end_k,
+                            _ => scratch.spans.push((addr_k, end_k)),
+                        }
+                    }
+                    em.suppress_vfp_vector_check = false;
+
+                    let post_slots = em.vfp_cache.slots;
+                    let reload_vfp_ptr = em.next_vfp_ptr_live;
+                    let resume_pos = em.buf.pos();
+                    em.cold_tails.push(ColdTail::VfpVectorRun {
+                        j_vec,
+                        resume_pos,
+                        packed_ops,
+                        pre_slots,
+                        post_slots,
+                        reload_vfp_ptr,
+                    });
+
+                    let last_next = address.wrapping_add((run_len as u32) * 4);
+                    if insns.get(i + run_len) != Some(&last_next) {
+                        em.emit_jump(last_next, false);
+                        em.next_vfp_ptr_live = false;
+                        em.next_fwd_gpr = None;
+                    }
+                    i += run_len;
+                    continue;
+                }
+            }
         }
 
         em.current_live_flags = scratch.live_after[i];
@@ -2647,6 +4393,14 @@ fn emit_function_pass(
         match scratch.spans.last_mut() {
             Some(last) if last.1 == address => last.1 = end_a,
             _ => scratch.spans.push((address, end_a)),
+        }
+
+        if em.active_loop.as_ref().is_some_and(|l| i + 1 > l.back_idx) {
+            if continues {
+                em.exit_active_loop();
+            } else {
+                em.reset_active_loop_state();
+            }
         }
 
         if continues && insns.get(i + 1) != Some(&next_addr) {
@@ -2782,7 +4536,7 @@ fn emit_function_pass(
                                 em.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
                                 ptr_loaded = true;
                             }
-                            let xmm = XMM8 + i as u8;
+                            let xmm = VFP_BASE_XMM + i as u8;
                             if slot.reg.is_double() {
                                 em.buf.movsd_store(RAX, slot.reg.byte_offset(), xmm);
                             } else {
@@ -2800,7 +4554,57 @@ fn emit_function_pass(
                             em.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
                             ptr_loaded2 = true;
                         }
-                        let xmm = XMM8 + i as u8;
+                        let xmm = VFP_BASE_XMM + i as u8;
+                        if slot.reg.is_double() {
+                            em.buf.movsd_load(xmm, RAX, slot.reg.byte_offset());
+                        } else {
+                            em.buf.movss_load(xmm, RAX, slot.reg.byte_offset());
+                        }
+                    }
+                }
+                if reload_vfp_ptr && !ptr_loaded2 {
+                    em.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
+                }
+                em.buf.jmp_to(resume_pos);
+            }
+            ColdTail::VfpVectorRun {
+                j_vec,
+                resume_pos,
+                packed_ops,
+                pre_slots,
+                post_slots,
+                reload_vfp_ptr,
+            } => {
+                em.buf.patch_rel32(j_vec, em.buf.pos());
+                let mut ptr_loaded = false;
+                for (i, slot_opt) in pre_slots.iter().enumerate() {
+                    if let Some(slot) = *slot_opt {
+                        if slot.dirty {
+                            if !ptr_loaded {
+                                em.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
+                                ptr_loaded = true;
+                            }
+                            let xmm = VFP_BASE_XMM + i as u8;
+                            if slot.reg.is_double() {
+                                em.buf.movsd_store(RAX, slot.reg.byte_offset(), xmm);
+                            } else {
+                                em.buf.movss_store(RAX, slot.reg.byte_offset(), xmm);
+                            }
+                        }
+                    }
+                }
+                for packed in packed_ops {
+                    em.buf.mov_r32_imm32(R10, packed);
+                    em.stub_call(StubId::VfpVector);
+                }
+                let mut ptr_loaded2 = false;
+                for (i, slot_opt) in post_slots.iter().enumerate() {
+                    if let Some(slot) = *slot_opt {
+                        if !ptr_loaded2 {
+                            em.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
+                            ptr_loaded2 = true;
+                        }
+                        let xmm = VFP_BASE_XMM + i as u8;
                         if slot.reg.is_double() {
                             em.buf.movsd_load(xmm, RAX, slot.reg.byte_offset());
                         } else {
@@ -2835,6 +4639,89 @@ fn emit_function_pass(
                 em.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
                 em.buf.movss_load(dst_xmm, RAX, (dst_sd as i32) * 4);
                 em.buf.jmp_to(resume_pos);
+            }
+            ColdTail::LoopExitLocal {
+                j_exit,
+                target_label,
+                vfp_slots,
+                promoted_r10,
+                promoted_r11,
+            } => {
+                em.buf.patch_rel32(j_exit, em.buf.pos());
+                let mut ptr_loaded = false;
+                for (i, slot_opt) in vfp_slots.iter().enumerate() {
+                    if let Some(slot) = *slot_opt {
+                        if slot.dirty {
+                            if !ptr_loaded {
+                                em.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
+                                ptr_loaded = true;
+                            }
+                            let xmm = VFP_BASE_XMM + i as u8;
+                            if slot.reg.is_double() {
+                                em.buf.movsd_store(RAX, slot.reg.byte_offset(), xmm);
+                            } else {
+                                em.buf.movss_store(RAX, slot.reg.byte_offset(), xmm);
+                            }
+                        }
+                    }
+                }
+                if let Some(g) = promoted_r10 {
+                    em.buf.str_r32_mem(R10, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+                }
+                if let Some(g) = promoted_r11 {
+                    em.buf.str_r32_mem(R11, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+                }
+                let p = em.buf.jmp_rel32();
+                em.local_patches.push(LocalPatch { disp_pos: p, target_label, cc: None });
+            }
+            ColdTail::LoopExitJump {
+                j_exit,
+                target,
+                target_thumb,
+                vfp_slots,
+                promoted_r10,
+                promoted_r11,
+            } => {
+                em.buf.patch_rel32(j_exit, em.buf.pos());
+                let mut ptr_loaded = false;
+                for (i, slot_opt) in vfp_slots.iter().enumerate() {
+                    if let Some(slot) = *slot_opt {
+                        if slot.dirty {
+                            if !ptr_loaded {
+                                em.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
+                                ptr_loaded = true;
+                            }
+                            let xmm = VFP_BASE_XMM + i as u8;
+                            if slot.reg.is_double() {
+                                em.buf.movsd_store(RAX, slot.reg.byte_offset(), xmm);
+                            } else {
+                                em.buf.movss_store(RAX, slot.reg.byte_offset(), xmm);
+                            }
+                        }
+                    }
+                }
+                if let Some(g) = promoted_r10 {
+                    em.buf.str_r32_mem(R10, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+                }
+                if let Some(g) = promoted_r11 {
+                    em.buf.str_r32_mem(R11, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+                }
+                let same_mode = (target_thumb && em.mode == Mode::Thumb)
+                    || (!target_thumb && em.mode == Mode::Arm);
+                if !same_mode {
+                    em.buf.str_imm8_mem(RBX, offsets::CTX_THUMB as i32, target_thumb as u8);
+                }
+                let t_key = target | (target_thumb as u32);
+                if em.known_targets.contains(t_key) {
+                    let disp = em.buf.jmp_rel32();
+                    em.relocs.push(Reloc {
+                        local_disp_pos: disp as u32,
+                        kind: RelocKind::DirectTailJump(t_key),
+                    });
+                } else {
+                    em.buf.str_imm32_mem(RBX, (offsets::CTX_R0 + 15 * 4) as i32, target);
+                    em.stub_jump(StubId::IndirectJump);
+                }
             }
         }
     }
@@ -2879,9 +4766,13 @@ fn emit_function_pass(
         for j in tail_jumps {
             em.buf.patch_rel32(j, depth_tail);
         }
-        em.buf.ldr_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
-        em.buf.alu_r32_imm32(AluOp::Sub, RAX, 1);
-        em.buf.str_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
+        if !em.options.emit_budget_checks {
+            em.buf.alu_r32_imm32(AluOp::Sub, R14, 1);
+        } else {
+            em.buf.ldr_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
+            em.buf.alu_r32_imm32(AluOp::Sub, RAX, 1);
+            em.buf.str_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
+        }
         em.buf.str_imm32_mem(RBX, offsets::CTX_EXIT as i32, EXIT_UNWIND);
         let j_epi = em.buf.jmp_rel32();
         em.epilogue_patches.push(j_epi);
@@ -2893,6 +4784,23 @@ fn emit_function_pass(
         let budget_exits = std::mem::take(&mut em.budget_exits);
         for be in budget_exits {
             em.buf.patch_rel32(be.disp_pos, em.buf.pos());
+            if !be.vfp_flush.is_empty() {
+                em.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
+                for (slot_idx, reg) in be.vfp_flush {
+                    let xmm = VFP_BASE_XMM + slot_idx;
+                    if reg.is_double() {
+                        em.buf.movsd_store(RAX, reg.byte_offset(), xmm);
+                    } else {
+                        em.buf.movss_store(RAX, reg.byte_offset(), xmm);
+                    }
+                }
+            }
+            if let Some(g) = be.promoted_r10 {
+                em.buf.str_r32_mem(R10, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+            }
+            if let Some(g) = be.promoted_r11 {
+                em.buf.str_r32_mem(R11, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+            }
             em.buf.alu_r32_imm32(AluOp::Add, R14, be.count as i32);
             em.buf.str_imm32_mem(RBX, (offsets::CTX_R0 + 15 * 4) as i32, be.guest_addr);
             exit_jumps.push(em.buf.jmp_rel32());
@@ -2909,7 +4817,7 @@ fn emit_function_pass(
     for p in &em.epilogue_patches {
         em.buf.patch_rel32(*p, epilogue);
     }
-    em.buf.pop_r64(RBP);
+    em.buf.alu_r64_imm32(AluOp::Add, RSP, 8);
     em.buf.ret();
 
     for lp in &em.local_patches {
@@ -2951,6 +4859,19 @@ impl FnEmitter<'_> {
         self.next_vfp_ptr_live = self.vfp_ptr_live;
     }
 
+    #[inline(always)]
+    pub(crate) fn gpr_reg(&self, guest_reg: u32) -> Option<u8> {
+        if let Some(p) = pinned_gpr(guest_reg) {
+            Some(p)
+        } else if self.promoted_r10 == Some(guest_reg) {
+            Some(R10)
+        } else if self.promoted_r11 == Some(guest_reg) {
+            Some(R11)
+        } else {
+            None
+        }
+    }
+
     #[inline]
     pub(crate) fn load_gpr(&mut self, host_r32: u8, guest_reg: u32, pc_val: u32) {
         if guest_reg == 15 {
@@ -2960,7 +4881,7 @@ impl FnEmitter<'_> {
                 }
             }
             self.buf.mov_r32_imm32(host_r32, pc_val);
-        } else if let Some(p) = pinned_gpr(guest_reg) {
+        } else if let Some(p) = self.gpr_reg(guest_reg) {
             if host_r32 != p {
                 if let Some((_, h)) = self.fwd_gpr {
                     if h == host_r32 {
@@ -2987,23 +4908,44 @@ impl FnEmitter<'_> {
         }
     }
 
-    /// Returns the host register holding `guest_reg` with ZERO instructions if pinned,
+    /// Returns the host register holding `guest_reg` with ZERO instructions if pinned/promoted
+    /// or forwarded in `self.fwd_gpr` (provided the forwarded register is not in `avoid_mask`),
     /// otherwise loads it into `scratch` and returns `scratch`.
     #[inline]
-    pub(crate) fn read_gpr(&mut self, guest_reg: u32, pc_val: u32, scratch: u8) -> u8 {
-        if let Some(p) = pinned_gpr(guest_reg) {
+    pub(crate) fn read_gpr_not(
+        &mut self,
+        guest_reg: u32,
+        pc_val: u32,
+        scratch: u8,
+        avoid_mask: u16,
+    ) -> u8 {
+        if let Some(p) = self.gpr_reg(guest_reg) {
             p
+        } else if let Some((g, h)) = self.fwd_gpr {
+            if g == guest_reg && (avoid_mask & (1u16 << h)) == 0 {
+                h
+            } else {
+                self.load_gpr(scratch, guest_reg, pc_val);
+                scratch
+            }
         } else {
             self.load_gpr(scratch, guest_reg, pc_val);
             scratch
         }
     }
 
+    /// Returns the host register holding `guest_reg` with ZERO instructions if pinned/promoted
+    /// or forwarded in `self.fwd_gpr`, otherwise loads it into `scratch` and returns `scratch`.
+    #[inline]
+    pub(crate) fn read_gpr(&mut self, guest_reg: u32, pc_val: u32, scratch: u8) -> u8 {
+        self.read_gpr_not(guest_reg, pc_val, scratch, 0)
+    }
+
     #[inline]
     pub(crate) fn store_gpr(&mut self, guest_reg: u32, host_r32: u8) {
         debug_assert!(guest_reg < 15);
         self.fwd_gpr = None;
-        if let Some(p) = pinned_gpr(guest_reg) {
+        if let Some(p) = self.gpr_reg(guest_reg) {
             self.last_store = None;
             if host_r32 != p {
                 self.buf.mov_r32_r32(p, host_r32);
@@ -3014,12 +4956,69 @@ impl FnEmitter<'_> {
         }
     }
 
+    /// Flushes and clears all unlocked VFP cache slots while leaving locked loop slots intact.
+    /// NEVER modifies EFLAGS.
+    pub(crate) fn vfp_flush_unlocked(&mut self) {
+        let mut ptr_loaded = self.vfp_ptr_live;
+        for i in 0..VFP_SLOTS {
+            let xmm = VFP_BASE_XMM + i as u8;
+            if (self.locked_vfp_mask & (1u16 << xmm)) != 0 {
+                continue;
+            }
+            if let Some(slot) = self.vfp_cache.slots[i] {
+                if slot.dirty {
+                    if !ptr_loaded {
+                        self.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
+                        ptr_loaded = true;
+                        self.vfp_ptr_live = true;
+                        self.fwd_gpr = None;
+                    }
+                    if slot.reg.is_double() {
+                        self.buf.movsd_store(RAX, slot.reg.byte_offset(), xmm);
+                    } else {
+                        self.buf.movss_store(RAX, slot.reg.byte_offset(), xmm);
+                    }
+                }
+                self.vfp_cache.slots[i] = None;
+            }
+        }
+    }
+
+    /// Writes back any loop-promoted `R10D`/`R11D` GPRs to `ctx.r[g]`. NEVER modifies EFLAGS.
+    #[inline]
+    pub(crate) fn writeback_promoted_gprs(&mut self) {
+        if let Some(g) = self.promoted_r10 {
+            self.buf.str_r32_mem(R10, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+        }
+        if let Some(g) = self.promoted_r11 {
+            self.buf.str_r32_mem(R11, RBX, (offsets::CTX_R0 as i32) + (g as i32) * 4);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset_active_loop_state(&mut self) {
+        self.vfp_cache.slots = [None; VFP_SLOTS];
+        self.locked_vfp_mask = 0;
+        self.promoted_r10 = None;
+        self.promoted_r11 = None;
+        self.active_loop = None;
+    }
+
+    pub(crate) fn exit_active_loop(&mut self) {
+        self.vfp_ptr_live = false;
+        self.flush_vfp_cache();
+        self.writeback_promoted_gprs();
+        self.reset_active_loop_state();
+        self.next_vfp_ptr_live = false;
+        self.next_fwd_gpr = None;
+    }
+
     /// Flushes all dirty VFP cache slots back to `ctx.vfp` using `ptr_reg` as the base pointer
     /// scratch (ONLY clobbers `ptr_reg` if at least one slot is dirty; NEVER touches EFLAGS),
-    /// and clears all 8 cache slots.
+    /// and clears all 13 cache slots.
     pub(crate) fn flush_vfp_cache_using(&mut self, ptr_reg: u8) {
         let mut ptr_loaded = ptr_reg == RAX && self.vfp_ptr_live;
-        for i in 0..8usize {
+        for i in 0..VFP_SLOTS {
             if let Some(slot) = self.vfp_cache.slots[i] {
                 if slot.dirty {
                     if !ptr_loaded {
@@ -3030,7 +5029,7 @@ impl FnEmitter<'_> {
                             self.fwd_gpr = None;
                         }
                     }
-                    let xmm = XMM8 + i as u8;
+                    let xmm = VFP_BASE_XMM + i as u8;
                     if slot.reg.is_double() {
                         self.buf.movsd_store(ptr_reg, slot.reg.byte_offset(), xmm);
                     } else {
@@ -3047,10 +5046,61 @@ impl FnEmitter<'_> {
         self.flush_vfp_cache_using(RAX);
     }
 
+    #[inline(always)]
+    pub(crate) fn vfp_is_full(&self) -> bool {
+        self.vfp_cache.is_full()
+    }
+
+    #[inline]
+    pub(crate) fn ensure_vfp_ptr(&mut self) {
+        if !self.vfp_ptr_live {
+            self.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
+            self.vfp_ptr_live = true;
+            self.fwd_gpr = None;
+        }
+    }
+
+    /// Flushes (if dirty) and evicts any strictly-different overlapping S/D alias for `reg`,
+    /// then returns `Some(xmm)` on hit (updating LRU tick) or `None` on miss WITHOUT evicting anything.
+    pub(crate) fn vfp_try_read_cached(&mut self, reg: VfpReg) -> Option<u8> {
+        let mut ptr_loaded = self.vfp_ptr_live;
+        for i in 0..VFP_SLOTS {
+            if let Some(slot) = self.vfp_cache.slots[i] {
+                if slot.reg != reg && slot.reg.aliases(reg) {
+                    if slot.dirty {
+                        if !ptr_loaded {
+                            self.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
+                            ptr_loaded = true;
+                            self.vfp_ptr_live = true;
+                            self.fwd_gpr = None;
+                        }
+                        let xmm = VFP_BASE_XMM + i as u8;
+                        if slot.reg.is_double() {
+                            self.buf.movsd_store(RAX, slot.reg.byte_offset(), xmm);
+                        } else {
+                            self.buf.movss_store(RAX, slot.reg.byte_offset(), xmm);
+                        }
+                    }
+                    self.vfp_cache.slots[i] = None;
+                }
+            }
+        }
+        for i in 0..VFP_SLOTS {
+            if let Some(slot) = self.vfp_cache.slots[i] {
+                if slot.reg == reg {
+                    let tick = self.vfp_cache.next_tick();
+                    self.vfp_cache.slots[i].as_mut().unwrap().last_use = tick;
+                    return Some(VFP_BASE_XMM + i as u8);
+                }
+            }
+        }
+        None
+    }
+
     /// Flushes (if dirty) and evicts `reg` AND any overlapping S/D alias from the VFP cache.
     pub(crate) fn vfp_flush_and_evict(&mut self, reg: VfpReg, ptr_reg: u8) {
         let mut ptr_loaded = ptr_reg == RAX && self.vfp_ptr_live;
-        for i in 0..8usize {
+        for i in 0..VFP_SLOTS {
             if let Some(slot) = self.vfp_cache.slots[i] {
                 if slot.reg.aliases(reg) {
                     if slot.dirty {
@@ -3062,7 +5112,7 @@ impl FnEmitter<'_> {
                                 self.fwd_gpr = None;
                             }
                         }
-                        let xmm = XMM8 + i as u8;
+                        let xmm = VFP_BASE_XMM + i as u8;
                         if slot.reg.is_double() {
                             self.buf.movsd_store(ptr_reg, slot.reg.byte_offset(), xmm);
                         } else {
@@ -3075,7 +5125,7 @@ impl FnEmitter<'_> {
         }
     }
 
-    /// Allocates or hits a cached `XMM8..XMM15` register for `reg`, maintaining exact `S`/`D`
+    /// Allocates or hits a cached `XMM3..XMM15` register for `reg`, maintaining exact `S`/`D`
     /// aliasing coherence. Never evicts or allocates any XMM whose bit is set in `pinned_xmm_mask`.
     fn vfp_alloc_slot(
         &mut self,
@@ -3087,7 +5137,7 @@ impl FnEmitter<'_> {
     ) -> u8 {
         let mut ptr_loaded = ptr_reg == RAX && self.vfp_ptr_live;
         // 1. Flush & evict any strictly-different overlapping S/D alias first.
-        for i in 0..8usize {
+        for i in 0..VFP_SLOTS {
             if let Some(slot) = self.vfp_cache.slots[i] {
                 if slot.reg != reg && slot.reg.aliases(reg) {
                     if slot.dirty {
@@ -3099,7 +5149,7 @@ impl FnEmitter<'_> {
                                 self.fwd_gpr = None;
                             }
                         }
-                        let xmm = XMM8 + i as u8;
+                        let xmm = VFP_BASE_XMM + i as u8;
                         if slot.reg.is_double() {
                             self.buf.movsd_store(ptr_reg, slot.reg.byte_offset(), xmm);
                         } else {
@@ -3112,7 +5162,7 @@ impl FnEmitter<'_> {
         }
 
         // 2. Hit existing slot for `reg`?
-        for i in 0..8usize {
+        for i in 0..VFP_SLOTS {
             if let Some(slot) = &mut self.vfp_cache.slots[i] {
                 if slot.reg == reg {
                     if mark_dirty {
@@ -3120,16 +5170,17 @@ impl FnEmitter<'_> {
                     }
                     let tick = self.vfp_cache.next_tick();
                     self.vfp_cache.slots[i].as_mut().unwrap().last_use = tick;
-                    return XMM8 + i as u8;
+                    return VFP_BASE_XMM + i as u8;
                 }
             }
         }
 
-        // 3. Pick a free (preferred) or LRU slot not in `pinned_xmm_mask`.
+        // 3. Pick a free (preferred) or LRU slot not in `pinned_xmm_mask | self.locked_vfp_mask`.
+        let blocked = pinned_xmm_mask | self.locked_vfp_mask;
         let mut victim: Option<usize> = None;
-        for i in 0..8usize {
-            let xmm = XMM8 + i as u8;
-            if (pinned_xmm_mask & (1u16 << xmm)) != 0 {
+        for i in 0..VFP_SLOTS {
+            let xmm = VFP_BASE_XMM + i as u8;
+            if (blocked & (1u16 << xmm)) != 0 {
                 continue;
             }
             if self.vfp_cache.slots[i].is_none() {
@@ -3145,8 +5196,8 @@ impl FnEmitter<'_> {
                 }
             };
         }
-        let idx = victim.expect("VfpCache has 8 slots; at most 2 are pinned");
-        let xmm = XMM8 + idx as u8;
+        let idx = victim.expect("VfpCache victim slot exhausted");
+        let xmm = VFP_BASE_XMM + idx as u8;
 
         if let Some(old) = self.vfp_cache.slots[idx] {
             if old.dirty {
@@ -3220,9 +5271,32 @@ impl FnEmitter<'_> {
     }
 
     fn emit_block_budget(&mut self, guest_addr: u32, count: u32) {
+        if !self.options.emit_budget_checks {
+            return;
+        }
+        let vfp_flush = if let Some(lp) = &self.active_loop {
+            let mut list = Vec::with_capacity(lp.vfp_written_regs.len());
+            for &reg in &lp.vfp_written_regs {
+                if let Some(slot_idx) =
+                    self.vfp_cache.slots.iter().position(|s| s.is_some_and(|x| x.reg == reg))
+                {
+                    list.push((slot_idx as u8, reg));
+                }
+            }
+            list
+        } else {
+            Vec::new()
+        };
         self.buf.alu_r32_imm32(AluOp::Sub, R14, count as i32);
         let disp_pos = self.buf.jcc_rel32(cc::L);
-        self.budget_exits.push(BudgetExit { disp_pos, guest_addr, count });
+        self.budget_exits.push(BudgetExit {
+            disp_pos,
+            guest_addr,
+            count,
+            vfp_flush,
+            promoted_r10: self.promoted_r10,
+            promoted_r11: self.promoted_r11,
+        });
     }
 
     /// Evaluates ARM condition `0..=13` from packed `r15d` (`NZCV` in `[31:28]`),
@@ -3286,7 +5360,35 @@ impl FnEmitter<'_> {
     /// Emits a conditional local jump (`arm_cond` 0..=13, or unconditional if >= 14) to `target_label`.
     pub(crate) fn emit_cond_local_branch(&mut self, arm_cond: u32, target_label: u32) {
         self.clear_fwd_gpr();
+        if let Some(lp) = &self.active_loop {
+            let header_addr = lp.header_addr;
+            let body_pos = lp.body_pos;
+            if target_label == header_addr {
+                self.vfp_flush_unlocked();
+                if arm_cond >= 14 {
+                    self.buf.jmp_to(body_pos);
+                } else {
+                    let cond_true = self.emit_cond_test(arm_cond);
+                    let p = self.buf.jcc_rel32(cond_true);
+                    self.buf.patch_rel32(p, body_pos);
+                }
+                return;
+            }
+            if arm_cond < 14 {
+                let cond_true = self.emit_cond_test(arm_cond);
+                let j_exit = self.buf.jcc_rel32(cond_true);
+                self.cold_tails.push(ColdTail::LoopExitLocal {
+                    j_exit,
+                    target_label,
+                    vfp_slots: self.vfp_cache.slots,
+                    promoted_r10: self.promoted_r10,
+                    promoted_r11: self.promoted_r11,
+                });
+                return;
+            }
+        }
         self.flush_vfp_cache();
+        self.writeback_promoted_gprs();
         if arm_cond >= 14 {
             let p = self.buf.jmp_rel32();
             self.local_patches.push(LocalPatch { disp_pos: p, target_label, cc: None });
@@ -3320,7 +5422,7 @@ impl FnEmitter<'_> {
         }
         self.clear_fwd_gpr();
         // Read only live flags BEFORE any flag-modifying instruction!
-        // Clobbers subset of RAX, RCX, RDX, R11 (preserves R10 and all pinned GPRs RDI/RSI/R8/R9).
+        // Clobbers subset of RAX, RCX, RDX, R11 (preserves R10 and all pinned GPRs RDI/RSI/RBP/R13/R8/R9).
         match live {
             FLAG_N => {
                 self.buf.setcc_r8(cc::S, RAX);
@@ -3491,6 +5593,23 @@ impl FnEmitter<'_> {
 
     fn emit_read_impl(&mut self, addr_r32: u8, dst_r32: u8, size_bytes: u32, signed: bool) {
         self.clear_fwd_gpr();
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let idx = if let Some(m) = mask {
+                self.buf.mov_r32_r32(RAX, addr_r32);
+                and_eax_imm32(&mut self.buf, m);
+                RAX
+            } else {
+                addr_r32
+            };
+            match (size_bytes, signed) {
+                (1, true) => self.buf.ldr_s8_sib(dst_r32, R12, idx, 1, 0),
+                (1, false) => self.buf.ldr_u8_sib(dst_r32, R12, idx, 1, 0),
+                (2, true) => self.buf.ldr_s16_sib(dst_r32, R12, idx, 1, 0),
+                (2, false) => self.buf.ldr_u16_sib(dst_r32, R12, idx, 1, 0),
+                _ => self.buf.ldr_r32_sib(dst_r32, R12, idx, 1, 0),
+            }
+            return;
+        }
         let addr = if matches!(addr_r32, RAX | RCX | RDX) {
             self.buf.mov_r32_r32(R10, addr_r32);
             R10
@@ -3535,6 +5654,28 @@ impl FnEmitter<'_> {
 
     fn emit_write_impl(&mut self, addr_r32: u8, val_r32: u8, size_bytes: u32) {
         self.clear_fwd_gpr();
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let (idx, val) = if let Some(m) = mask {
+                let val = if val_r32 == RAX {
+                    let tmp = if addr_r32 == RCX { RDX } else { RCX };
+                    self.buf.mov_r32_r32(tmp, val_r32);
+                    tmp
+                } else {
+                    val_r32
+                };
+                self.buf.mov_r32_r32(RAX, addr_r32);
+                and_eax_imm32(&mut self.buf, m);
+                (RAX, val)
+            } else {
+                (addr_r32, val_r32)
+            };
+            match size_bytes {
+                1 => self.buf.str_r8_sib(val, R12, idx, 1, 0),
+                2 => self.buf.str_r16_sib(val, R12, idx, 1, 0),
+                _ => self.buf.str_r32_sib(val, R12, idx, 1, 0),
+            }
+            return;
+        }
         let (addr, val) = if matches!(addr_r32, RAX | RCX | RDX)
             || matches!(val_r32, RAX | RCX | RDX)
         {
@@ -3571,7 +5712,8 @@ impl FnEmitter<'_> {
         };
         self.buf.mov_r32_r32(RCX, addr);
         self.buf.shift_r32_imm(ShiftOp::Shr, RCX, 12);
-        self.buf.ldr_r64_sib(RDX, R13, RCX, 8, 0);
+        self.buf.ldr_r64_mem(RDX, RBX, offsets::CTX_WRITE_PAGES as i32);
+        self.buf.ldr_r64_sib(RDX, RDX, RCX, 8, 0);
         self.buf.test_r64_r64(RDX, RDX);
         let j_null = self.buf.jcc_rel32(cc::Z);
         if size_bytes == 1 {
@@ -3596,8 +5738,8 @@ impl FnEmitter<'_> {
 
     /// Memory fast/slow helpers.
     /// Contract:
-    /// - Preserves `RBX`, `R12..R15`, all pinned GPRs (`RDI, RSI, R8, R9`), `XMM8..XMM15`,
-    ///   AND `R10` & `R11` (except when `dst_r32` or pre-staging writes them) across BOTH fast & slow paths!
+    /// - Preserves `RBX`, `R12`, `R14`, `R15`, all pinned GPRs (`RDI, RSI, RBP, R13, R8, R9`),
+    ///   `XMM3..XMM15`, AND `R10` & `R11` (except when `dst_r32` or pre-staging writes them) across BOTH fast & slow paths!
     /// - Clobbers `RAX, RCX, RDX` (and EFLAGS).
     #[allow(dead_code)]
     pub(crate) fn emit_read8(&mut self, addr_r32: u8, dst_r32: u8, signed: bool) {
@@ -3630,21 +5772,40 @@ impl FnEmitter<'_> {
     }
 
     pub(crate) fn emit_depth_check(&mut self, unwind_pc: Option<u32>) {
-        self.buf.ldr_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
-        self.buf.alu_r32_imm32(AluOp::Add, RAX, 1);
-        self.buf.str_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
-        self.buf.alu_r32_imm32(AluOp::Cmp, RAX, RECOMP_DEPTH_LIMIT as i32);
+        if !self.options.emit_budget_checks {
+            self.buf.alu_r32_imm32(AluOp::Add, R14, 1);
+            self.buf.alu_r32_imm32(AluOp::Cmp, R14, RECOMP_DEPTH_LIMIT as i32);
+        } else {
+            self.buf.ldr_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
+            self.buf.alu_r32_imm32(AluOp::Add, RAX, 1);
+            self.buf.str_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
+            self.buf.alu_r32_imm32(AluOp::Cmp, RAX, RECOMP_DEPTH_LIMIT as i32);
+        }
         let p_depth = self.buf.jcc_rel32(cc::A);
         self.depth_overflow_patches.push((p_depth, unwind_pc));
     }
 
-    pub(crate) fn emit_post_call_guard(&mut self, expected_pc: u32, caller_thumb: bool, dec_depth: bool) {
+    pub(crate) fn emit_post_call_guard(
+        &mut self,
+        expected_pc: u32,
+        caller_thumb: bool,
+        dec_depth: bool,
+        skip_ret_verify: bool,
+    ) {
         if dec_depth {
-            self.buf.ldr_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
-            self.buf.alu_r32_imm32(AluOp::Sub, RAX, 1);
-            self.buf.str_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
+            if !self.options.emit_budget_checks {
+                self.buf.alu_r32_imm32(AluOp::Sub, R14, 1);
+            } else {
+                self.buf.ldr_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
+                self.buf.alu_r32_imm32(AluOp::Sub, RAX, 1);
+                self.buf.str_r32_mem(RAX, RBX, offsets::CTX_DEPTH as i32);
+            }
         }
         self.emit_check_unwind();
+
+        if !self.options.verify_return_pc || skip_ret_verify {
+            return;
+        }
 
         self.buf.ldr_r32_mem(RAX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
         self.buf.alu_r32_imm32(AluOp::Xor, RAX, expected_pc as i32);
@@ -3664,6 +5825,9 @@ impl FnEmitter<'_> {
         let t_key = target | (callee_thumb as u32);
         let is_direct = self.known_targets.contains(t_key);
         let is_leaf = is_direct && self.leaf_targets.contains(t_key);
+        let is_pure_ret = is_leaf
+            && caller_thumb == callee_thumb
+            && self.pure_return_targets.contains(t_key);
 
         self.buf.str_imm32_mem(RBX, (offsets::CTX_R0 + 14 * 4) as i32, link);
         if !is_direct {
@@ -3683,13 +5847,28 @@ impl FnEmitter<'_> {
             self.stub_call(StubId::IndirectCall);
         }
 
-        self.emit_post_call_guard(link & !1, caller_thumb, !is_leaf);
+        self.emit_post_call_guard(link & !1, caller_thumb, !is_leaf, is_pure_ret);
+        if !self.options.verify_return_pc && callee_thumb != caller_thumb {
+            self.buf.str_imm8_mem(RBX, offsets::CTX_THUMB as i32, caller_thumb as u8);
+        }
         true
     }
 
     pub(crate) fn emit_jump(&mut self, target: u32, target_thumb: bool) -> bool {
-        self.flush_vfp_cache();
         let same_mode = (target_thumb && self.mode == Mode::Thumb) || (!target_thumb && self.mode == Mode::Arm);
+        if same_mode {
+            if let Some(lp) = &self.active_loop {
+                if target == lp.header_addr {
+                    let body_pos = lp.body_pos;
+                    self.clear_fwd_gpr();
+                    self.vfp_flush_unlocked();
+                    self.buf.jmp_to(body_pos);
+                    return false;
+                }
+            }
+        }
+        self.flush_vfp_cache();
+        self.writeback_promoted_gprs();
         if same_mode && has_label(self.labels, target) {
             let p = self.buf.jmp_rel32();
             self.local_patches.push(LocalPatch { disp_pos: p, target_label: target, cc: None });
@@ -3711,6 +5890,12 @@ impl FnEmitter<'_> {
 
     /// `RETURN_TO(val_r32)`: updates `ctx.thumb = val & 1`, `ctx.r[15] = val & (thumb ? !1 : !3)`, returns.
     pub(crate) fn emit_return_to_reg(&mut self, val_r32: u8) -> bool {
+        if !self.options.verify_return_pc {
+            self.flush_vfp_cache();
+            self.buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+            self.buf.ret();
+            return false;
+        }
         let tmp = if val_r32 == RAX { RCX } else { RAX };
         self.flush_vfp_cache_using(tmp);
         let from_thumb = self.mode == Mode::Thumb;
@@ -3726,27 +5911,27 @@ impl FnEmitter<'_> {
             let j_thumb = self.buf.jcc_rel8(cc::NZ);
             self.buf.alu_r32_imm32(AluOp::And, tmp, !3u32 as i32);
             self.buf.str_r32_mem(tmp, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
-            self.buf.pop_r64(RBP);
+            self.buf.alu_r64_imm32(AluOp::Add, RSP, 8);
             self.buf.ret();
 
             self.buf.patch_rel8(j_thumb, self.buf.pos());
             self.buf.str_imm8_mem(RBX, offsets::CTX_THUMB as i32, 1);
             self.buf.alu_r32_imm32(AluOp::And, tmp, !1u32 as i32);
             self.buf.str_r32_mem(tmp, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
-            self.buf.pop_r64(RBP);
+            self.buf.alu_r64_imm32(AluOp::Add, RSP, 8);
             self.buf.ret();
         } else {
             let j_arm = self.buf.jcc_rel8(cc::Z);
             self.buf.alu_r32_imm32(AluOp::And, tmp, !1u32 as i32);
             self.buf.str_r32_mem(tmp, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
-            self.buf.pop_r64(RBP);
+            self.buf.alu_r64_imm32(AluOp::Add, RSP, 8);
             self.buf.ret();
 
             self.buf.patch_rel8(j_arm, self.buf.pos());
             self.buf.str_imm8_mem(RBX, offsets::CTX_THUMB as i32, 0);
             self.buf.alu_r32_imm32(AluOp::And, tmp, !3u32 as i32);
             self.buf.str_r32_mem(tmp, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
-            self.buf.pop_r64(RBP);
+            self.buf.alu_r64_imm32(AluOp::Add, RSP, 8);
             self.buf.ret();
         }
         false
@@ -4074,7 +6259,7 @@ impl FnEmitter<'_> {
         let pc8 = a.wrapping_add(8);
         let amount = ((op >> 7) & 0x1F) as u8;
         if kind == 0 && amount == 0 {
-            let b_reg = self.read_gpr(rm_idx, pc8, R11);
+            let b_reg = self.read_gpr_not(rm_idx, pc8, R11, 1 << R10);
             return (b_reg, None);
         }
 
@@ -4176,7 +6361,7 @@ impl FnEmitter<'_> {
                 None
             };
             let dst = if !compare && rd != 15 {
-                pinned_gpr(rd).unwrap_or(R10)
+                self.gpr_reg(rd).unwrap_or(R10)
             } else {
                 R10
             };
@@ -4189,6 +6374,20 @@ impl FnEmitter<'_> {
                         1 => AluOp::Xor,
                         _ => AluOp::Or,
                     };
+                    if opcode != 14 && rd == rn && rd < 15 && self.gpr_reg(rd).is_none() {
+                        self.buf.alu_mem32_imm32(
+                            alu,
+                            RBX,
+                            (offsets::CTX_R0 as i32) + (rd as i32) * 4,
+                            eff_imm as i32,
+                        );
+                        if set_flags {
+                            self.update_logical_flags(sc_reg);
+                        }
+                        self.clear_fwd_gpr();
+                        self.last_store = None;
+                        return true;
+                    }
                     self.load_gpr(dst, rn, pc_rn);
                     self.buf.alu_r32_imm32(alu, dst, eff_imm as i32);
                     if set_flags {
@@ -4197,8 +6396,22 @@ impl FnEmitter<'_> {
                 }
                 2 | 4 => {
                     let is_sub = opcode == 2;
+                    if rd == rn && rd < 15 && self.gpr_reg(rd).is_none() {
+                        self.buf.alu_mem32_imm32(
+                            if is_sub { AluOp::Sub } else { AluOp::Add },
+                            RBX,
+                            (offsets::CTX_R0 as i32) + (rd as i32) * 4,
+                            imm as i32,
+                        );
+                        if set_flags {
+                            if is_sub { self.set_nzcv_sub(); } else { self.set_nzcv_add(); }
+                        }
+                        self.clear_fwd_gpr();
+                        self.last_store = None;
+                        return true;
+                    }
                     if (!set_flags || (!self.defer_flags && self.current_live_flags == 0)) && rd != rn {
-                        if let Some(rn_p) = pinned_gpr(rn) {
+                        if let Some(rn_p) = self.gpr_reg(rn) {
                             let disp = if is_sub { imm.wrapping_neg() as i32 } else { imm as i32 };
                             self.buf.lea_r32_mem(dst, rn_p, disp);
                         } else {
@@ -4214,7 +6427,7 @@ impl FnEmitter<'_> {
                     }
                 }
                 3 | 7 => {
-                    let rn_reg = self.read_gpr(rn, pc_rn, R10);
+                    let rn_reg = self.read_gpr_not(rn, pc_rn, R10, 1 << R11);
                     self.clear_fwd_gpr();
                     self.buf.mov_r32_imm32(R11, imm);
                     if opcode == 7 {
@@ -4261,6 +6474,21 @@ impl FnEmitter<'_> {
                     }
                 }
                 10 => {
+                    if rn < 15
+                        && self.gpr_reg(rn).is_none()
+                        && !matches!(self.fwd_gpr, Some((g, _)) if g == rn)
+                    {
+                        self.buf.alu_mem32_imm32(
+                            AluOp::Cmp,
+                            RBX,
+                            (offsets::CTX_R0 as i32) + (rn as i32) * 4,
+                            imm as i32,
+                        );
+                        if set_flags {
+                            self.set_nzcv_sub();
+                        }
+                        return true;
+                    }
                     let rn_reg = self.read_gpr(rn, pc_rn, R10);
                     self.buf.alu_r32_imm32(AluOp::Cmp, rn_reg, imm as i32);
                     if set_flags {
@@ -4278,7 +6506,7 @@ impl FnEmitter<'_> {
                     let val = if opcode == 15 { !imm } else { imm };
                     let want_flags =
                         set_flags && (self.defer_flags || self.need_logical_flags(sc_reg.is_some()));
-                    if !want_flags && rd != 15 && pinned_gpr(rd).is_none() {
+                    if !want_flags && rd != 15 && self.gpr_reg(rd).is_none() {
                         self.clear_fwd_gpr();
                         self.buf.str_imm32_mem(RBX, (offsets::CTX_R0 as i32) + (rd as i32) * 4, val);
                         return true;
@@ -4293,9 +6521,43 @@ impl FnEmitter<'_> {
             }
             dst
         } else {
+            if !register_shift
+                && ((op >> 5) & 3) == 0
+                && ((op >> 7) & 0x1F) == 0
+                && rd == rn
+                && rd < 15
+                && self.gpr_reg(rd).is_none()
+                && matches!(opcode, 0 | 1 | 2 | 4 | 12)
+            {
+                if let Some(rm_p) = self.gpr_reg(op & 0xF) {
+                    let alu = match opcode {
+                        0 => AluOp::And,
+                        1 => AluOp::Xor,
+                        2 => AluOp::Sub,
+                        4 => AluOp::Add,
+                        _ => AluOp::Or,
+                    };
+                    self.buf.alu_mem32_r32(
+                        alu,
+                        RBX,
+                        (offsets::CTX_R0 as i32) + (rd as i32) * 4,
+                        rm_p,
+                    );
+                    if set_flags {
+                        match opcode {
+                            2 => self.set_nzcv_sub(),
+                            4 => self.set_nzcv_add(),
+                            _ => self.update_logical_flags(None),
+                        }
+                    }
+                    self.clear_fwd_gpr();
+                    self.last_store = None;
+                    return true;
+                }
+            }
             let (b_reg, sc_reg) = self.arm_shifter_reg(a, op, need_shifter_carry);
             let dst = if !compare && rd != 15 {
-                match pinned_gpr(rd) {
+                match self.gpr_reg(rd) {
                     Some(p)
                         if p != b_reg
                             || rd == rn
@@ -4337,7 +6599,7 @@ impl FnEmitter<'_> {
                     }
                 }
                 3 => {
-                    let rn_reg = self.read_gpr(rn, pc_rn, R10);
+                    let rn_reg = self.read_gpr_not(rn, pc_rn, R10, 1 << R11);
                     self.clear_fwd_gpr();
                     if b_reg != R11 {
                         self.buf.mov_r32_r32(R11, b_reg);
@@ -4378,7 +6640,7 @@ impl FnEmitter<'_> {
                     }
                 }
                 7 => {
-                    let rn_reg = self.read_gpr(rn, pc_rn, R10);
+                    let rn_reg = self.read_gpr_not(rn, pc_rn, R10, 1 << R11);
                     self.clear_fwd_gpr();
                     if b_reg != R11 {
                         self.buf.mov_r32_r32(R11, b_reg);
@@ -4406,7 +6668,7 @@ impl FnEmitter<'_> {
                     }
                 }
                 13 => {
-                    if !compare && rd != 15 && pinned_gpr(rd).is_none() {
+                    if !compare && rd != 15 && self.gpr_reg(rd).is_none() {
                         let want_flags = set_flags
                             && (self.defer_flags || self.need_logical_flags(sc_reg.is_some()));
                         self.store_gpr(rd, b_reg);
@@ -4463,9 +6725,11 @@ impl FnEmitter<'_> {
         } else if opcode == 13 && (op & 0x0200_0FFF) == 14 {
             // `mov pc, lr` returns without mode switch.
             self.flush_vfp_cache();
-            self.buf.alu_r32_imm32(AluOp::And, result_reg, !3u32 as i32);
-            self.buf.str_r32_mem(result_reg, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
-            self.buf.pop_r64(RBP);
+            if self.options.verify_return_pc {
+                self.buf.alu_r32_imm32(AluOp::And, result_reg, !3u32 as i32);
+                self.buf.str_r32_mem(result_reg, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
+            }
+            self.buf.alu_r64_imm32(AluOp::Add, RSP, 8);
             self.buf.ret();
             false
         } else {
@@ -4662,7 +6926,10 @@ impl FnEmitter<'_> {
             self.write_interworking_pc(R10);
             self.emit_depth_check(None);
             self.stub_call(StubId::IndirectCall);
-            self.emit_post_call_guard(pc4, false, true);
+            self.emit_post_call_guard(pc4, false, true, false);
+            if !self.options.verify_return_pc {
+                self.buf.str_imm8_mem(RBX, offsets::CTX_THUMB as i32, 0);
+            }
             return true;
         }
         if rm == 14 {

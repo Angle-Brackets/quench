@@ -92,9 +92,19 @@ cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-c
 # Compile a raw guest binary to a QUENCH01 cache file
 cargo run --release -p quench-cli -- compile code.bin -o code.qnc --base 0x00100000 --entry 0x00100000 --target native
 
-# Inspect cache header metadata
+# Opt-in Turbo / Fastmem compilation (4 GiB arena or masked window)
+cargo run --release -p quench-cli -- compile code.bin -o code_turbo.qnc --base 0x00100000 --fastmem --no-budget --no-verify-ret
+
+# Inspect cache header metadata and flags
 cargo run --release -p quench-cli -- inspect code.qnc
 ```
+
+### Memory Modes & Turbo Options
+
+- **`CompileOptions::default()`** — 100% bit-exact ARMv6K + Thumb-1 + VFPv2 semantics with `MemoryMode::PageTable`, `emit_vfp_vectors: true`, `emit_budget_checks: true`, and `verify_return_pc: true`.
+- **`MemoryMode::Fastmem { mask: None }`** — Maps guest addresses directly onto a contiguous 4 GiB (+ 64 KiB guard tail) `FastmemArena` reservation, collapsing every software page-table lookup into a single native indexed load/store.
+- **`MemoryMode::Fastmem { mask: Some(m) }`** — Wraps addresses into a power-of-two arena window (`addr & m`). Unaligned multi-byte scalar accesses require at least 4 trailing mapped/guard bytes past `m + 1`.
+- **`CompileOptions::turbo_fastmem(mask)`** — Convenience preset enabling `Fastmem`, disabling `emit_vfp_vectors`, `emit_budget_checks`, and `verify_return_pc` (assumes AAPCS callers: return CPSR flags are unspecified and `r[15]`/`thumb` are not updated on normal return; cross-mode `BLX` still restores `ctx.thumb`).
 
 ## Benchmarks
 
@@ -104,32 +114,32 @@ Measured on **AMD Ryzen 5 5600X** (6-core / 12-thread `x86_64` Linux), `rustc 1.
 
 | Input Size | Functions | Entries | Target | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Host (MB/s) | Output (MiB) | Ratio |
 |-----------:|----------:|--------:|--------|---------------:|-------------------:|-------------:|------------:|-------------:|------:|
-| 4.00 MiB | 95,346 | 190,669 | `x86_64` | 40.11 | 183.14 | 22.90 | 279.96 | 48.90 | 12.22x |
-| 4.00 MiB | 95,346 | 190,669 | `aarch64` | 40.11 | 150.04 | 27.95 | 294.54 | 42.15 | 10.54x |
-| 8.00 MiB | 190,672 | 381,321 | `x86_64` | 81.37 | 395.91 | 21.19 | 259.00 | 97.79 | 12.22x |
-| 8.00 MiB | 190,672 | 381,321 | `aarch64` | 81.37 | 371.11 | 22.60 | 238.95 | 84.57 | 10.57x |
+| 4.00 MiB | 95,346 | 190,669 | `x86_64` | 39.86 | 186.71 | 22.46 | 272.87 | 48.59 | 12.15x |
+| 4.00 MiB | 95,346 | 190,669 | `aarch64` | 39.86 | 150.79 | 27.82 | 290.12 | 41.72 | 10.43x |
+| 8.00 MiB | 190,672 | 381,321 | `x86_64` | 81.25 | 411.11 | 20.40 | 247.85 | 97.17 | 12.15x |
+| 8.00 MiB | 190,672 | 381,321 | `aarch64` | 81.25 | 378.21 | 22.18 | 232.11 | 83.72 | 10.47x |
 
 ### Compile Time (500 ARM32 / Recomp-to-C Functions)
 
 | Compiler | Time (ms) | Funcs/sec | Output (KiB) | vs `gcc -O0` | vs `gcc -O2` |
 |----------|----------:|----------:|-------------:|-------------:|-------------:|
-| `quench` (`x86_64`) | 1.29 | 388,016 | 353.5 | 256.5x | 1,333.8x |
-| `quench` (`aarch64`) | 0.81 | 615,334 | 265.4 | 406.8x | 2,115.3x |
-| `gcc -O0` | 330.57 | 1,513 | 183.3 | 1.0x | 5.20x |
-| `gcc -O2` | 1,718.78 | 291 | 191.1 | 0.19x | 1.0x |
+| `quench` (`x86_64`) | 1.47 | 339,983 | 349.2 | 224.9x | 1,167.7x |
+| `quench` (`aarch64`) | 0.86 | 579,009 | 265.4 | 383.0x | 1,988.7x |
+| `gcc -O0` | 330.74 | 1,512 | 183.3 | 1.0x | 5.19x |
+| `gcc -O2` | 1,717.31 | 291 | 191.1 | 0.19x | 1.0x |
 
 *Note: Quench compiles in-memory directly to machine code; `gcc` timings include driver, assembler, linker, and `-shared` disk I/O.*
 
 ### Execution Speed (Native `x86_64`, Median of 7 Runs After 1 Warmup)
 
-| Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Quench (`x86_64`) | Checksum |
-|--------|-----------------:|-----------------:|------------------:|------------------:|----------|
-| ALU mix (100k) | 0.172 ms (100%) | 0.172 ms (100%) | 0.172 ms (100%) | **0.172 ms (100%)** | `0x928596D1` |
-| Recursive `fib(28)` | 0.672 ms (100%) | 0.671 ms (100%) | 6.993 ms (10%) | **3.192 ms (21%)** | `0x0004D973` |
-| Mem stride sum (64K x200) | 0.708 ms (100%) | 0.177 ms (399%) | 1.581 ms (45%) | **2.359 ms (30%)** | `0x61090000` |
-| VFPv2 4x4 matvec (25k) | 0.076 ms (100%) | 0.076 ms (100%) | 0.114 ms (67%) | **0.304 ms (25%)** | `0x81000536` |
+| Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Quench (Default) | Quench (Turbo) | Checksum |
+|--------|-----------------:|-----------------:|------------------:|-----------------:|---------------:|----------|
+| ALU mix (100k) | 0.172 ms (100%) | 0.216 ms (80%) | 0.172 ms (100%) | **0.172 ms (100%)** | **0.172 ms (100%)** | `0x928596D1` |
+| Recursive `fib(28)` | 0.671 ms (100%) | 0.671 ms (100%) | 6.357 ms (11%) | **2.916 ms (23%)** | **1.535 ms (44%)** | `0x0004D973` |
+| Mem stride sum (64K x200) | 0.708 ms (100%) | 0.177 ms (399%) | 1.592 ms (44%) | **1.454 ms (49%)** | **0.758 ms (93%)** | `0x61090000` |
+| VFPv2 4x4 matvec (25k) | 0.076 ms (100%) | 0.076 ms (100%) | 0.114 ms (67%) | **0.070 ms (109%)** | **0.071 ms (107%)** | `0x81000536` |
 
-*Note: Percentages report throughput relative to Native `gcc -O2` (100% = parity). Quench runs with `emit_vfp_vectors = true` and per-block budget/return checks; Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body.*
+*Note: Percentages report throughput relative to Native `gcc -O2` (100% = parity; higher is faster). `Quench (Default)` runs with `PageTable`, `emit_vfp_vectors=true`, `emit_budget_checks=true`, and `verify_return_pc=true`. `Quench (Turbo)` enables `CompileOptions::turbo_fastmem(None)`. `gcc -O2` tail-recursion-eliminates half the calls in `fib(28)` (514K calls vs Quench's 1.03M guest calls — Quench Turbo is ~1.14x `gcc -O2` per call and 4.1x faster than Recomp-to-C `-O2`). Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body.*
 
 ## Verification & CI
 

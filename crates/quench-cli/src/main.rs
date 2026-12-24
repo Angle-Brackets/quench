@@ -15,10 +15,14 @@ use std::time::Instant;
 use quench::arch::arm32::discover;
 use quench::{
     compile_layout, compile_program, BinaryLayout, CompileOptions, CompiledImage, HostArch,
-    Program, SeedSource, Segment, SegmentDesc,
+    MemoryMode, Program, SeedSource, Segment, SegmentDesc, CACHE_FLAG_FASTMEM,
+    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
+    CACHE_FLAG_NO_VERIFY_RET,
 };
 #[cfg(unix)]
 use quench::{Arm32Context, Arm32Host, EXIT_NONE};
+#[cfg(all(unix, target_pointer_width = "64", not(target_os = "horizon")))]
+use quench::{FastmemArena, LoadedModule};
 
 const DEFAULT_BASE: u32 = 0x0010_0000;
 #[cfg(unix)]
@@ -111,6 +115,10 @@ SUBCOMMANDS:
           --threads <N>          Worker thread count (default: platform auto)
           --no-fold-literals     Disable PC-relative literal-pool constant folding
           --no-vfp-vectors       Disable FPSCR.LEN short-vector VFPv2 checks
+          --fastmem              Use 4 GiB fastmem flat-arena addressing
+          --fastmem-mask <mask>  Use masked fastmem addressing (u32 hex or dec)
+          --no-budget            Omit per-block cycle-budget checks
+          --no-verify-ret        Omit indirect return-PC verification checks
 
     inspect <cache.qnc>
         Print header metadata for a QUENCH01 cache file.
@@ -201,6 +209,9 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut threads: Option<usize> = None;
     let mut fold_literals = true;
     let mut vfp_vectors = true;
+    let mut memory_mode = MemoryMode::PageTable;
+    let mut emit_budget_checks = true;
+    let mut verify_return_pc = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -234,6 +245,17 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             "--no-fold-literals" => fold_literals = false,
             "--no-vfp-vectors" => vfp_vectors = false,
+            "--fastmem" => {
+                if matches!(memory_mode, MemoryMode::PageTable) {
+                    memory_mode = MemoryMode::Fastmem { mask: None };
+                }
+            }
+            "--fastmem-mask" => {
+                let mask = parse_u32(next_arg(args, &mut i, a)?, "--fastmem-mask")?;
+                memory_mode = MemoryMode::Fastmem { mask: Some(mask) };
+            }
+            "--no-budget" => emit_budget_checks = false,
+            "--no-verify-ret" => verify_return_pc = false,
             _ if a.starts_with('-') => return Err(format!("unknown flag '{a}'")),
             _ if input.is_none() => input = Some(PathBuf::from(a)),
             _ => return Err(format!("unexpected positional argument '{a}'")),
@@ -276,6 +298,9 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         target: host_arch,
         fold_text_literals: fold_literals,
         emit_vfp_vectors: vfp_vectors,
+        memory_mode,
+        emit_budget_checks,
+        verify_return_pc,
         threads,
     };
 
@@ -311,6 +336,38 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
 // `quench inspect`
 // ---------------------------------------------------------------------------
 
+fn format_cache_flags(flags: u16) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if flags & CACHE_FLAG_FASTMEM != 0 {
+        parts.push("Fastmem");
+        if flags & CACHE_FLAG_FASTMEM_MASKED != 0 {
+            parts.push("masked");
+        }
+    } else if flags & CACHE_FLAG_FASTMEM_MASKED != 0 {
+        parts.push("INVALID:fastmem-masked-without-fastmem");
+    } else {
+        parts.push("PageTable");
+    }
+    if flags & CACHE_FLAG_NO_BUDGET != 0 {
+        parts.push("no-budget");
+    }
+    if flags & CACHE_FLAG_NO_VERIFY_RET != 0 {
+        parts.push("no-verify-ret");
+    }
+    if flags & (CACHE_FLAG_NO_BUDGET | CACHE_FLAG_NO_VERIFY_RET) == 0 {
+        parts.push("full checks");
+    }
+    let unknown = flags & !CACHE_FLAG_KNOWN_MASK;
+    if unknown != 0 {
+        format!(
+            "0x{flags:04X} ({}, unknown=0x{unknown:04X})",
+            parts.join(", ")
+        )
+    } else {
+        format!("0x{flags:04X} ({})", parts.join(", "))
+    }
+}
+
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("missing <cache.qnc> argument".to_owned());
@@ -332,7 +389,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     println!("  format_version : {}", hdr.format_version);
     println!("  guest_arch     : {}", hdr.guest_arch);
     println!("  host_arch      : {}", hdr.host_arch);
-    println!("  flags          : 0x{:04X}", hdr.flags);
+    println!("  flags          : {}", format_cache_flags(hdr.flags));
     println!("  program_id     : 0x{:016X}", hdr.program_id);
     println!("  text_hash      : 0x{:016X}", hdr.text_hash);
     println!("  enter_offset   : 0x{:08X} ({})", hdr.enter_offset, hdr.enter_offset);
@@ -444,6 +501,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             fold_text_literals: true,
             emit_vfp_vectors: true,
             threads,
+            ..CompileOptions::default()
         };
         let t_comp = Instant::now();
         let image = compile_program(0, text_hash, &program, &[], options, |_, _| {});
@@ -1081,6 +1139,7 @@ fn run_compare_cc(
             fold_text_literals: true,
             emit_vfp_vectors: true,
             threads,
+            ..CompileOptions::default()
         };
         let t0 = Instant::now();
         let img = compile_program(0, text_hash, &arm_prog, &[], options, |_, _| {});
@@ -1780,6 +1839,40 @@ fn run_exec_compare(_tmp_dir: &Path, _cc: &str, _threads: Option<usize>) -> Resu
     Ok(())
 }
 
+#[cfg(all(unix, target_pointer_width = "64", not(target_os = "horizon")))]
+fn setup_turbo_fastmem(
+    arm_prog: &Program,
+    native_arch: HostArch,
+    threads: Option<usize>,
+    addrs: [u32; 4],
+    ram_init: &[u8],
+) -> Result<(FastmemArena, LoadedModule, [*const u8; 4]), String> {
+    let mut arena = FastmemArena::new_4gb()?;
+    arena.map_ram(RAM_BASE, RAM_SIZE)?;
+    arena.write_slice(RAM_BASE, ram_init)?;
+    let mut turbo_opts = CompileOptions::turbo_fastmem(None);
+    turbo_opts.target = native_arch;
+    turbo_opts.threads = threads;
+    let turbo_image =
+        compile_program(0, arm_prog.text.hash(), arm_prog, &[], turbo_opts, |_, _| {});
+    let turbo_module = turbo_image.into_loaded_exec()?;
+    let entries = [
+        turbo_module
+            .lookup(addrs[0])
+            .ok_or_else(|| "missing turbo entry for alu kernel".to_owned())?,
+        turbo_module
+            .lookup(addrs[1])
+            .ok_or_else(|| "missing turbo entry for fib kernel".to_owned())?,
+        turbo_module
+            .lookup(addrs[2])
+            .ok_or_else(|| "missing turbo entry for mem kernel".to_owned())?,
+        turbo_module
+            .lookup(addrs[3])
+            .ok_or_else(|| "missing turbo entry for matvec kernel".to_owned())?,
+    ];
+    Ok((arena, turbo_module, entries))
+}
+
 #[cfg(unix)]
 fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<(), String> {
     let Some(native_arch) = HostArch::native() else {
@@ -1834,14 +1927,13 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
         )
     };
 
-    // Compile the 4 ARMv6K + VFPv2 kernels with Quench for the native host.
+    // Compile the 4 ARMv6K + VFPv2 kernels with Quench (Default) for the native host.
     let (arm_prog, [addr_alu, addr_fib, addr_mem, addr_mat]) =
         build_exec_bench_arm32(DEFAULT_BASE);
     let options = CompileOptions {
         target: native_arch,
-        fold_text_literals: true,
-        emit_vfp_vectors: true,
         threads,
+        ..CompileOptions::default()
     };
     let image = compile_program(0, arm_prog.text.hash(), &arm_prog, &[], options, |_, _| {});
     let module = image.into_loaded_exec()?;
@@ -1868,6 +1960,27 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
     let zero_word_off = ((ZERO_VEC_ADDR - RAM_BASE) / 4) as usize;
     ram_words[zero_word_off..zero_word_off + 4].fill(0);
 
+    let ram_init: Vec<u8> = ram_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    // Optionally initialize Quench (Turbo) on a real 4 GiB FastmemArena.
+    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+    let turbo_res = setup_turbo_fastmem(
+        &arm_prog,
+        native_arch,
+        threads,
+        [addr_alu, addr_fib, addr_mem, addr_mat],
+        &ram_init,
+    );
+    #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+    let turbo_res: Result<((), (), [*const u8; 4]), String> =
+        Err("4 GiB fastmem requires a 64-bit non-Horizon host".to_owned());
+    let _ = &ram_init;
+
+    let (turbo, turbo_skip_reason) = match turbo_res {
+        Ok(t) => (Some(t), None),
+        Err(reason) => (None, Some(reason)),
+    };
+
     // Derive raw pointers once, keeping them valid for the entire benchmark scope.
     let ram_bytes = ram_words.as_mut_ptr() as *mut u8;
     let mut pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
@@ -1878,7 +1991,13 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
 
     let mut vfp = [0u32; 32];
     let mut fpscr = 0u32;
-    let make_ctx = |r0: u32, r1: u32, r2: u32, vfp_ptr: *mut u32, fpscr_ptr: *mut u32| -> Arm32Context {
+    let make_ctx = |r0: u32,
+                    r1: u32,
+                    r2: u32,
+                    pages_ptr: *const *mut u8,
+                    vfp_ptr: *mut u32,
+                    fpscr_ptr: *mut u32|
+     -> Arm32Context {
         let mut r = [0u32; 16];
         r[0] = r0;
         r[1] = r1;
@@ -1901,8 +2020,8 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
             depth: 0,
             exclusive_address: 0,
             tls: 0,
-            read_pages: pages.as_ptr(),
-            write_pages: pages.as_ptr(),
+            read_pages: pages_ptr,
+            write_pages: pages_ptr,
             vfp: vfp_ptr,
             fpscr: fpscr_ptr,
             host: &BENCH_HOST,
@@ -1931,10 +2050,21 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
         "### Execution Speed Comparison (native {native_arch}, median of {BENCH_RUNS} runs after {BENCH_WARMUP} warmup)"
     );
     println!();
-    println!(
-        "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Quench ({native_arch}) | Checksum |"
-    );
-    println!("|--------|----------------:|----------------:|----------------:|----------------:|----------|");
+    if turbo.is_some() {
+        println!(
+            "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Quench (Default) | Quench (Turbo) | Checksum |"
+        );
+        println!(
+            "|--------|----------------:|----------------:|----------------:|-----------------:|---------------:|----------|"
+        );
+    } else {
+        println!(
+            "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Quench (Default) | Checksum |"
+        );
+        println!(
+            "|--------|----------------:|----------------:|----------------:|-----------------:|----------|"
+        );
+    }
 
     struct Row {
         name: &'static str,
@@ -1943,7 +2073,45 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
         o3: (u32, f64),
         rc: (u32, f64),
         q: (u32, f64),
+        qt: Option<(u32, f64)>,
     }
+
+    let run_turbo = |idx: usize,
+                     r0: u32,
+                     r1: u32,
+                     r2: u32,
+                     reset_fpscr: bool,
+                     vfp_arr: &mut [u32; 32],
+                     fpscr_val: &mut u32|
+     -> Option<(u32, f64)> {
+        #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+        {
+            let (arena, turbo_module, turbo_entries) = turbo.as_ref()?;
+            let entry = turbo_entries[idx];
+            let arena_ptr = arena.base_ptr() as *const *mut u8;
+            Some(bench_fn(|| {
+                if reset_fpscr {
+                    *fpscr_val = 0;
+                }
+                let mut ctx = make_ctx(
+                    black_box(r0),
+                    black_box(r1),
+                    black_box(r2),
+                    arena_ptr,
+                    vfp_arr.as_mut_ptr(),
+                    fpscr_val,
+                );
+                unsafe { turbo_module.enter(&mut ctx, entry) };
+                assert_eq!(ctx.exit, EXIT_NONE, "turbo kernel {idx} exited early: {}", ctx.exit);
+                ctx.r[0]
+            }))
+        }
+        #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+        {
+            let _ = (idx, r0, r1, r2, reset_fpscr, vfp_arr, fpscr_val, &turbo);
+            None
+        }
+    };
 
     let rows = vec![
         Row {
@@ -1956,6 +2124,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                     black_box(ALU_ITERS),
                     black_box(ALU_SEED),
                     0,
+                    pages.as_ptr(),
                     vfp.as_mut_ptr(),
                     &mut fpscr,
                 );
@@ -1967,6 +2136,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                     black_box(ALU_ITERS),
                     black_box(ALU_SEED),
                     0,
+                    pages.as_ptr(),
                     vfp.as_mut_ptr(),
                     &mut fpscr,
                 );
@@ -1974,6 +2144,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                 assert_eq!(ctx.exit, EXIT_NONE, "alu kernel exited early: {}", ctx.exit);
                 ctx.r[0]
             }),
+            qt: run_turbo(0, ALU_ITERS, ALU_SEED, 0, false, &mut vfp, &mut fpscr),
         },
         Row {
             name: "Recursive fib(28)",
@@ -1981,16 +2152,31 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
             o2: bench_fn(|| unsafe { o2_fib(black_box(FIB_N)) }),
             o3: bench_fn(|| unsafe { o3_fib(black_box(FIB_N)) }),
             rc: bench_fn(|| {
-                let mut ctx = make_ctx(black_box(FIB_N), 0, 0, vfp.as_mut_ptr(), &mut fpscr);
+                let mut ctx = make_ctx(
+                    black_box(FIB_N),
+                    0,
+                    0,
+                    pages.as_ptr(),
+                    vfp.as_mut_ptr(),
+                    &mut fpscr,
+                );
                 unsafe { rc_fib(&mut ctx) };
                 ctx.r[0]
             }),
             q: bench_fn(|| {
-                let mut ctx = make_ctx(black_box(FIB_N), 0, 0, vfp.as_mut_ptr(), &mut fpscr);
+                let mut ctx = make_ctx(
+                    black_box(FIB_N),
+                    0,
+                    0,
+                    pages.as_ptr(),
+                    vfp.as_mut_ptr(),
+                    &mut fpscr,
+                );
                 unsafe { module.enter(&mut ctx, entry_fib) };
                 assert_eq!(ctx.exit, EXIT_NONE, "fib kernel exited early: {}", ctx.exit);
                 ctx.r[0]
             }),
+            qt: run_turbo(1, FIB_N, 0, 0, false, &mut vfp, &mut fpscr),
         },
         Row {
             name: "Mem stride sum (64K x200)",
@@ -2006,6 +2192,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                     black_box(RAM_BASE),
                     black_box(MEM_WORDS as u32),
                     black_box(MEM_REPS),
+                    pages.as_ptr(),
                     vfp.as_mut_ptr(),
                     &mut fpscr,
                 );
@@ -2017,6 +2204,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                     black_box(RAM_BASE),
                     black_box(MEM_WORDS as u32),
                     black_box(MEM_REPS),
+                    pages.as_ptr(),
                     vfp.as_mut_ptr(),
                     &mut fpscr,
                 );
@@ -2024,6 +2212,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                 assert_eq!(ctx.exit, EXIT_NONE, "mem kernel exited early: {}", ctx.exit);
                 ctx.r[0]
             }),
+            qt: run_turbo(2, RAM_BASE, MEM_WORDS as u32, MEM_REPS, false, &mut vfp, &mut fpscr),
         },
         Row {
             name: "VFPv2 4x4 matvec (25k)",
@@ -2040,6 +2229,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                     black_box(MAT_ADDR),
                     black_box(VEC_ADDR),
                     black_box(MATVEC_REPS),
+                    pages.as_ptr(),
                     vfp.as_mut_ptr(),
                     &mut fpscr,
                 );
@@ -2052,6 +2242,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                     black_box(MAT_ADDR),
                     black_box(VEC_ADDR),
                     black_box(MATVEC_REPS),
+                    pages.as_ptr(),
                     vfp.as_mut_ptr(),
                     &mut fpscr,
                 );
@@ -2059,14 +2250,21 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                 assert_eq!(ctx.exit, EXIT_NONE, "matvec kernel exited early: {}", ctx.exit);
                 ctx.r[0]
             }),
+            qt: run_turbo(3, MAT_ADDR, VEC_ADDR, MATVEC_REPS, true, &mut vfp, &mut fpscr),
         },
     ];
 
     for r in &rows {
-        if r.o2.0 != r.o3.0 || r.o2.0 != r.rc.0 || r.o2.0 != r.q.0 {
+        let turbo_mismatch = r.qt.is_some_and(|qt| qt.0 != r.o2.0);
+        if r.o2.0 != r.o3.0 || r.o2.0 != r.rc.0 || r.o2.0 != r.q.0 || turbo_mismatch {
             return Err(format!(
-                "checksum mismatch in '{}': -O2=0x{:08X}, -O3=0x{:08X}, recomp-C=0x{:08X}, quench=0x{:08X}",
-                r.name, r.o2.0, r.o3.0, r.rc.0, r.q.0
+                "checksum mismatch in '{}': -O2=0x{:08X}, -O3=0x{:08X}, recomp-C=0x{:08X}, default=0x{:08X}, turbo={}",
+                r.name,
+                r.o2.0,
+                r.o3.0,
+                r.rc.0,
+                r.q.0,
+                r.qt.map_or_else(|| "skipped".to_owned(), |qt| format!("0x{:08X}", qt.0))
             ));
         }
         let fmt_cell = |ms: f64, base_ms: f64, show_pct: bool| -> String {
@@ -2078,20 +2276,36 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                 format!("{ms:.3} ms ({ns_iter:.1} ns, 100%)")
             }
         };
-        println!(
-            "| {} | {} | {} | {} | {} | `0x{:08X}` |",
-            r.name,
-            fmt_cell(r.o2.1, r.o2.1, false),
-            fmt_cell(r.o3.1, r.o2.1, true),
-            fmt_cell(r.rc.1, r.o2.1, true),
-            fmt_cell(r.q.1, r.o2.1, true),
-            r.o2.0,
-        );
+        if let Some(qt) = r.qt {
+            println!(
+                "| {} | {} | {} | {} | {} | {} | `0x{:08X}` |",
+                r.name,
+                fmt_cell(r.o2.1, r.o2.1, false),
+                fmt_cell(r.o3.1, r.o2.1, true),
+                fmt_cell(r.rc.1, r.o2.1, true),
+                fmt_cell(r.q.1, r.o2.1, true),
+                fmt_cell(qt.1, r.o2.1, true),
+                r.o2.0,
+            );
+        } else {
+            println!(
+                "| {} | {} | {} | {} | {} | `0x{:08X}` |",
+                r.name,
+                fmt_cell(r.o2.1, r.o2.1, false),
+                fmt_cell(r.o3.1, r.o2.1, true),
+                fmt_cell(r.rc.1, r.o2.1, true),
+                fmt_cell(r.q.1, r.o2.1, true),
+                r.o2.0,
+            );
+        }
     }
     println!();
     println!(
-        "Note: percentages report throughput relative to Native {cc} -O2 (100% = parity; higher is faster). Quench runs with `emit_vfp_vectors = true` and per-block budget/return checks; Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body."
+        "Note: percentages report throughput relative to Native {cc} -O2 (100% = parity; higher is faster). `Quench (Default)` runs with `PageTable`, `emit_vfp_vectors=true`, `emit_budget_checks=true`, and `verify_return_pc=true`. `Quench (Turbo)` enables `Fastmem` + `emit_vfp_vectors=false` + `emit_budget_checks=false` + `verify_return_pc=false`. Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body."
     );
+    if let Some(reason) = turbo_skip_reason {
+        println!("Note: `Quench (Turbo)` column skipped ({reason}).");
+    }
 
     Ok(())
 }

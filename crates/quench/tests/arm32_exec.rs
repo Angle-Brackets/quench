@@ -11,8 +11,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use quench::binary::{Program, SeedSource, Segment};
 use quench::{
     call_original, compile_program, Arm32Code, Arm32Context, Arm32Host, CompileOptions,
-    ExecContext, LoadedModule, PluginState, EXIT_BUDGET, EXIT_NONE, EXIT_SVC, EXIT_UNWIND,
+    CompiledImage, ExecContext, LoadedModule, MemoryMode, PluginState, CACHE_FLAG_FASTMEM,
+    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET, EXIT_BUDGET,
+    EXIT_NONE, EXIT_SVC, EXIT_UNWIND,
 };
+#[cfg(target_pointer_width = "64")]
+use quench::FastmemArena;
 
 const PAGE_SIZE: usize = 0x1000;
 const BASE: u32 = 0x0010_0000;
@@ -28,13 +32,18 @@ const STACK_TOP: u32 = STACK_BASE + STACK_SIZE as u32;
 const AL: u32 = 14;
 const EQ: u32 = 0;
 const NE: u32 = 1;
+const LE: u32 = 13;
 const LSL: u32 = 0;
 const ROR: u32 = 3;
+const OP_AND: u32 = 0;
+const OP_EOR: u32 = 1;
 const OP_SUB: u32 = 2;
 const OP_ADD: u32 = 4;
 const OP_ADC: u32 = 5;
 const OP_SBC: u32 = 6;
 const OP_TST: u32 = 8;
+const OP_CMP: u32 = 10;
+const OP_ORR: u32 = 12;
 const OP_MOV: u32 = 13;
 
 const fn dp_imm(cond: u32, op: u32, s: bool, rn: u32, rd: u32, imm8: u32, rot4: u32) -> u32 {
@@ -293,17 +302,18 @@ impl Machine {
     }
 }
 
-fn compile_loaded(bytes: Vec<u8>, seeds: &[(u32, SeedSource)], overrides: &[u32]) -> (quench::CompiledImage, LoadedModule) {
+fn compile_loaded_with_opts(
+    bytes: Vec<u8>,
+    seeds: &[(u32, SeedSource)],
+    overrides: &[u32],
+    opts: CompileOptions,
+) -> (CompiledImage, LoadedModule) {
     let program = Program::new(Segment::new(BASE, bytes), seeds.to_vec());
-    let opts = CompileOptions {
-        fold_text_literals: true,
-        emit_vfp_vectors: true,
-        ..CompileOptions::default()
-    };
     let image = compile_program(1, 2, &program, overrides, opts, |_, _| {});
-    let bytes_for_load = quench::CompiledImage {
+    let bytes_for_load = CompiledImage {
         guest_arch: image.guest_arch,
         host_arch: image.host_arch,
+        flags: image.flags,
         program_id: image.program_id,
         text_hash: image.text_hash,
         enter_offset: image.enter_offset,
@@ -314,6 +324,19 @@ fn compile_loaded(bytes: Vec<u8>, seeds: &[(u32, SeedSource)], overrides: &[u32]
     };
     let loaded = bytes_for_load.into_loaded_exec().expect("into_loaded_exec failed");
     (image, loaded)
+}
+
+fn compile_loaded(
+    bytes: Vec<u8>,
+    seeds: &[(u32, SeedSource)],
+    overrides: &[u32],
+) -> (CompiledImage, LoadedModule) {
+    let opts = CompileOptions {
+        fold_text_literals: true,
+        emit_vfp_vectors: true,
+        ..CompileOptions::default()
+    };
+    compile_loaded_with_opts(bytes, seeds, overrides, opts)
 }
 
 #[test]
@@ -962,5 +985,932 @@ fn vldm_vstm_imm8_zero_routes_to_interpret() {
         m.run(&loaded, entry, 100_000);
         assert_eq!(m.ctx.exit, EXIT_UNWIND);
         assert_eq!(m.host.interpreted, vec![(entry, expected_op)]);
+    }
+}
+
+static R2R3_TARGET: AtomicU32 = AtomicU32::new(0);
+static R2R3_PRE_R2: AtomicU32 = AtomicU32::new(0);
+static R2R3_PRE_R3: AtomicU32 = AtomicU32::new(0);
+static R2R3_POST_R2: AtomicU32 = AtomicU32::new(0);
+static R2R3_POST_R3: AtomicU32 = AtomicU32::new(0);
+static R2R3_CALLS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "sysv64" fn r2r3_override_hook(ec: *mut ExecContext, orig_body: *const u8) {
+    unsafe {
+        R2R3_PRE_R2.store((*ec).ctx.r[2], Ordering::Relaxed);
+        R2R3_PRE_R3.store((*ec).ctx.r[3], Ordering::Relaxed);
+        (*ec).ctx.r[0] = (*ec).ctx.r[0].wrapping_add(11);
+        let ok = call_original(ec, orig_body, R2R3_TARGET.load(Ordering::Relaxed), false);
+        assert!(ok);
+        R2R3_POST_R2.store((*ec).ctx.r[2], Ordering::Relaxed);
+        R2R3_POST_R3.store((*ec).ctx.r[3], Ordering::Relaxed);
+        (*ec).ctx.r[0] = (*ec).ctx.r[0].wrapping_add(7);
+        R2R3_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "C" fn r2r3_override_hook(ec: *mut ExecContext, orig_body: *const u8) {
+    unsafe {
+        R2R3_PRE_R2.store((*ec).ctx.r[2], Ordering::Relaxed);
+        R2R3_PRE_R3.store((*ec).ctx.r[3], Ordering::Relaxed);
+        (*ec).ctx.r[0] = (*ec).ctx.r[0].wrapping_add(11);
+        let ok = call_original(ec, orig_body, R2R3_TARGET.load(Ordering::Relaxed), false);
+        assert!(ok);
+        R2R3_POST_R2.store((*ec).ctx.r[2], Ordering::Relaxed);
+        R2R3_POST_R3.store((*ec).ctx.r[3], Ordering::Relaxed);
+        (*ec).ctx.r[0] = (*ec).ctx.r[0].wrapping_add(7);
+        R2R3_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn ref_uadd8(a: u32, b: u32) -> (u32, u8) {
+    let mut out = 0u32;
+    let mut ge = 0u8;
+    for i in 0..4u32 {
+        let ba = (a >> (i * 8)) & 0xFF;
+        let bb = (b >> (i * 8)) & 0xFF;
+        let sum = ba + bb;
+        out |= (sum & 0xFF) << (i * 8);
+        if sum >= 0x100 {
+            ge |= 1 << i;
+        }
+    }
+    (out, ge)
+}
+
+fn ref_sel(a: u32, b: u32, ge: u8) -> u32 {
+    let mut out = 0u32;
+    for i in 0..4u32 {
+        let byte = if (ge & (1 << i)) != 0 {
+            (a >> (i * 8)) & 0xFF
+        } else {
+            (b >> (i * 8)) & 0xFF
+        };
+        out |= byte << (i * 8);
+    }
+    out
+}
+
+#[test]
+fn r2_r3_pinned_preserved_across_calls_slowmem_and_overrides() {
+    let mut b = Builder::new(BASE);
+    let leaf_fn = b.addr();
+    b.arm(0xE588_2000); // str r2, [r8, #0]
+    b.arm(0xE588_3004); // str r3, [r8, #4]
+    b.arm(0xE598_4000); // ldr r4, [r8, #0]
+    b.arm(0xE598_5004); // ldr r5, [r8, #4]
+    b.arm(0xE652_6F93); // uadd8 r6, r2, r3
+    b.arm(0xE682_7FB3); // sel r7, r2, r3
+    b.arm(0xE588_6014); // str r6, [r8, #20]
+    b.arm(0xE588_7018); // str r7, [r8, #24]
+    b.arm(0xE280_0005); // add r0, r0, #5
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let mid_fn = b.addr();
+    b.arm(0xE92D_40F0); // push {r4-r7, lr}
+    b.arm(0xE588_2008); // str r2, [r8, #8]
+    b.arm(0xE598_9008); // ldr r9, [r8, #8]
+    let j_leaf = b.arm(0);
+    b.arm(0xE652_AF93); // uadd8 r10, r2, r3
+    b.arm(0xE682_BFB3); // sel r11, r2, r3
+    b.arm(0xE588_200C); // str r2, [r8, #12]
+    b.arm(0xE588_3010); // str r3, [r8, #16]
+    b.arm(0xE598_C00C); // ldr r12, [r8, #12]
+    b.arm(0xE8BD_80F0); // pop {r4-r7, pc}
+
+    let top_fn = b.addr();
+    b.arm(0xE92D_4000); // push {lr}
+    let j_mid = b.arm(0);
+    b.arm(dp_reg_imm(AL, OP_EOR, false, 2, 1, 3, LSL, 0)); // eor r1, r2, r3
+    b.arm(0xE8BD_8000); // pop {pc}
+
+    b.patch_arm(j_leaf, bl_cond(AL, j_leaf, leaf_fn));
+    b.patch_arm(j_mid, bl_cond(AL, j_mid, mid_fn));
+
+    R2R3_TARGET.store(leaf_fn, Ordering::Relaxed);
+    let (_, loaded) = compile_loaded(
+        b.bytes,
+        &[
+            (top_fn, SeedSource::Entry),
+            (mid_fn, SeedSource::Call),
+            (leaf_fn, SeedSource::Override),
+        ],
+        &[leaf_fn],
+    );
+    let loaded = loaded.with_overrides(&[(leaf_fn, r2r3_override_hook)]);
+
+    for (r0_init, r2_val, r3_val) in [
+        (100u32, 0xDEAD_BEEFu32, 0xF123_4567u32),
+        (5u32, 0x8000_0001u32, 0xFFFF_FFFEu32),
+    ] {
+        R2R3_PRE_R2.store(0, Ordering::Relaxed);
+        R2R3_PRE_R3.store(0, Ordering::Relaxed);
+        R2R3_POST_R2.store(0, Ordering::Relaxed);
+        R2R3_POST_R3.store(0, Ordering::Relaxed);
+        R2R3_CALLS.store(0, Ordering::Relaxed);
+
+        let (exp_uadd8, exp_ge) = ref_uadd8(r2_val, r3_val);
+        let exp_sel = ref_sel(r2_val, r3_val, exp_ge);
+
+        let mut m = Machine::new();
+        m.ctx.r[0] = r0_init;
+        m.ctx.r[2] = r2_val;
+        m.ctx.r[3] = r3_val;
+        m.ctx.r[8] = SLOW_BASE + 0x40;
+        m.run(&loaded, top_fn, 100_000);
+
+        assert_eq!(m.ctx.exit, EXIT_NONE);
+        assert_eq!(m.ctx.r[15], RETURN);
+        assert_eq!(m.ctx.r[0], r0_init.wrapping_add(23)); // +11 (pre) +5 (leaf) +7 (post)
+        assert_eq!(m.ctx.r[1], r2_val ^ r3_val);
+        assert_eq!(m.ctx.r[2], r2_val);
+        assert_eq!(m.ctx.r[3], r3_val);
+        assert_eq!(m.ctx.r[9], r2_val);
+        assert_eq!(m.ctx.r[10], exp_uadd8);
+        assert_eq!(m.ctx.r[11], exp_sel);
+        assert_eq!(m.ctx.r[12], r2_val);
+        assert_eq!(m.ctx.ge, exp_ge);
+
+        assert_eq!(R2R3_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(R2R3_PRE_R2.load(Ordering::Relaxed), r2_val);
+        assert_eq!(R2R3_PRE_R3.load(Ordering::Relaxed), r3_val);
+        assert_eq!(R2R3_POST_R2.load(Ordering::Relaxed), r2_val);
+        assert_eq!(R2R3_POST_R3.load(Ordering::Relaxed), r3_val);
+
+        let slow_word = |off: usize| -> u32 {
+            u32::from_le_bytes(m.host.slow[0x40 + off..0x40 + off + 4].try_into().unwrap())
+        };
+        assert_eq!(slow_word(0), r2_val);
+        assert_eq!(slow_word(4), r3_val);
+        assert_eq!(slow_word(8), r2_val);
+        assert_eq!(slow_word(12), r2_val);
+        assert_eq!(slow_word(16), r3_val);
+        assert_eq!(slow_word(20), exp_uadd8);
+        assert_eq!(slow_word(24), exp_sel);
+        assert!(m.host.slow_reads >= 4);
+        assert!(m.host.slow_writes >= 7);
+    }
+}
+
+#[test]
+fn vfp_contiguous_vector_run_cold_path_exact() {
+    let mut b = Builder::new(BASE);
+    let vec_run_fn = b.addr();
+    // Contiguous 4-instruction VFP DP sequence using only banks >= s8, with no labels inside.
+    b.arm(vfp_dp(AL, false, 0b0010, false, 8, 16, 24)); // vmul.f32 s8, s16, s24
+    b.arm(vfp_dp(AL, false, 0b0011, false, 9, 17, 25)); // vadd.f32 s9, s17, s25
+    b.arm(vfp_dp(AL, false, 0b0011, true, 10, 18, 26)); // vsub.f32 s10, s18, s26
+    b.arm(vfp_dp(AL, false, 0b0000, false, 11, 19, 27)); // vmla.f32 s11, s19, s27
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let (_, loaded) = compile_loaded(b.bytes, &[(vec_run_fn, SeedSource::Entry)], &[]);
+
+    let init_vfp = |vfp: &mut [u32; 32]| {
+        for (i, slot) in vfp.iter_mut().enumerate().skip(8) {
+            let val = ((i as f32) - 14.3) * 0.37 + 1.1;
+            *slot = val.to_bits();
+        }
+    };
+    let bank_lane = |base_reg: usize, lane: usize| -> usize {
+        (base_reg & !7) | ((base_reg + lane) & 7)
+    };
+
+    for len in [0u32, 3u32] {
+        let mut expected = [0u32; 32];
+        init_vfp(&mut expected);
+        let lanes = (len + 1) as usize;
+        for lane in 0..lanes {
+            let d = bank_lane(8, lane);
+            let n = bank_lane(16, lane);
+            let m = bank_lane(24, lane);
+            expected[d] = (f32::from_bits(expected[n]) * f32::from_bits(expected[m])).to_bits();
+        }
+        for lane in 0..lanes {
+            let d = bank_lane(9, lane);
+            let n = bank_lane(17, lane);
+            let m = bank_lane(25, lane);
+            expected[d] = (f32::from_bits(expected[n]) + f32::from_bits(expected[m])).to_bits();
+        }
+        for lane in 0..lanes {
+            let d = bank_lane(10, lane);
+            let n = bank_lane(18, lane);
+            let m = bank_lane(26, lane);
+            expected[d] = (f32::from_bits(expected[n]) - f32::from_bits(expected[m])).to_bits();
+        }
+        for lane in 0..lanes {
+            let d = bank_lane(11, lane);
+            let n = bank_lane(19, lane);
+            let m = bank_lane(27, lane);
+            let prod = f32::from_bits(expected[n]) * f32::from_bits(expected[m]);
+            expected[d] = (f32::from_bits(expected[d]) + prod).to_bits();
+        }
+
+        let mut m = Machine::new();
+        init_vfp(&mut m.vfp);
+        *m.fpscr = len << 16; // STRIDE = 1
+        m.run(&loaded, vec_run_fn, 100_000);
+        assert_eq!(m.ctx.exit, EXIT_NONE);
+        assert_eq!(m.ctx.r[15], RETURN);
+        for (reg, &exp) in expected.iter().enumerate().take(16).skip(8) {
+            assert_eq!(
+                m.vfp[reg], exp,
+                "mismatch at s{reg} for FPSCR.LEN={len}: got 0x{:08X}, expected 0x{:08X}",
+                m.vfp[reg], exp
+            );
+        }
+    }
+}
+
+#[test]
+fn cmp_bx_cond_fusion_and_rmw_alu_flags() {
+    let mut b = Builder::new(BASE);
+
+    let cmp_bxle_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_CMP, true, 0, 0, 1, LSL, 0)); // cmp r0, r1
+    b.arm((LE << 28) | 0x012F_FF1E); // bxle lr
+    b.arm(dp_imm(AL, OP_ADD, false, 0, 0, 100, 0)); // add r0, r0, #100
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let subs_bxne_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_SUB, true, 0, 0, 1, LSL, 0)); // subs r0, r0, r1
+    b.arm((NE << 28) | 0x012F_FF1E); // bxne lr
+    b.arm(dp_imm(AL, OP_MOV, false, 0, 0, 77, 0)); // mov r0, #77
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let adds_moveq_pc_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_ADD, true, 0, 0, 1, LSL, 0)); // adds r0, r0, r1
+    b.arm(dp_reg_imm(EQ, OP_MOV, false, 0, 15, 14, LSL, 0)); // moveq pc, lr
+    b.arm(dp_imm(AL, OP_ADD, false, 0, 0, 1, 0)); // add r0, r0, #1
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let tst_bxne_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_TST, true, 0, 0, 1, LSL, 0)); // tst r0, r1
+    b.arm((NE << 28) | 0x012F_FF1E); // bxne lr
+    b.arm(dp_imm(AL, OP_ADD, false, 0, 0, 42, 0)); // add r0, r0, #42
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let rmw_non_s_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 5, 5, 6, LSL, 0)); // add r5, r5, r6
+    b.arm(dp_reg_imm(AL, OP_SUB, false, 6, 6, 7, LSL, 0)); // sub r6, r6, r7
+    b.arm(dp_reg_imm(AL, OP_AND, false, 7, 7, 5, LSL, 0)); // and r7, r7, r5
+    b.arm(dp_imm(AL, OP_ORR, false, 5, 5, 0xF0, 0)); // orr r5, r5, #0xF0
+    b.arm(dp_reg_imm(AL, OP_EOR, false, 6, 6, 7, LSL, 0)); // eor r6, r6, r7
+    b.arm(dp_reg_imm(AL, OP_CMP, true, 5, 0, 6, LSL, 0)); // cmp r5, r6
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let rmw_adds_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_ADD, true, 5, 5, 6, LSL, 0)); // adds r5, r5, r6
+    b.arm(0xE12F_FF1E);
+
+    let rmw_subs_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_SUB, true, 6, 6, 7, LSL, 0)); // subs r6, r6, r7
+    b.arm(0xE12F_FF1E);
+
+    let rmw_ands_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_AND, true, 7, 7, 5, LSL, 0)); // ands r7, r7, r5
+    b.arm(0xE12F_FF1E);
+
+    let rmw_orrs_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_ORR, true, 5, 5, 7, LSL, 0)); // orrs r5, r5, r7
+    b.arm(0xE12F_FF1E);
+
+    let rmw_eors_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_EOR, true, 6, 6, 5, LSL, 0)); // eors r6, r6, r5
+    b.arm(0xE12F_FF1E);
+
+    let rmw_cmp_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_CMP, true, 7, 0, 6, LSL, 0)); // cmp r7, r6
+    b.arm(0xE12F_FF1E);
+
+    let (_, loaded) = compile_loaded(
+        b.bytes,
+        &[
+            (cmp_bxle_fn, SeedSource::Entry),
+            (subs_bxne_fn, SeedSource::Entry),
+            (adds_moveq_pc_fn, SeedSource::Entry),
+            (tst_bxne_fn, SeedSource::Entry),
+            (rmw_non_s_fn, SeedSource::Entry),
+            (rmw_adds_fn, SeedSource::Entry),
+            (rmw_subs_fn, SeedSource::Entry),
+            (rmw_ands_fn, SeedSource::Entry),
+            (rmw_orrs_fn, SeedSource::Entry),
+            (rmw_eors_fn, SeedSource::Entry),
+            (rmw_cmp_fn, SeedSource::Entry),
+        ],
+        &[],
+    );
+
+    let mut m = Machine::new();
+    let nzcv = |m: &Machine| (m.ctx.n, m.ctx.z, m.ctx.c, m.ctx.v);
+
+    // CMP + BXLE lr
+    for (r0, r1, exp_r0, exp_nzcv) in [
+        (5u32, 5u32, 5u32, (0, 1, 1, 0)),
+        (0xFFFF_FFFF, 1, 0xFFFF_FFFF, (1, 0, 1, 0)),
+        (10, 5, 110, (0, 0, 1, 0)),
+        (0x8000_0000, 1, 0x8000_0000, (0, 0, 1, 1)),
+    ] {
+        m.ctx.r[0] = r0;
+        m.ctx.r[1] = r1;
+        m.run(&loaded, cmp_bxle_fn, 100_000);
+        assert_eq!(m.ctx.r[0], exp_r0);
+        assert_eq!(nzcv(&m), exp_nzcv);
+    }
+
+    // SUBS + BXNE lr
+    for (r0, r1, exp_r0, exp_nzcv) in [
+        (10u32, 3u32, 7u32, (0, 0, 1, 0)),
+        (5, 5, 77, (0, 1, 1, 0)),
+        (0x8000_0000, 1, 0x7FFF_FFFF, (0, 0, 1, 1)),
+    ] {
+        m.ctx.r[0] = r0;
+        m.ctx.r[1] = r1;
+        m.run(&loaded, subs_bxne_fn, 100_000);
+        assert_eq!(m.ctx.r[0], exp_r0);
+        assert_eq!(nzcv(&m), exp_nzcv);
+    }
+
+    // ADDS + MOVEQ pc, lr
+    for (r0, r1, exp_r0, exp_nzcv) in [
+        (0xFFFF_FFFFu32, 1u32, 0u32, (0, 1, 1, 0)),
+        (0x7FFF_FFFF, 1, 0x8000_0001, (1, 0, 0, 1)),
+    ] {
+        m.ctx.r[0] = r0;
+        m.ctx.r[1] = r1;
+        m.run(&loaded, adds_moveq_pc_fn, 100_000);
+        assert_eq!(m.ctx.r[0], exp_r0);
+        assert_eq!(nzcv(&m), exp_nzcv);
+    }
+
+    // TST + BXNE lr (C preserved from caller)
+    for (r0, r1, carry_in, exp_r0, exp_nzcv) in [
+        (0b1010u32, 0b0010u32, 1u8, 0b1010u32, (0, 0, 1, 0)),
+        (0x8000_0000, 0x8000_0000, 0, 0x8000_0000, (1, 0, 0, 0)),
+        (0b1010, 0b0101, 1, 52, (0, 1, 1, 0)),
+    ] {
+        m.ctx.r[0] = r0;
+        m.ctx.r[1] = r1;
+        m.ctx.c = carry_in;
+        m.ctx.v = 0;
+        m.run(&loaded, tst_bxne_fn, 100_000);
+        assert_eq!(m.ctx.r[0], exp_r0);
+        assert_eq!(nzcv(&m), exp_nzcv);
+    }
+
+    // Unpinned r5/r6/r7 RMW sequence + CMP
+    m.ctx.r[5] = 0x1020_3001;
+    m.ctx.r[6] = 0x0102_0304;
+    m.ctx.r[7] = 0xF000_0305;
+    m.run(&loaded, rmw_non_s_fn, 100_000);
+    let e5 = 0x1020_3001u32.wrapping_add(0x0102_0304);
+    let e6 = 0x0102_0304u32.wrapping_sub(0xF000_0305);
+    let e7 = 0xF000_0305u32 & e5;
+    let e5 = e5 | 0xF0;
+    let e6 = e6 ^ e7;
+    let diff = e5.wrapping_sub(e6);
+    assert_eq!((m.ctx.r[5], m.ctx.r[6], m.ctx.r[7]), (e5, e6, e7));
+    assert_eq!(
+        nzcv(&m),
+        (
+            ((diff >> 31) & 1) as u8,
+            u8::from(diff == 0),
+            u8::from(e5 >= e6),
+            u8::from(((e5 ^ e6) & (e5 ^ diff) & 0x8000_0000) != 0),
+        )
+    );
+
+    // Individual flag-setting RMW ops on r5/r6/r7
+    m.ctx.r[5] = 0xFFFF_FFF0;
+    m.ctx.r[6] = 0x0000_0010;
+    m.run(&loaded, rmw_adds_fn, 100_000);
+    assert_eq!(m.ctx.r[5], 0);
+    assert_eq!(nzcv(&m), (0, 1, 1, 0));
+
+    m.ctx.r[6] = 0x0000_0001;
+    m.ctx.r[7] = 0x0000_0002;
+    m.run(&loaded, rmw_subs_fn, 100_000);
+    assert_eq!(m.ctx.r[6], 0xFFFF_FFFF);
+    assert_eq!(nzcv(&m), (1, 0, 0, 0));
+
+    m.ctx.r[5] = 0x00FF_00FF;
+    m.ctx.r[7] = 0xFF00_FF00;
+    m.ctx.c = 1;
+    m.ctx.v = 1;
+    m.run(&loaded, rmw_ands_fn, 100_000);
+    assert_eq!(m.ctx.r[7], 0);
+    assert_eq!(nzcv(&m), (0, 1, 1, 1));
+
+    m.ctx.r[5] = 0x8000_0001;
+    m.ctx.r[7] = 0x0000_0002;
+    m.ctx.c = 0;
+    m.ctx.v = 0;
+    m.run(&loaded, rmw_orrs_fn, 100_000);
+    assert_eq!(m.ctx.r[5], 0x8000_0003);
+    assert_eq!(nzcv(&m), (1, 0, 0, 0));
+
+    m.ctx.r[5] = 0xAAAA_5555;
+    m.ctx.r[6] = 0xAAAA_5555;
+    m.ctx.c = 1;
+    m.ctx.v = 0;
+    m.run(&loaded, rmw_eors_fn, 100_000);
+    assert_eq!(m.ctx.r[6], 0);
+    assert_eq!(nzcv(&m), (0, 1, 1, 0));
+
+    m.ctx.r[7] = 0x8000_0000;
+    m.ctx.r[6] = 0x0000_0001;
+    m.run(&loaded, rmw_cmp_fn, 100_000);
+    assert_eq!(nzcv(&m), (0, 0, 1, 1));
+}
+
+struct AlignedBuf {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+}
+
+impl AlignedBuf {
+    fn new_zeroed(size: usize, align: usize) -> Self {
+        let layout = std::alloc::Layout::from_size_align(size, align).expect("invalid layout");
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!ptr.is_null(), "alloc_zeroed failed");
+        Self { ptr, layout }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+#[test]
+fn fastmem_masked_and_4gb_arena_execution() {
+    let mut b = Builder::new(BASE);
+    let mem_fn = b.addr();
+    b.arm(0xE580_1000); // str r1, [r0, #0]
+    b.arm(0xE590_2000); // ldr r2, [r0, #0]
+    b.arm(0xE1C0_10B4); // strh r1, [r0, #4]
+    b.arm(0xE1D0_30B4); // ldrh r3, [r0, #4]
+    b.arm(0xE1D0_40F4); // ldrsh r4, [r0, #4]
+    b.arm(0xE5C0_1008); // strb r1, [r0, #8]
+    b.arm(0xE5D0_5008); // ldrb r5, [r0, #8]
+    b.arm(0xE1D0_60D8); // ldrsb r6, [r0, #8]
+    b.arm(0xED80_0A03); // vstr s0, [r0, #12]
+    b.arm(0xEDD0_0A03); // vldr s1, [r0, #12]
+    b.arm(0xE588_1000); // str r1, [r8, #0] (out-of-range wrap in masked mode)
+    b.arm(0xE598_7000); // ldr r7, [r8, #0]
+    b.arm(0xE590_9010); // ldr r9, [r0, #16]
+    b.arm(0xE92D_0070); // stmdb sp!, {r4, r5, r6}
+    b.arm(0xE8BD_1C00); // ldmia sp!, {r10, r11, r12}
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let val = 0xA5B6_C7D8u32;
+    let fp_val = 3.25f32.to_bits();
+
+    // 1. Masked fastmem with 16 KiB aligned buffer and wrapping out-of-range guest address.
+    let masked_opts = CompileOptions {
+        memory_mode: MemoryMode::Fastmem { mask: Some(0x3FFF) },
+        ..CompileOptions::default()
+    };
+    let (masked_img, masked_loaded) =
+        compile_loaded_with_opts(b.bytes.clone(), &[(mem_fn, SeedSource::Entry)], &[], masked_opts);
+    assert_eq!(
+        masked_img.flags & (CACHE_FLAG_FASTMEM | CACHE_FLAG_FASTMEM_MASKED),
+        CACHE_FLAG_FASTMEM | CACHE_FLAG_FASTMEM_MASKED
+    );
+    let mut masked_buf = AlignedBuf::new_zeroed(0x4000, 0x4000);
+    let mut m = Machine::new();
+    let orig_sp = m.ctx.r[13];
+    m.ctx.read_pages = masked_buf.as_mut_ptr() as *const *mut u8;
+    m.ctx.write_pages = masked_buf.as_mut_ptr() as *const *mut u8;
+    m.ctx.r[0] = HEAP; // wraps to 0x0000
+    m.ctx.r[1] = val;
+    m.ctx.r[8] = 0x0800_4010; // wraps safely to 0x0010
+    m.vfp[0] = fp_val;
+    m.run(&masked_loaded, mem_fn, 100_000);
+    assert_eq!(m.ctx.exit, EXIT_NONE);
+    assert_eq!(m.ctx.r[2], val);
+    assert_eq!(m.ctx.r[3], 0x0000_C7D8);
+    assert_eq!(m.ctx.r[4], 0xFFFF_C7D8);
+    assert_eq!(m.ctx.r[5], 0x0000_00D8);
+    assert_eq!(m.ctx.r[6], 0xFFFF_FFD8);
+    assert_eq!(m.ctx.r[7], val);
+    assert_eq!(m.ctx.r[9], val);
+    assert_eq!(m.ctx.r[10], 0xFFFF_C7D8);
+    assert_eq!(m.ctx.r[11], 0x0000_00D8);
+    assert_eq!(m.ctx.r[12], 0xFFFF_FFD8);
+    assert_eq!(m.ctx.r[13], orig_sp);
+    assert_eq!(m.vfp[1], fp_val);
+    assert_eq!(&masked_buf.as_slice()[0x10..0x14], &val.to_le_bytes());
+    assert_eq!((m.host.slow_reads, m.host.slow_writes), (0, 0));
+
+    // 2. Unmasked 4 GiB FastmemArena mapping heap and stack pages.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let arena_opts = CompileOptions {
+            memory_mode: MemoryMode::Fastmem { mask: None },
+            ..CompileOptions::default()
+        };
+        let (arena_img, arena_loaded) =
+            compile_loaded_with_opts(b.bytes, &[(mem_fn, SeedSource::Entry)], &[], arena_opts);
+        assert_eq!(arena_img.flags & CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM);
+        assert_eq!(arena_img.flags & CACHE_FLAG_FASTMEM_MASKED, 0);
+
+        let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb failed");
+        arena.map_ram(HEAP, HEAP_SIZE).expect("map heap failed");
+        arena.map_ram(STACK_BASE, STACK_SIZE).expect("map stack failed");
+
+        let mut m = Machine::new();
+        let orig_sp = m.ctx.r[13];
+        m.ctx.read_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.write_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.r[0] = HEAP;
+        m.ctx.r[1] = val;
+        m.ctx.r[8] = HEAP + 0x10;
+        m.vfp[0] = fp_val;
+        m.run(&arena_loaded, mem_fn, 100_000);
+        assert_eq!(m.ctx.exit, EXIT_NONE);
+        assert_eq!(m.ctx.r[2], val);
+        assert_eq!(m.ctx.r[3], 0x0000_C7D8);
+        assert_eq!(m.ctx.r[4], 0xFFFF_C7D8);
+        assert_eq!(m.ctx.r[5], 0x0000_00D8);
+        assert_eq!(m.ctx.r[6], 0xFFFF_FFD8);
+        assert_eq!(m.ctx.r[7], val);
+        assert_eq!(m.ctx.r[9], val);
+        assert_eq!(m.ctx.r[10], 0xFFFF_C7D8);
+        assert_eq!(m.ctx.r[11], 0x0000_00D8);
+        assert_eq!(m.ctx.r[12], 0xFFFF_FFD8);
+        assert_eq!(m.ctx.r[13], orig_sp);
+        assert_eq!(m.vfp[1], fp_val);
+        let mut word = [0u8; 4];
+        arena.read_slice(HEAP + 0x10, &mut word).expect("read_slice failed");
+        assert_eq!(word, val.to_le_bytes());
+        assert_eq!((m.host.slow_reads, m.host.slow_writes), (0, 0));
+    }
+}
+
+#[test]
+fn turbo_options_cache_roundtrip() {
+    let mut b = Builder::new(BASE);
+    let leaf_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 0, 0, 1, LSL, 0)); // add r0, r0, r1
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let main_fn = b.addr();
+    b.arm(0xE92D_4010); // push {r4, lr}
+    b.arm(0xE582_0000); // str r0, [r2, #0]
+    b.arm(0xE592_4000); // ldr r4, [r2, #0]
+    let j_leaf = b.arm(0);
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 0, 0, 4, LSL, 0)); // add r0, r0, r4
+    b.arm(0xE8BD_8010); // pop {r4, pc}
+    b.patch_arm(j_leaf, bl_cond(AL, j_leaf, leaf_fn));
+
+    let opts = CompileOptions::turbo_fastmem(None);
+    let (image, _) = compile_loaded_with_opts(
+        b.bytes,
+        &[(main_fn, SeedSource::Entry), (leaf_fn, SeedSource::Call)],
+        &[],
+        opts,
+    );
+    let expected_flags = CACHE_FLAG_FASTMEM | CACHE_FLAG_NO_BUDGET | CACHE_FLAG_NO_VERIFY_RET;
+    assert_eq!(image.flags, expected_flags);
+    assert_eq!(image.flags & CACHE_FLAG_FASTMEM_MASKED, 0);
+
+    let mut serialized = Vec::new();
+    image.write_to(&mut serialized).expect("write_to failed");
+
+    let hdr = CompiledImage::read_header(Cursor::new(&serialized)).expect("read_header failed");
+    assert_eq!(hdr.flags, expected_flags);
+
+    let reloaded = LoadedModule::read_exec(Cursor::new(&serialized)).expect("read_exec failed");
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb failed");
+        arena.map_ram(HEAP, HEAP_SIZE).expect("map heap failed");
+        arena.map_ram(STACK_BASE, STACK_SIZE).expect("map stack failed");
+
+        let mut m = Machine::new();
+        m.ctx.read_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.write_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.r[0] = 17;
+        m.ctx.r[1] = 25;
+        m.ctx.r[2] = HEAP + 0x20;
+        m.run(&reloaded, main_fn, 100_000);
+        assert_eq!(m.ctx.exit, EXIT_NONE);
+        assert_eq!(m.ctx.r[0], 59); // (17 + 25) + 17
+        let mut word = [0u8; 4];
+        arena.read_slice(HEAP + 0x20, &mut word).expect("read_slice failed");
+        assert_eq!(word, 17u32.to_le_bytes());
+        assert_eq!((m.host.slow_reads, m.host.slow_writes), (0, 0));
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    let _ = reloaded;
+}
+
+#[test]
+fn stale_pure_return_callee_still_unwinds_without_budget_checks() {
+    let mut b = Builder::new(BASE);
+    let caller = b.addr();
+    b.arm(0xE92D_4000); // push {lr}
+    let j_bl = b.arm(0);
+    b.arm(0xE8BD_8000); // pop {pc}
+    for _ in 0..4 {
+        b.arm(0xE1A0_0000); // nop padding to keep caller and leaf in separate pieces
+    }
+    let leaf = b.addr();
+    b.arm(dp_imm(AL, OP_MOV, false, 0, 0, 99, 0)); // mov r0, #99
+    b.arm(0xE12F_FF1E); // bx lr
+    b.patch_arm(j_bl, bl_cond(AL, j_bl, leaf));
+
+    let mut ram = b.bytes.clone();
+    let opts = CompileOptions {
+        memory_mode: MemoryMode::PageTable,
+        emit_budget_checks: false,
+        verify_return_pc: false,
+        ..CompileOptions::default()
+    };
+    let (image, mut loaded) = compile_loaded_with_opts(
+        b.bytes,
+        &[(caller, SeedSource::Entry), (leaf, SeedSource::Call)],
+        &[],
+        opts,
+    );
+    assert_eq!(
+        image.flags,
+        CACHE_FLAG_NO_BUDGET | CACHE_FLAG_NO_VERIFY_RET
+    );
+
+    let mut m = Machine::new();
+    m.ctx.r[0] = 0;
+    m.run(&loaded, caller, 100_000);
+    assert_eq!(m.ctx.exit, EXIT_NONE);
+    assert_eq!(m.ctx.r[0], 99);
+
+    assert_eq!(
+        loaded.check(|addr, out| {
+            let s = (addr - BASE) as usize;
+            out.copy_from_slice(&ram[s..s + out.len()]);
+        }),
+        0
+    );
+
+    let leaf_off = (leaf - BASE) as usize;
+    ram[leaf_off] ^= 0xFF;
+    let stale_count = loaded.check(|addr, out| {
+        let s = (addr - BASE) as usize;
+        out.copy_from_slice(&ram[s..s + out.len()]);
+    });
+    assert!(stale_count >= 1);
+    assert!(loaded.lookup(caller).is_some());
+    assert!(loaded.lookup(leaf).is_none());
+
+    m.ctx.r[0] = 0;
+    m.run(&loaded, caller, 100_000);
+    assert_eq!(m.ctx.exit, EXIT_UNWIND);
+    assert_eq!(m.ctx.r[15], leaf);
+    assert_eq!(m.ctx.thumb, 0);
+    assert_eq!(m.ctx.r[0], 0);
+}
+
+#[test]
+fn cross_mode_blx_to_mov_pc_lr_keeps_thumb_mode() {
+    let mut b = Builder::new(BASE);
+    let thumb_caller = b.addr();
+    let t_blx_off = b.addr();
+    b.thumb(0);
+    b.thumb(0);
+    let svc_addr = b.addr();
+    b.thumb(0xDF42); // svc #0x42
+    b.thumb(0x4770); // bx lr
+    b.align4();
+
+    let arm_leaf = b.addr();
+    b.arm(0xE280_0005); // add r0, r0, #5
+    b.arm(0xE1A0_F00E); // mov pc, lr
+
+    let pc_al = (t_blx_off.wrapping_add(4)) & !3;
+    let diff = arm_leaf.wrapping_sub(pc_al) as i32;
+    let hw0 = 0xF000 | (((diff >> 12) as u16) & 0x7FF);
+    let hw1 = 0xE800 | (((diff >> 1) as u16) & 0x7FE);
+    let off = (t_blx_off - BASE) as usize;
+    b.bytes[off..off + 2].copy_from_slice(&hw0.to_le_bytes());
+    b.bytes[off + 2..off + 4].copy_from_slice(&hw1.to_le_bytes());
+
+    let seeds = [(thumb_caller | 1, SeedSource::Entry), (arm_leaf, SeedSource::Call)];
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let (_, turbo_loaded) = compile_loaded_with_opts(
+            b.bytes.clone(),
+            &seeds,
+            &[],
+            CompileOptions::turbo_fastmem(None),
+        );
+        let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb failed");
+        arena.map_ram(HEAP, HEAP_SIZE).expect("map heap failed");
+        arena.map_ram(STACK_BASE, STACK_SIZE).expect("map stack failed");
+
+        let mut m = Machine::new();
+        m.ctx.read_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.write_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.r[0] = 7;
+        m.run(&turbo_loaded, thumb_caller | 1, 100_000);
+        assert_eq!(m.ctx.exit, EXIT_SVC);
+        assert_eq!(m.ctx.svc, 0x42);
+        assert_eq!(m.ctx.thumb, 1);
+        assert_eq!(m.ctx.r[0], 12);
+        assert_eq!(m.ctx.r[15], svc_addr + 2);
+        assert_eq!((m.host.slow_reads, m.host.slow_writes), (0, 0));
+    }
+
+    // Under `CompileOptions::default()`, ARMv6 `MOV pc, lr` is non-interworking, so
+    // returning to a Thumb caller leaves `ctx.thumb == 0` and `verify_return_pc`
+    // cleanly triggers `EXIT_UNWIND` instead of silently skipping mode verification.
+    let (_, default_loaded) =
+        compile_loaded_with_opts(b.bytes, &seeds, &[], CompileOptions::default());
+    let mut m = Machine::new();
+    m.ctx.r[0] = 7;
+    m.run(&default_loaded, thumb_caller | 1, 100_000);
+    assert_eq!(m.ctx.exit, EXIT_UNWIND);
+    assert_eq!(m.ctx.thumb, 0);
+    assert_eq!(m.ctx.r[0], 12);
+}
+
+#[test]
+fn loop_persistent_vfp_and_promoted_gpr_loops_exact() {
+    const fn vfp_vldr_s(sd: u32, rn: u32, imm_words: u32) -> u32 {
+        let (vd, d) = ((sd >> 1) & 0xF, sd & 1);
+        0xED90_0A00 | (d << 22) | (rn << 16) | (vd << 12) | (imm_words & 0xFF)
+    }
+
+    let mut b = Builder::new(BASE);
+    let loop_fn = b.addr();
+    let top = b.addr();
+    for reg in 0..16u32 {
+        b.arm(vfp_vldr_s(reg, 0, reg)); // vldr.f32 s{reg}, [r0, #{reg * 4}]
+    }
+    b.arm(vfp_dp(AL, false, 0b0011, false, 0, 0, 6)); // vadd.f32 s0, s0, s6
+    b.arm(vfp_dp(AL, false, 0b0011, false, 1, 1, 7)); // vadd.f32 s1, s1, s7
+    b.arm(vfp_dp(AL, false, 0b0011, false, 16, 16, 0)); // vadd.f32 s16, s16, s0
+    b.arm(vfp_dp(AL, false, 0b0011, false, 17, 17, 1)); // vadd.f32 s17, s17, s1
+    b.arm(vfp_dp(AL, false, 0b0011, false, 18, 18, 2)); // vadd.f32 s18, s18, s2
+    b.arm(vfp_dp(AL, false, 0b0011, false, 19, 19, 3)); // vadd.f32 s19, s19, s3
+    b.arm(vfp_dp(AL, false, 0b0011, false, 16, 16, 8)); // vadd.f32 s16, s16, s8
+    b.arm(vfp_dp(AL, false, 0b0011, false, 17, 17, 12)); // vadd.f32 s17, s17, s12
+    b.arm(vfp_dp(AL, false, 0b0011, true, 18, 18, 4)); // vsub.f32 s18, s18, s4
+    b.arm(vfp_dp(AL, false, 0b0011, true, 19, 19, 5)); // vsub.f32 s19, s19, s5
+    b.arm(dp_imm(AL, OP_ADD, false, 0, 0, 4, 0)); // add r0, r0, #4
+    b.arm(dp_reg_imm(AL, OP_CMP, true, 5, 0, 6, LSL, 0)); // cmp r5, r6
+    let j_early = b.arm(0);
+    b.arm(dp_imm(AL, OP_SUB, true, 5, 5, 1, 0)); // subs r5, r5, #1
+    let j_back = b.arm(0);
+    b.arm(dp_imm(AL, OP_ADD, false, 0, 0, 16, 0)); // normal exit: add r0, r0, #16
+    b.arm(0xE12F_FF1E); // bx lr
+    let early_exit = b.addr();
+    b.arm(dp_imm(AL, OP_ADD, false, 0, 0, 64, 0)); // early exit: add r0, r0, #64
+    b.arm(0xE12F_FF1E); // bx lr
+
+    b.patch_arm(j_early, b_cond(EQ, j_early, early_exit));
+    b.patch_arm(j_back, b_cond(NE, j_back, top));
+
+    let stream_words: Vec<f32> = (0..32usize)
+        .map(|i| (((i % 7) as i32) - 3) as f32 * 0.25)
+        .collect();
+    let stream_bytes: Vec<u8> = stream_words
+        .iter()
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .collect();
+    let bank_lane = |base_reg: usize, lane: usize| -> usize {
+        (base_reg & !7) | ((base_reg + lane) & 7)
+    };
+    let init_vfp = |vfp: &mut [u32; 32]| {
+        for (i, slot) in vfp.iter_mut().enumerate().take(24).skip(16) {
+            *slot = (((i - 15) as f32) * 0.5).to_bits();
+        }
+    };
+    let simulate = |len: u32, r5_init: u32, r6_stop: u32| -> (u32, u32, [u32; 32]) {
+        let mut r0 = HEAP;
+        let mut r5 = r5_init;
+        let mut vfp = [0u32; 32];
+        init_vfp(&mut vfp);
+        let apply = |vfp: &mut [u32; 32], sub: bool, vd: usize, vn: usize, vm: usize| {
+            let lanes = if vd < 8 { 1 } else { (len + 1) as usize };
+            for lane in 0..lanes {
+                let d = if vd < 8 { vd } else { bank_lane(vd, lane) };
+                let n = if vn < 8 { vn } else { bank_lane(vn, lane) };
+                let m = if vm < 8 { vm } else { bank_lane(vm, lane) };
+                let a = f32::from_bits(vfp[n]);
+                let b = f32::from_bits(vfp[m]);
+                vfp[d] = if sub { a - b } else { a + b }.to_bits();
+            }
+        };
+        loop {
+            let base_word = ((r0 - HEAP) / 4) as usize;
+            for (reg, slot) in vfp.iter_mut().enumerate().take(16) {
+                *slot = stream_words[base_word + reg].to_bits();
+            }
+            apply(&mut vfp, false, 0, 0, 6);
+            apply(&mut vfp, false, 1, 1, 7);
+            apply(&mut vfp, false, 16, 16, 0);
+            apply(&mut vfp, false, 17, 17, 1);
+            apply(&mut vfp, false, 18, 18, 2);
+            apply(&mut vfp, false, 19, 19, 3);
+            apply(&mut vfp, false, 16, 16, 8);
+            apply(&mut vfp, false, 17, 17, 12);
+            apply(&mut vfp, true, 18, 18, 4);
+            apply(&mut vfp, true, 19, 19, 5);
+            r0 = r0.wrapping_add(4);
+            if r5 == r6_stop {
+                r0 = r0.wrapping_add(64);
+                break;
+            }
+            r5 = r5.wrapping_sub(1);
+            if r5 == 0 {
+                r0 = r0.wrapping_add(16);
+                break;
+            }
+        }
+        (r0, r5, vfp)
+    };
+
+    let seeds = [(loop_fn, SeedSource::Entry)];
+    let cases = [
+        ("normal", 5u32, 99u32),
+        ("early", 5u32, 3u32),
+    ];
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let (_, turbo_loaded) = compile_loaded_with_opts(
+            b.bytes.clone(),
+            &seeds,
+            &[],
+            CompileOptions::turbo_fastmem(None),
+        );
+        let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb failed");
+        arena.map_ram(HEAP, HEAP_SIZE).expect("map heap failed");
+        arena.map_ram(STACK_BASE, STACK_SIZE).expect("map stack failed");
+        arena.write_slice(HEAP, &stream_bytes).expect("write_slice failed");
+
+        for (label, r5_init, r6_stop) in cases {
+            let (exp_r0, exp_r5, exp_vfp) = simulate(0, r5_init, r6_stop);
+            let mut m = Machine::new();
+            m.ctx.read_pages = arena.base_ptr() as *const *mut u8;
+            m.ctx.write_pages = arena.base_ptr() as *const *mut u8;
+            m.ctx.r[0] = HEAP;
+            m.ctx.r[5] = r5_init;
+            m.ctx.r[6] = r6_stop;
+            init_vfp(&mut m.vfp);
+            *m.fpscr = 0;
+            m.run(&turbo_loaded, loop_fn, 100_000);
+            assert_eq!(m.ctx.exit, EXIT_NONE, "turbo/{label}");
+            assert_eq!(m.ctx.r[0], exp_r0, "turbo/{label} r0");
+            assert_eq!(m.ctx.r[5], exp_r5, "turbo/{label} r5");
+            for (reg, &exp) in exp_vfp.iter().enumerate().take(24) {
+                assert_eq!(
+                    m.vfp[reg], exp,
+                    "turbo/{label} s{reg}: got 0x{:08X}, expected 0x{:08X}",
+                    m.vfp[reg], exp
+                );
+            }
+            assert_eq!((m.host.slow_reads, m.host.slow_writes), (0, 0), "turbo/{label}");
+        }
+    }
+
+    let (_, default_loaded) =
+        compile_loaded_with_opts(b.bytes, &seeds, &[], CompileOptions::default());
+    for len in [0u32, 3u32] {
+        for (label, r5_init, r6_stop) in cases {
+            let (exp_r0, exp_r5, exp_vfp) = simulate(len, r5_init, r6_stop);
+            let mut m = Machine::new();
+            m.host.heap[..stream_bytes.len()].copy_from_slice(&stream_bytes);
+            m.ctx.r[0] = HEAP;
+            m.ctx.r[5] = r5_init;
+            m.ctx.r[6] = r6_stop;
+            init_vfp(&mut m.vfp);
+            *m.fpscr = len << 16; // STRIDE = 1
+            m.run(&default_loaded, loop_fn, 100_000);
+            assert_eq!(m.ctx.exit, EXIT_NONE, "default/len={len}/{label}");
+            assert_eq!(m.ctx.r[15], RETURN, "default/len={len}/{label}");
+            assert_eq!(m.ctx.r[0], exp_r0, "default/len={len}/{label} r0");
+            assert_eq!(m.ctx.r[5], exp_r5, "default/len={len}/{label} r5");
+            for (reg, &exp) in exp_vfp.iter().enumerate().take(24) {
+                assert_eq!(
+                    m.vfp[reg], exp,
+                    "default/len={len}/{label} s{reg}: got 0x{:08X}, expected 0x{:08X}",
+                    m.vfp[reg], exp
+                );
+            }
+        }
     }
 }

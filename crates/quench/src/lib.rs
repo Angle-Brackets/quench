@@ -22,8 +22,11 @@ pub use binary::{
     BinaryImage, BinaryLayout, CodeHash, FuncOrigin, OriginData, Piece, Program, Run, SeedSource,
     Segment, SegmentDesc, NO_ORIGIN,
 };
+#[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+pub use runtime::FastmemArena;
 pub use runtime::{
     call_original, CacheHeader, CompileOptions, CompiledImage, ExecBuffer, ExecContext,
-    ICacheSlot, LoadedModule, OverrideFn, PluginState, CACHE_MAGIC, FORMAT_VERSION, ICACHE_SLOTS,
-    MAX_OVERRIDES,
+    ICacheSlot, LoadedModule, MemoryMode, OverrideFn, PluginState, CACHE_FLAG_FASTMEM,
+    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
+    CACHE_FLAG_NO_VERIFY_RET, CACHE_MAGIC, FORMAT_VERSION, ICACHE_SLOTS, MAX_OVERRIDES,
 };

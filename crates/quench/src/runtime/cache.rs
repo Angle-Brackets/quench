@@ -15,6 +15,29 @@ pub const CACHE_MAGIC: &[u8; 8] = b"QUENCH01";
 /// Binary cache format version.
 pub const FORMAT_VERSION: u32 = 1;
 
+/// Cache flag indicating code was compiled for direct 4 GiB fastmem addressing.
+pub const CACHE_FLAG_FASTMEM: u16 = 1 << 0;
+/// Cache flag indicating fastmem guest addresses are masked (requires [`CACHE_FLAG_FASTMEM`]).
+pub const CACHE_FLAG_FASTMEM_MASKED: u16 = 1 << 1;
+/// Cache flag indicating cooperative cycle-budget checks were omitted.
+pub const CACHE_FLAG_NO_BUDGET: u16 = 1 << 2;
+/// Cache flag indicating indirect return-PC verification was omitted.
+pub const CACHE_FLAG_NO_VERIFY_RET: u16 = 1 << 3;
+/// Bitmask of all recognized `QUENCH01` cache header flags.
+pub const CACHE_FLAG_KNOWN_MASK: u16 = 0x000F;
+
+fn validate_cache_flags(flags: u16) -> Result<(), String> {
+    if (flags & !CACHE_FLAG_KNOWN_MASK) != 0 {
+        return Err(format!("unsupported Quench cache flags 0x{flags:04X}"));
+    }
+    if (flags & CACHE_FLAG_FASTMEM_MASKED) != 0 && (flags & CACHE_FLAG_FASTMEM) == 0 {
+        return Err(format!(
+            "invalid Quench cache flags 0x{flags:04X}: FASTMEM_MASKED requires FASTMEM"
+        ));
+    }
+    Ok(())
+}
+
 /// Upper bound on serialized machine-code payload size when loading a cache (256 MiB).
 pub const MAX_CACHE_CODE_BYTES: usize = 256 * 1024 * 1024;
 
@@ -28,6 +51,7 @@ pub(crate) const MAX_ORIGIN_SPAN_BYTES: u32 = 128 * 1024 * 1024;
 pub struct CompiledImage {
     pub guest_arch: GuestArch,
     pub host_arch: HostArch,
+    pub flags: u16,
     pub program_id: u64,
     pub text_hash: u64,
     pub enter_offset: u32,
@@ -215,7 +239,7 @@ impl CompiledImage {
         w.write_all(CACHE_MAGIC)?;
         w.write_all(&FORMAT_VERSION.to_le_bytes())?;
         w.write_all(&[self.guest_arch as u8, self.host_arch as u8])?;
-        w.write_all(&0u16.to_le_bytes())?; // reserved flags
+        w.write_all(&self.flags.to_le_bytes())?;
         w.write_all(&self.program_id.to_le_bytes())?;
         w.write_all(&self.text_hash.to_le_bytes())?;
         w.write_all(&self.enter_offset.to_le_bytes())?;
@@ -311,6 +335,7 @@ impl CompiledImage {
     /// Maps this image into executable host memory if it targets the native host ISA.
     #[cfg(not(target_os = "horizon"))]
     pub fn into_loaded_exec(self) -> Result<LoadedModule, String> {
+        validate_cache_flags(self.flags)?;
         let native = HostArch::native()
             .ok_or_else(|| "unsupported host architecture for native execution".to_owned())?;
         if self.host_arch != native {
@@ -338,6 +363,7 @@ impl CompiledImage {
             self.entries,
             self.origins,
         )
+        .with_flags(self.flags)
         .with_override_keys(self.override_keys))
     }
 
@@ -356,12 +382,7 @@ pub(crate) fn read_streaming_module<R: Read>(
     ) -> Result<ExecBuffer, String>,
 ) -> Result<LoadedModule, String> {
     let hdr = CompiledImage::read_header(&mut r)?;
-    if hdr.flags != 0 {
-        return Err(format!(
-            "unsupported Quench cache flags 0x{:04X}",
-            hdr.flags
-        ));
-    }
+    validate_cache_flags(hdr.flags)?;
     let native = HostArch::native()
         .ok_or_else(|| "unsupported host architecture for native execution".to_owned())?;
     if hdr.host_arch != native {
@@ -511,5 +532,6 @@ pub(crate) fn read_streaming_module<R: Read>(
         entries,
         origins,
     )
+    .with_flags(hdr.flags)
     .with_override_keys(override_keys))
 }

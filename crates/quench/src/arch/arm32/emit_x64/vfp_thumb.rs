@@ -16,15 +16,62 @@ fn vfp_reg(double: bool, idx: u8) -> VfpReg {
 }
 
 #[inline(always)]
-fn emit_vfp_mov(em: &mut FnEmitter<'_>, double: bool, dst: u8, src: u8) {
+fn emit_vfp_mov(em: &mut FnEmitter<'_>, _double: bool, dst: u8, src: u8) {
     if dst == src {
         return;
     }
-    if double {
-        em.buf.movsd_xmm_xmm(dst, src);
-    } else {
-        em.buf.movss_xmm_xmm(dst, src);
+    em.buf.movaps_xmm_xmm(dst, src);
+}
+
+/// Decodes an unconditional ARM VFPv2 data-processing or unary extension instruction
+/// eligible for `FPSCR.LEN != 0` short-vector execution, returning `(packed, rd >= bank)`.
+pub(crate) fn decode_vfp_vec_packed(op: u32) -> Option<(u32, bool)> {
+    if (op >> 28) != 0xE || ((op >> 25) & 7) != 0b111 || (op & 0x0100_0010) != 0 {
+        return None;
     }
+    let coproc = (op >> 8) & 0xF;
+    if coproc != 10 && coproc != 11 {
+        return None;
+    }
+    let double = coproc == 11;
+    let (vd, vn, vm) = ((op >> 12) & 0xF, (op >> 16) & 0xF, op & 0xF);
+    let (d_bit, n_bit, m_bit) = (
+        (op & (1 << 22)) != 0,
+        (op & (1 << 7)) != 0,
+        (op & (1 << 5)) != 0,
+    );
+    let (rd, rn, rm) = if double {
+        (dreg(vd, d_bit), dreg(vn, n_bit), dreg(vm, m_bit))
+    } else {
+        (sreg(vd, d_bit), sreg(vn, n_bit), sreg(vm, m_bit))
+    };
+    let negate = (op & (1 << 6)) != 0;
+    let (vop, vec_rn) = match ((op >> 20) & 0b1011, negate) {
+        (0b0000, false) => (0u32, rn),
+        (0b0000, true) => (1, rn),
+        (0b0001, false) => (2, rn),
+        (0b0001, true) => (3, rn),
+        (0b0010, false) => (4, rn),
+        (0b0010, true) => (5, rn),
+        (0b0011, false) => (6, rn),
+        (0b0011, true) => (7, rn),
+        (0b1000, false) => (8, rn),
+        (0b1011, true) => match ((op >> 16) & 0xF, (op & (1 << 7)) != 0) {
+            (0b0000, false) => (9, rd),
+            (0b0000, true) => (10, rd),
+            (0b0001, false) => (11, rd),
+            (0b0001, true) => (12, rd),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let bank = if double { 4 } else { 8 };
+    let packed = ((double as u32) << 20)
+        | ((vop & 0xF) << 16)
+        | (((rd as u32) & 31) << 10)
+        | (((vec_rn as u32) & 31) << 5)
+        | ((rm as u32) & 31);
+    Some((packed, rd >= bank))
 }
 
 impl FnEmitter<'_> {
@@ -64,6 +111,79 @@ impl FnEmitter<'_> {
             let reg_d = vfp_reg(double, rd);
             let reg_n = vfp_reg(double, rn);
             let reg_m = vfp_reg(double, rm);
+
+            if em.vfp_is_full() {
+                let n_opt = em.vfp_try_read_cached(reg_n);
+                let m_opt = em.vfp_try_read_cached(reg_m);
+                if vop <= 3 {
+                    if n_opt.is_none() || m_opt.is_none() {
+                        // Stream missing operand(s) directly from `[rax + disp]` into `XMM0`
+                        // before modifying `reg_d`, preserving strict `(Vn, Vm)` NaN order.
+                        match n_opt {
+                            Some(x_n) => emit_vfp_mov(em, double, XMM0, x_n),
+                            None => {
+                                em.ensure_vfp_ptr();
+                                emit_vfp_load(em, double, XMM0, RAX, reg_n.byte_offset());
+                            }
+                        }
+                        match m_opt {
+                            Some(x_m) => emit_vfp_mul(em, double, XMM0, x_m),
+                            None => {
+                                em.ensure_vfp_ptr();
+                                emit_vfp_mul_mem(em, double, XMM0, RAX, reg_m.byte_offset());
+                            }
+                        }
+                        if vop == 3 {
+                            emit_vfp_negate(em, double, XMM0);
+                        }
+                        let x_d = em.vfp_read_write(reg_d, 0);
+                        match vop {
+                            0 => emit_vfp_add(em, double, x_d, XMM0),
+                            1 => emit_vfp_sub(em, double, x_d, XMM0),
+                            _ => {
+                                emit_vfp_sub(em, double, XMM0, x_d);
+                                emit_vfp_mov(em, double, x_d, XMM0);
+                            }
+                        }
+                        em.mark_vfp_ptr_live();
+                        return;
+                    }
+                } else if m_opt.is_none() && (n_opt.is_some() || rd != rm) {
+                    match n_opt {
+                        Some(x_n) if rd == rn => {
+                            let x_d = em.vfp_write(reg_d, 0);
+                            debug_assert_eq!(x_d, x_n);
+                            em.ensure_vfp_ptr();
+                            emit_vfp_binop_mem(em, double, vop, x_d, RAX, reg_m.byte_offset());
+                        }
+                        Some(x_n) => {
+                            emit_vfp_mov(em, double, XMM0, x_n);
+                            em.ensure_vfp_ptr();
+                            emit_vfp_binop_mem(em, double, vop, XMM0, RAX, reg_m.byte_offset());
+                            let x_d = em.vfp_write(reg_d, 0);
+                            emit_vfp_mov(em, double, x_d, XMM0);
+                        }
+                        None => {
+                            em.ensure_vfp_ptr();
+                            emit_vfp_load(em, double, XMM0, RAX, reg_n.byte_offset());
+                            emit_vfp_binop_mem(em, double, vop, XMM0, RAX, reg_m.byte_offset());
+                            let x_d = em.vfp_write(reg_d, 0);
+                            emit_vfp_mov(em, double, x_d, XMM0);
+                        }
+                    }
+                    em.mark_vfp_ptr_live();
+                    return;
+                } else if let (None, Some(x_m)) = (n_opt, m_opt) {
+                    em.ensure_vfp_ptr();
+                    emit_vfp_load(em, double, XMM0, RAX, reg_n.byte_offset());
+                    emit_vfp_binop(em, double, vop, XMM0, x_m);
+                    let x_d = em.vfp_write(reg_d, 0);
+                    emit_vfp_mov(em, double, x_d, XMM0);
+                    em.mark_vfp_ptr_live();
+                    return;
+                }
+            }
+
             let x_n = em.vfp_read(reg_n, 0);
             let x_m = em.vfp_read(reg_m, 1u16 << x_n);
 
@@ -89,46 +209,19 @@ impl FnEmitter<'_> {
 
             if rd == rn {
                 let x_d = em.vfp_write(reg_d, 1u16 << x_m);
-                match vop {
-                    4 => emit_vfp_mul(em, double, x_d, x_m),
-                    5 => {
-                        emit_vfp_mul(em, double, x_d, x_m);
-                        emit_vfp_negate(em, double, x_d);
-                    }
-                    6 => emit_vfp_add(em, double, x_d, x_m),
-                    7 => emit_vfp_sub(em, double, x_d, x_m),
-                    _ => emit_vfp_div(em, double, x_d, x_m),
-                }
+                emit_vfp_binop(em, double, vop, x_d, x_m);
             } else if rd == rm {
                 // Always preserve exact ARM operand order `(Vn, Vm)` even for `VADD`/`VMUL`/`VNMUL`:
                 // x86 SSE2 returns the first operand (`dst`) when both operands are NaN, so swapping
                 // `Vn` and `Vm` would invert NaN sign/payload propagation.
                 emit_vfp_mov(em, double, XMM0, x_n);
-                match vop {
-                    4 => emit_vfp_mul(em, double, XMM0, x_m),
-                    5 => {
-                        emit_vfp_mul(em, double, XMM0, x_m);
-                        emit_vfp_negate(em, double, XMM0);
-                    }
-                    6 => emit_vfp_add(em, double, XMM0, x_m),
-                    7 => emit_vfp_sub(em, double, XMM0, x_m),
-                    _ => emit_vfp_div(em, double, XMM0, x_m),
-                }
+                emit_vfp_binop(em, double, vop, XMM0, x_m);
                 let x_d = em.vfp_write(reg_d, 0);
                 emit_vfp_mov(em, double, x_d, XMM0);
             } else {
                 let x_d = em.vfp_write(reg_d, (1u16 << x_n) | (1u16 << x_m));
                 emit_vfp_mov(em, double, x_d, x_n);
-                match vop {
-                    4 => emit_vfp_mul(em, double, x_d, x_m),
-                    5 => {
-                        emit_vfp_mul(em, double, x_d, x_m);
-                        emit_vfp_negate(em, double, x_d);
-                    }
-                    6 => emit_vfp_add(em, double, x_d, x_m),
-                    7 => emit_vfp_sub(em, double, x_d, x_m),
-                    _ => emit_vfp_div(em, double, x_d, x_m),
-                }
+                emit_vfp_binop(em, double, vop, x_d, x_m);
             }
             em.mark_vfp_ptr_live();
         })
@@ -166,8 +259,9 @@ impl FnEmitter<'_> {
                 );
                 if load {
                     let x_n = self.vfp_read(VfpReg::S(sn), 0);
-                    if let Some(p) = pinned_gpr(rt) {
+                    if let Some(p) = self.gpr_reg(rt) {
                         self.buf.movd_r32_xmm(p, x_n);
+                        self.mark_vfp_ptr_live();
                     } else {
                         self.buf.movd_r32_xmm(RAX, x_n);
                         self.store_gpr(rt, RAX);
@@ -176,6 +270,9 @@ impl FnEmitter<'_> {
                     let x_n = self.vfp_write(VfpReg::S(sn), 0);
                     let r_src = self.read_gpr(rt, a + 8, RAX);
                     self.buf.movd_xmm_r32(x_n, r_src);
+                    if r_src != RAX {
+                        self.mark_vfp_ptr_live();
+                    }
                 }
                 true
             }
@@ -256,13 +353,13 @@ impl FnEmitter<'_> {
         }
 
         // Scalar single-precision `VLDR Sd` / `VSTR Sd`: transfer directly through `VfpCache`!
-        // (`slow_read32` / `slow_write32` preserve `XMM8..XMM15`.)
+        // (`slow_read32` / `slow_write32` preserve `XMM3..XMM15`.)
         if is_scalar && !double {
             let p_delta = if up { offset } else { offset.wrapping_neg() };
             let pc8 = a.wrapping_add(8);
             let addr_reg = if p_delta == 0 {
-                self.read_gpr(rn, pc8, R10)
-            } else if let Some(rn_p) = pinned_gpr(rn) {
+                self.read_gpr_not(rn, pc8, R10, (1 << RAX) | (1 << R11))
+            } else if let Some(rn_p) = self.gpr_reg(rn) {
                 self.buf.lea_r32_mem(R10, rn_p, p_delta as i32);
                 R10
             } else {
@@ -271,12 +368,27 @@ impl FnEmitter<'_> {
                 R10
             };
             let sd = (first & 31) as u8;
+            let reg_s = VfpReg::S(sd);
+            if self.vfp_is_full() && self.vfp_try_read_cached(reg_s).is_none() {
+                if load {
+                    self.emit_read32(addr_reg, R11);
+                    self.vfp_ptr_live = false;
+                    self.ensure_vfp_ptr();
+                    self.buf.str_r32_mem(R11, RAX, reg_s.byte_offset());
+                    self.mark_vfp_ptr_live();
+                } else {
+                    self.ensure_vfp_ptr();
+                    self.buf.ldr_r32_mem(R11, RAX, reg_s.byte_offset());
+                    self.emit_write32(addr_reg, R11);
+                }
+                return true;
+            }
             if load {
-                let x_d = self.vfp_write(VfpReg::S(sd), 0);
+                let x_d = self.vfp_write(reg_s, 0);
                 self.emit_read32(addr_reg, RAX);
                 self.buf.movd_xmm_r32(x_d, RAX);
             } else {
-                let x_s = self.vfp_read(VfpReg::S(sd), 0);
+                let x_s = self.vfp_read(reg_s, 0);
                 self.buf.movd_r32_xmm(R11, x_s);
                 self.emit_write32(addr_reg, R11);
             }
@@ -370,7 +482,7 @@ impl FnEmitter<'_> {
                     self.buf.alu_r32_imm32(op_kind, dst, field as i32);
                     self.store_gpr(rd, dst);
                 } else {
-                    let rm_reg = self.read_gpr(field, a.wrapping_add(4), RCX);
+                    let rm_reg = self.read_gpr_not(field, a.wrapping_add(4), RCX, 1 << RAX);
                     let dst = match pinned_gpr(rd) {
                         Some(p) if p != rm_reg || rd == rn => p,
                         _ => RAX,
@@ -502,7 +614,7 @@ impl FnEmitter<'_> {
                 let rd = op & 7;
                 let rb = (op >> 3) & 7;
                 let ro = (op >> 6) & 7;
-                let ro_reg = self.read_gpr(ro, a + 4, RAX);
+                let ro_reg = self.read_gpr_not(ro, a + 4, RAX, 1 << R10);
                 self.load_gpr(R10, rb, a + 4);
                 self.buf.alu_r32_r32(AluOp::Add, R10, ro_reg);
                 let signed = (op & (1 << 9)) != 0;
@@ -577,7 +689,7 @@ impl FnEmitter<'_> {
                 let byte = (op & (1 << 12)) != 0;
                 let off = ((op >> 6) & 0x1F) * if byte { 1 } else { 4 };
                 let addr_reg = if off == 0 {
-                    self.read_gpr(rb, a + 4, R10)
+                    self.read_gpr_not(rb, a + 4, R10, if (op & (1 << 11)) == 0 { 1 << R11 } else { 0 })
                 } else if let Some(rb_p) = pinned_gpr(rb) {
                     self.buf.lea_r32_mem(R10, rb_p, off as i32);
                     R10
@@ -636,7 +748,7 @@ impl FnEmitter<'_> {
                 let rb = (op >> 3) & 7;
                 let off = ((op >> 6) & 0x1F) * 2;
                 let addr_reg = if off == 0 {
-                    self.read_gpr(rb, a + 4, R10)
+                    self.read_gpr_not(rb, a + 4, R10, if (op & (1 << 11)) == 0 { 1 << R11 } else { 0 })
                 } else if let Some(rb_p) = pinned_gpr(rb) {
                     self.buf.lea_r32_mem(R10, rb_p, off as i32);
                     R10
@@ -682,6 +794,18 @@ impl FnEmitter<'_> {
                     let target = a.wrapping_add(4).wrapping_add(s8 << 1);
                     if self.mode == Mode::Thumb && has_label(self.labels, target) {
                         self.emit_cond_local_branch(c, target);
+                    } else if self.active_loop.is_some() {
+                        self.clear_fwd_gpr();
+                        let cond_true = self.emit_cond_test(c);
+                        let j_exit = self.buf.jcc_rel32(cond_true);
+                        self.cold_tails.push(ColdTail::LoopExitJump {
+                            j_exit,
+                            target,
+                            target_thumb: true,
+                            vfp_slots: self.vfp_cache.slots,
+                            promoted_r10: self.promoted_r10,
+                            promoted_r11: self.promoted_r11,
+                        });
                     } else {
                         let skip = self.emit_cond_skip(c);
                         let _ = self.emit_jump(target, true);
@@ -805,6 +929,77 @@ fn emit_vfp_div(em: &mut FnEmitter<'_>, double: bool, dst: u8, src: u8) {
 }
 
 #[inline(always)]
+fn emit_vfp_add_mem(em: &mut FnEmitter<'_>, double: bool, dst: u8, base: u8, disp: i32) {
+    if double {
+        em.buf.addsd_mem(dst, base, disp);
+    } else {
+        em.buf.addss_mem(dst, base, disp);
+    }
+}
+
+#[inline(always)]
+fn emit_vfp_sub_mem(em: &mut FnEmitter<'_>, double: bool, dst: u8, base: u8, disp: i32) {
+    if double {
+        em.buf.subsd_mem(dst, base, disp);
+    } else {
+        em.buf.subss_mem(dst, base, disp);
+    }
+}
+
+#[inline(always)]
+fn emit_vfp_mul_mem(em: &mut FnEmitter<'_>, double: bool, dst: u8, base: u8, disp: i32) {
+    if double {
+        em.buf.mulsd_mem(dst, base, disp);
+    } else {
+        em.buf.mulss_mem(dst, base, disp);
+    }
+}
+
+#[inline(always)]
+fn emit_vfp_div_mem(em: &mut FnEmitter<'_>, double: bool, dst: u8, base: u8, disp: i32) {
+    if double {
+        em.buf.divsd_mem(dst, base, disp);
+    } else {
+        em.buf.divss_mem(dst, base, disp);
+    }
+}
+
+#[inline(always)]
+fn emit_vfp_binop(em: &mut FnEmitter<'_>, double: bool, vop: u32, dst: u8, src: u8) {
+    match vop {
+        4 => emit_vfp_mul(em, double, dst, src),
+        5 => {
+            emit_vfp_mul(em, double, dst, src);
+            emit_vfp_negate(em, double, dst);
+        }
+        6 => emit_vfp_add(em, double, dst, src),
+        7 => emit_vfp_sub(em, double, dst, src),
+        _ => emit_vfp_div(em, double, dst, src),
+    }
+}
+
+#[inline(always)]
+fn emit_vfp_binop_mem(
+    em: &mut FnEmitter<'_>,
+    double: bool,
+    vop: u32,
+    dst: u8,
+    base: u8,
+    disp: i32,
+) {
+    match vop {
+        4 => emit_vfp_mul_mem(em, double, dst, base, disp),
+        5 => {
+            emit_vfp_mul_mem(em, double, dst, base, disp);
+            emit_vfp_negate(em, double, dst);
+        }
+        6 => emit_vfp_add_mem(em, double, dst, base, disp),
+        7 => emit_vfp_sub_mem(em, double, dst, base, disp),
+        _ => emit_vfp_div_mem(em, double, dst, base, disp),
+    }
+}
+
+#[inline(always)]
 fn emit_vfp_negate(em: &mut FnEmitter<'_>, double: bool, xmm: u8) {
     if double {
         em.buf.mov_r64_imm64(RCX, 0x8000_0000_0000_0000);
@@ -830,7 +1025,7 @@ where
     F: FnOnce(&mut FnEmitter<'_>),
 {
     let bank = if double { 4 } else { 8 };
-    if !em.options.emit_vfp_vectors || rd < bank {
+    if !em.options.emit_vfp_vectors || em.suppress_vfp_vector_check || rd < bank {
         scalar_body(em);
         return true;
     }
@@ -1071,10 +1266,10 @@ fn vfp_move_pair(em: &mut FnEmitter<'_>, a: u32, op: u32, double: bool) -> bool 
             em.store_gpr(rt2, RCX);
         }
     } else {
-        let r1 = em.read_gpr(rt, a.wrapping_add(8), RCX);
+        let r1 = em.read_gpr_not(rt, a.wrapping_add(8), RCX, 1 << RAX);
         let x_lo = em.vfp_write_with(VfpReg::S(low), 0, RAX);
         em.buf.movd_xmm_r32(x_lo, r1);
-        let r2 = em.read_gpr(rt2, a.wrapping_add(8), RCX);
+        let r2 = em.read_gpr_not(rt2, a.wrapping_add(8), RCX, 1 << RAX);
         let x_hi = em.vfp_write_with(VfpReg::S(high), 0, RAX);
         em.buf.movd_xmm_r32(x_hi, r2);
     }
@@ -1093,7 +1288,7 @@ fn thumb_alu(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
     match (op >> 6) & 0xF {
         0x0 => {
             let dst = pinned_gpr(rd).unwrap_or(RAX);
-            let src = em.read_gpr(rs, a + 4, RCX);
+            let src = em.read_gpr_not(rs, a + 4, RCX, 1 << dst);
             em.load_gpr(dst, rd, a + 4);
             em.buf.alu_r32_r32(AluOp::And, dst, src);
             em.store_gpr(rd, dst);
@@ -1101,7 +1296,7 @@ fn thumb_alu(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
         }
         0x1 => {
             let dst = pinned_gpr(rd).unwrap_or(RAX);
-            let src = em.read_gpr(rs, a + 4, RCX);
+            let src = em.read_gpr_not(rs, a + 4, RCX, 1 << dst);
             em.load_gpr(dst, rd, a + 4);
             em.buf.alu_r32_r32(AluOp::Xor, dst, src);
             em.store_gpr(rd, dst);
@@ -1125,7 +1320,7 @@ fn thumb_alu(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
         }
         0x5 => {
             let dst = pinned_gpr(rd).unwrap_or(RAX);
-            let src = em.read_gpr(rs, a + 4, RCX);
+            let src = em.read_gpr_not(rs, a + 4, RCX, 1 << dst);
             em.load_gpr(dst, rd, a + 4);
             em.buf.bt_r32_imm8(R15, 29);
             em.buf.alu_r32_r32(AluOp::Adc, dst, src);
@@ -1134,7 +1329,7 @@ fn thumb_alu(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
         }
         0x6 => {
             let dst = pinned_gpr(rd).unwrap_or(RAX);
-            let src = em.read_gpr(rs, a + 4, RCX);
+            let src = em.read_gpr_not(rs, a + 4, RCX, 1 << dst);
             em.load_gpr(dst, rd, a + 4);
             em.buf.bt_r32_imm8(R15, 29);
             em.buf.cmc();
@@ -1143,7 +1338,7 @@ fn thumb_alu(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
             em.set_nzcv_sub();
         }
         0x8 => {
-            let r_d = em.read_gpr(rd, a + 4, RAX);
+            let r_d = em.read_gpr_not(rd, a + 4, RAX, 1 << RCX);
             let r_s = em.read_gpr(rs, a + 4, RCX);
             em.buf.test_r32_r32(r_d, r_s);
             em.update_logical_flags(None);
@@ -1156,7 +1351,7 @@ fn thumb_alu(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
             em.set_nzcv_sub();
         }
         0xA => {
-            let r_d = em.read_gpr(rd, a + 4, RAX);
+            let r_d = em.read_gpr_not(rd, a + 4, RAX, 1 << RCX);
             let r_s = em.read_gpr(rs, a + 4, RCX);
             em.buf.alu_r32_r32(AluOp::Cmp, r_d, r_s);
             em.set_nzcv_sub();
@@ -1169,7 +1364,7 @@ fn thumb_alu(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
         }
         0xC => {
             let dst = pinned_gpr(rd).unwrap_or(RAX);
-            let src = em.read_gpr(rs, a + 4, RCX);
+            let src = em.read_gpr_not(rs, a + 4, RCX, 1 << dst);
             em.load_gpr(dst, rd, a + 4);
             em.buf.alu_r32_r32(AluOp::Or, dst, src);
             em.store_gpr(rd, dst);
@@ -1177,7 +1372,7 @@ fn thumb_alu(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
         }
         0xD => {
             let dst = pinned_gpr(rd).unwrap_or(RAX);
-            let src = em.read_gpr(rs, a.wrapping_add(4), RCX);
+            let src = em.read_gpr_not(rs, a.wrapping_add(4), RCX, 1 << dst);
             em.load_gpr(dst, rd, a.wrapping_add(4));
             em.buf.imul_r32_r32(dst, src);
             em.store_gpr(rd, dst);
@@ -1222,15 +1417,15 @@ fn thumb_high_register(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
             em.emit_jump_to_reg(RAX)
         }
         0 => {
-            let src = em.read_gpr(rs, pc4, RAX);
             let dst = pinned_gpr(rd).unwrap_or(RCX);
+            let src = em.read_gpr_not(rs, pc4, RAX, 1 << dst);
             em.load_gpr(dst, rd, pc4);
             em.buf.alu_r32_r32(AluOp::Add, dst, src);
             em.store_gpr(rd, dst);
             true
         }
         1 => {
-            let r_s = em.read_gpr(rs, pc4, RAX);
+            let r_s = em.read_gpr_not(rs, pc4, RAX, 1 << RCX);
             let r_d = em.read_gpr(rd, pc4, RCX);
             em.buf.alu_r32_r32(AluOp::Cmp, r_d, r_s);
             em.set_nzcv_sub();
@@ -1274,7 +1469,10 @@ fn thumb_high_register(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
 
             em.emit_depth_check(None);
             em.stub_call(StubId::IndirectCall);
-            em.emit_post_call_guard(next, true, true);
+            em.emit_post_call_guard(next, true, true, false);
+            if !em.options.verify_return_pc {
+                em.buf.str_imm8_mem(RBX, offsets::CTX_THUMB as i32, 1);
+            }
             true
         }
         _ if rs == 14 => {

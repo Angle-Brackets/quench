@@ -175,6 +175,8 @@ aot_helper_fn!(pub(crate) unsafe fn media_parallel_helper(
 });
 
 // Short-vector VFPv2 helper (`packed`: `wide << 20 | op << 16 | d << 10 | n << 5 | m`).
+// Rounding-mode contract: `x86_64` runs under guest MXCSR for exact `FPSCR.RMode`,
+// whereas `aarch64` currently runs under host FPCR RN after `sync_out`.
 aot_helper_fn!(pub(crate) unsafe fn vfp_vector_helper(ec: *mut ExecContext, packed: u32, _unused: u32) {
     let ctx = unsafe { &mut (*ec).ctx };
     let wide = ((packed >> 20) & 1) != 0;

@@ -30,7 +30,7 @@ use crate::arch::GuestArch;
 use crate::backend::a64::{self, cond, CodeBuf, Shift, SP, ZR};
 use crate::backend::HostArch;
 use crate::binary::{BinaryLayout, NO_ORIGIN};
-use crate::runtime::{CompileOptions, CompiledImage, MAX_OVERRIDES};
+use crate::runtime::{CompileOptions, CompiledImage, MemoryMode, MAX_OVERRIDES};
 
 const RECOMP_DEPTH_LIMIT: u16 = 2048;
 const MAX_BITSET_SPAN: usize = 64 * 1024 * 1024; // 8 MiB bitset cap
@@ -393,8 +393,10 @@ pub fn compile_program(
     drop(global_labels);
     known_targets.finalize();
 
-    // A6: Identify pure leaf functions (no calls, no tail exits, no SVC/interpret, no overrides).
+    // A6: Identify pure leaf functions (no calls, no tail exits, no SVC/interpret, no overrides)
+    // and pure-return targets (strict subset that never clobbers lr and only exits via BX lr / MOV pc, lr).
     let mut leaf_targets = AddrBitSet::new(program.text.base, program.text.bytes.len());
+    let mut pure_return_targets = AddrBitSet::new(program.text.base, program.text.bytes.len());
     for func in &dedup_funcs {
         let f_key = key(func.entry, func.mode);
         if known_targets.contains(f_key)
@@ -402,9 +404,13 @@ pub fn compile_program(
             && is_pure_leaf_function(&program.text, func)
         {
             leaf_targets.insert(f_key);
+            if is_pure_return_target(&program.text, func) {
+                pure_return_targets.insert(f_key);
+            }
         }
     }
     leaf_targets.finalize();
+    pure_return_targets.finalize();
 
     let total_funcs = dedup_funcs.len().max(1);
     let done_funcs = AtomicUsize::new(0);
@@ -420,6 +426,7 @@ pub fn compile_program(
                 program,
                 &known_targets,
                 &leaf_targets,
+                &pure_return_targets,
                 func,
                 base_idx + i,
                 options,
@@ -683,6 +690,7 @@ pub fn compile_program(
         host_arch: HostArch::AArch64,
         program_id,
         text_hash,
+        flags: options.cache_flags(),
         enter_offset: (stubs.enter * 4) as u32,
         code: final_buf.into_bytes(),
         entries,
@@ -1177,6 +1185,7 @@ struct ChunkScratch {
     budget_exits: Vec<BudgetExit>,
     cold_mem_stubs: Vec<ColdMemStub>,
     cold_span_words: Vec<SpanWord>,
+    cold_vfp_vecs: Vec<u32>,
     tbnz_stubs: Vec<ColdMemStub>,
     cbz_stubs: Vec<ColdMemStub>,
     interpreted_addrs: Vec<u32>,
@@ -1196,6 +1205,7 @@ impl ChunkScratch {
         self.budget_exits.clear();
         self.cold_mem_stubs.clear();
         self.cold_span_words.clear();
+        self.cold_vfp_vecs.clear();
         self.tbnz_stubs.clear();
         self.cbz_stubs.clear();
         self.interpreted_addrs.clear();
@@ -1242,6 +1252,7 @@ enum ColdMemKind {
     Write32Vfp { sn: u8 },
     WordsSpan { load: bool, start: u32, len: u32 },
     VfpVector { packed: u32 },
+    VfpVectorRun { start: u32, len: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -1258,6 +1269,7 @@ struct FnEmitter<'a> {
     text: &'a Segment,
     known_targets: &'a AddrBitSet,
     leaf_targets: &'a AddrBitSet,
+    pure_return_targets: &'a AddrBitSet,
     labels: &'a [u32],
     mode: Mode,
     options: CompileOptions,
@@ -1273,6 +1285,7 @@ struct FnEmitter<'a> {
     oldest_far_cond: Option<usize>,
     cold_mem_stubs: &'a mut Vec<ColdMemStub>,
     cold_span_words: &'a mut Vec<SpanWord>,
+    cold_vfp_vecs: &'a mut Vec<u32>,
     tbnz_stubs: &'a mut Vec<ColdMemStub>,
     cbz_stubs: &'a mut Vec<ColdMemStub>,
     oldest_cold_tbnz: Option<usize>,
@@ -1281,6 +1294,7 @@ struct FnEmitter<'a> {
     stale_check: Option<(usize, usize, u32, usize)>,
     interpreted_addrs: &'a mut Vec<u32>,
     folded_spans: &'a mut Vec<(u32, u32)>,
+    suppress_vfp_vector_check: bool,
     /// True iff hardware `NZCV` is guaranteed to hold the authoritative guest flags on all paths reaching `buf.pos()`.
     flags_live: bool,
     /// True iff hardware `NZCV` holds newer guest flags that have NOT yet been flushed to `w23` (`flags_dirty => flags_live`).
@@ -1777,11 +1791,418 @@ fn is_pure_leaf_function(text: &Segment, func: &DedupFunc) -> bool {
     true
 }
 
+/// Returns `true` iff `func` is a strict subset of [`is_pure_leaf_function`] that never writes
+/// `r14` (`lr`) and whose only exits are `BX lr` / `MOV pc, lr`.
+///
+/// Callers can safely elide the post-call `r[15] ^ link | thumb` verification when calling a
+/// non-overridden pure-return target.
+fn is_pure_return_target(text: &Segment, func: &DedupFunc) -> bool {
+    let insns = &func.instructions;
+    let has_label = |target: u32| func.labels.binary_search(&target).is_ok();
+    for (i, &addr) in insns.iter().enumerate() {
+        let (may_fallthrough, size) = match func.mode {
+            Mode::Thumb => {
+                let Some(op16) = text.read16(addr) else {
+                    return false;
+                };
+                let op = op16 as u32;
+                let second = addr.checked_add(2).and_then(|n| text.read16(n));
+                let sz = decode_thumb(op16, second, addr).1;
+                let ft = match op >> 13 {
+                    0b000 | 0b001 | 0b011 | 0b100 => true,
+                    0b010 if (op & (1 << 12)) != 0 || (op & (1 << 11)) != 0 => true,
+                    0b010 if (op & (1 << 10)) != 0 => {
+                        let rd = (op & 7) | ((op >> 4) & 8);
+                        let rs = (op >> 3) & 0xF;
+                        match (op >> 8) & 3 {
+                            0 if rd >= 14 => return false,
+                            0 | 1 => true,
+                            2 if rd == 15 && rs == 14 => false,
+                            2 if rd >= 14 => return false,
+                            2 => true,
+                            _ if (op & (1 << 7)) != 0 => return false, // BLX Rm
+                            _ if rs == 14 => false,                    // BX LR
+                            _ => return false,                         // BX Rm
+                        }
+                    }
+                    0b010 => true, // thumb_alu (r0..r7 only)
+                    0b101 if (op & (1 << 12)) == 0 => true,
+                    0b101 => match (op >> 8) & 0xF {
+                        0b0000 | 0b0010 | 0b0110 | 0b1111 => true,
+                        0b1010 if ((op >> 6) & 3) != 2 => true,
+                        0b0100 | 0b0101 => {
+                            if (op & 0x1FF) == 0 {
+                                return false;
+                            }
+                            true
+                        }
+                        0b1100 | 0b1101 => {
+                            let list = op & 0xFF;
+                            let extra = (op & (1 << 8)) != 0;
+                            // Reject POP {..., pc} and empty POP.
+                            if extra || list == 0 {
+                                return false;
+                            }
+                            true
+                        }
+                        _ => return false,
+                    },
+                    0b110 if (op & (1 << 12)) != 0 => match (op >> 8) & 0xF {
+                        0xE | 0xF => return false,
+                        _ => {
+                            let s8 = (((op & 0xFF) << 24) as i32 >> 24) as u32;
+                            let target = addr.wrapping_add(4).wrapping_add(s8 << 1);
+                            if !has_label(target) {
+                                return false;
+                            }
+                            true
+                        }
+                    },
+                    0b110 => true, // LDMIA / STMIA (r0..r7 only)
+                    _ => match op >> 11 {
+                        0b11100 => {
+                            let s11 = (((op & 0x7FF) << 21) as i32 >> 21) as u32;
+                            let target = addr.wrapping_add(4).wrapping_add(s11 << 1);
+                            if !has_label(target) {
+                                return false;
+                            }
+                            false
+                        }
+                        _ => return false, // BL / BLX / undef
+                    },
+                };
+                (ft, sz)
+            }
+            Mode::Arm => {
+                let Some(op) = text.read32(addr) else {
+                    return false;
+                };
+                let cond = op >> 28;
+                if cond == 0xF {
+                    if op & 0xFFF0_00F0 == 0xF570_0010 || matches!((op >> 25) & 7, 0b010 | 0b011) {
+                        (true, 4)
+                    } else {
+                        return false;
+                    }
+                } else {
+                    let body_ft = match (op >> 25) & 7 {
+                        0b000 => {
+                            if (op & 0x90) == 0x90 {
+                                if ((op >> 5) & 3) != 0 {
+                                    let rn = (op >> 16) & 0xF;
+                                    let rd = (op >> 12) & 0xF;
+                                    let pre = (op & (1 << 24)) != 0;
+                                    let load = (op & (1 << 20)) != 0;
+                                    let writeback = !pre || (op & (1 << 21)) != 0;
+                                    let kind = (op >> 5) & 3;
+                                    let pair = kind >= 2 && !load;
+                                    if (writeback && rn >= 14)
+                                        || (load && rd >= 14)
+                                        || (pair && ((rd & 1) != 0 || rd == 14))
+                                    {
+                                        return false;
+                                    }
+                                    true
+                                } else if (op & (1 << 24)) != 0 {
+                                    let rd = (op >> 12) & 0xF;
+                                    if (op & (1 << 23)) != 0 {
+                                        let rm = op & 0xF;
+                                        let size = (op >> 21) & 3;
+                                        let load = (op & (1 << 20)) != 0;
+                                        if rd >= 14
+                                            || (load && size == 0b01 && rd >= 13)
+                                            || (!load && size == 0b01 && rm >= 14)
+                                        {
+                                            return false;
+                                        }
+                                    } else if rd >= 14 {
+                                        return false;
+                                    }
+                                    true
+                                } else {
+                                    match (op >> 21) & 7 {
+                                        0b000 | 0b001 => {
+                                            if ((op >> 16) & 0xF) >= 14 {
+                                                return false;
+                                            }
+                                            true
+                                        }
+                                        0b010 | 0b100..=0b111 => {
+                                            if ((op >> 16) & 0xF) >= 14 || ((op >> 12) & 0xF) >= 14 {
+                                                return false;
+                                            }
+                                            true
+                                        }
+                                        _ => return false,
+                                    }
+                                }
+                            } else if ((op >> 23) & 3) == 0b10 && (op & (1 << 20)) == 0 {
+                                let rd = (op >> 12) & 0xF;
+                                match (op >> 4) & 0xF {
+                                    0b0000 => {
+                                        if (op & (1 << 22)) != 0 {
+                                            return false;
+                                        }
+                                        if (op & (1 << 21)) == 0 {
+                                            if rd >= 14 {
+                                                return false;
+                                            }
+                                        } else if (((op >> 16) & 0xF) & 0b0011) != 0 {
+                                            return false;
+                                        }
+                                        true
+                                    }
+                                    0b0001 if ((op >> 21) & 3) == 0b11 => {
+                                        if rd >= 14 {
+                                            return false;
+                                        }
+                                        true
+                                    }
+                                    0b0001 => {
+                                        if (op & 0xF) != 14 {
+                                            return false; // BX Rm != LR
+                                        }
+                                        false
+                                    }
+                                    0b0011 => return false, // BLX Rm
+                                    0b0101 => {
+                                        if rd >= 14 {
+                                            return false;
+                                        }
+                                        true
+                                    }
+                                    kind if (kind & 0b1001) == 0b1000 => {
+                                        let rd_h = (op >> 16) & 0xF;
+                                        let rn_h = (op >> 12) & 0xF;
+                                        let hkind = (op >> 21) & 3;
+                                        if rd_h >= 14 || (hkind == 0b10 && rn_h >= 14) {
+                                            return false;
+                                        }
+                                        true
+                                    }
+                                    _ => return false,
+                                }
+                            } else {
+                                let opcode = (op >> 21) & 0xF;
+                                let set_flags = (op & (1 << 20)) != 0;
+                                let rd = (op >> 12) & 0xF;
+                                let compare = (8..=11).contains(&opcode);
+                                if !compare && rd == 14 {
+                                    return false;
+                                }
+                                if rd == 15 && !compare {
+                                    if !set_flags && opcode == 13 && (op & 0x0200_0FFF) == 14 {
+                                        false // MOV PC, LR
+                                    } else {
+                                        return false;
+                                    }
+                                } else {
+                                    true
+                                }
+                            }
+                        }
+                        0b001 if (op >> 23) & 3 == 0b10 && (op & (1 << 20)) == 0 => {
+                            if (op & (1 << 21)) != 0 && ((op >> 16) & 0xF) == 0 {
+                                true
+                            } else if (op & (1 << 22)) != 0
+                                || ((op & (1 << 21)) == 0 && ((op >> 12) & 0xF) >= 14)
+                                || ((op & (1 << 21)) != 0 && (((op >> 16) & 0xF) & 0b0011) != 0)
+                            {
+                                return false;
+                            } else {
+                                true
+                            }
+                        }
+                        0b001 => {
+                            let opcode = (op >> 21) & 0xF;
+                            let rd = (op >> 12) & 0xF;
+                            let compare = (8..=11).contains(&opcode);
+                            if rd >= 14 && !compare {
+                                return false;
+                            }
+                            true
+                        }
+                        0b010 | 0b011 if (op >> 25) & 7 == 0b010 || (op & 0x10) == 0 => {
+                            let rn = (op >> 16) & 0xF;
+                            let rd = (op >> 12) & 0xF;
+                            let pre = (op & (1 << 24)) != 0;
+                            let writeback = !pre || (op & (1 << 21)) != 0;
+                            let load = (op & (1 << 20)) != 0;
+                            if (writeback && rn >= 14) || (load && rd >= 14) {
+                                return false;
+                            }
+                            true
+                        }
+                        0b011 => {
+                            let op1 = (op >> 20) & 0x1F;
+                            let op2 = (op >> 5) & 7;
+                            match op1 >> 3 {
+                                0b00 => {
+                                    let rd = (op >> 12) & 0xF;
+                                    if rd >= 14 || (op1 & 3) == 0 || matches!(op2, 5 | 6) {
+                                        return false;
+                                    }
+                                    true
+                                }
+                                0b01 => {
+                                    let rd = (op >> 12) & 0xF;
+                                    if rd >= 14 {
+                                        return false;
+                                    }
+                                    match (op1 & 7, op2) {
+                                        (0b000, 0 | 2 | 4 | 6) if op1 == 0b01000 => true,
+                                        (0b000 | 0b010 | 0b011 | 0b100 | 0b110 | 0b111, 0b011) => true,
+                                        (0b000, 0b101) if op1 == 0b01000 => true,
+                                        (0b011, 0b001 | 0b101) if op1 == 0b01011 => true,
+                                        (0b111, 0b001 | 0b101) if op1 == 0b01111 => true,
+                                        (0b010 | 0b110, 0b001) => true,
+                                        (_, o) if (o & 1) == 0 && matches!((op1 >> 2) & 0b111, 0b010 | 0b011) => true,
+                                        _ => return false,
+                                    }
+                                }
+                                0b10 => {
+                                    let rd = (op >> 16) & 0xF;
+                                    let ra = (op >> 12) & 0xF;
+                                    if rd >= 14 || (op1 == 0b10100 && ra >= 14) {
+                                        return false;
+                                    }
+                                    if !matches!(op1, 0b10000 | 0b10100 | 0b10101) {
+                                        return false;
+                                    }
+                                    true
+                                }
+                                _ if op1 == 0b11000 && op2 == 0 => {
+                                    if ((op >> 16) & 0xF) >= 14 {
+                                        return false;
+                                    }
+                                    true
+                                }
+                                _ => return false,
+                            }
+                        }
+                        0b100 => {
+                            let rn = (op >> 16) & 0xF;
+                            let writeback = (op & (1 << 21)) != 0;
+                            let load = (op & (1 << 20)) != 0;
+                            let list = op & 0xFFFF;
+                            if (op & (1 << 22)) != 0
+                                || list == 0
+                                || rn == 15
+                                || (writeback && rn == 14)
+                                || (load && (list & ((1 << 14) | (1 << 15))) != 0)
+                            {
+                                return false;
+                            }
+                            true
+                        }
+                        0b101 => {
+                            if (op & (1 << 24)) != 0 {
+                                return false; // BL
+                            }
+                            let s24 = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
+                            let target = addr.wrapping_add(8).wrapping_add(s24 << 2);
+                            if !has_label(target) {
+                                return false;
+                            }
+                            false
+                        }
+                        0b110 => {
+                            let coproc = (op >> 8) & 0xF;
+                            if coproc != 10 && coproc != 11 {
+                                return false;
+                            }
+                            let double = coproc == 11;
+                            if ((op >> 21) & 0x7F) == 0b110_0010 {
+                                let load = (op & (1 << 20)) != 0;
+                                let rt = (op >> 12) & 0xF;
+                                let rt2 = (op >> 16) & 0xF;
+                                if rt == 15 || rt2 == 15 || (load && (rt == 14 || rt2 == 14)) {
+                                    return false;
+                                }
+                            } else {
+                                let pre = (op & (1 << 24)) != 0;
+                                let writeback = (op & (1 << 21)) != 0;
+                                let imm8 = op & 0xFF;
+                                if writeback && ((op >> 16) & 0xF) >= 14 {
+                                    return false;
+                                }
+                                if (!pre || writeback) && (imm8 == 0 || (double && imm8 <= 1)) {
+                                    return false;
+                                }
+                            }
+                            true
+                        }
+                        0b111 if (op & (1 << 24)) != 0 => return false, // SVC
+                        0b111 if (op & 0x10) != 0 && matches!((op >> 8) & 0xF, 10 | 11) => {
+                            let coproc = (op >> 8) & 0xF;
+                            let load = (op & (1 << 20)) != 0;
+                            let rt = (op >> 12) & 0xF;
+                            match (coproc, (op >> 21) & 7) {
+                                (10 | 11, 7) if ((op >> 16) & 0xF) == 1 => {
+                                    if load && rt == 14 {
+                                        return false;
+                                    }
+                                    true
+                                }
+                                (10 | 11, 0) | (11, 1) if rt != 15 => {
+                                    if load && rt == 14 {
+                                        return false;
+                                    }
+                                    true
+                                }
+                                _ => return false,
+                            }
+                        }
+                        0b111 if (op & 0x10) != 0 => {
+                            let rd = (op >> 12) & 0xF;
+                            let data_cache = (op & 0x0FFF_0F10) == 0x0E07_0F10 && !matches!(op & 0xF, 5 | 7 | 13);
+                            if ((op & 0x0FFF_0FFF) == 0x0E1D_0F70 && rd < 14) || data_cache {
+                                true
+                            } else {
+                                return false;
+                            }
+                        }
+                        _ => {
+                            let coproc = (op >> 8) & 0xF;
+                            let negate = (op & (1 << 6)) != 0;
+                            let opc = (op >> 20) & 0b1011;
+                            if (coproc == 10 || coproc == 11)
+                                && matches!((opc, negate), (0b0000..=0b0011, _) | (0b1000, false))
+                            {
+                                true
+                            } else if (coproc == 10 || coproc == 11) && (opc, negate) == (0b1011, true) {
+                                let top = (op & (1 << 7)) != 0;
+                                match ((op >> 16) & 0xF, top) {
+                                    (0b0000 | 0b0001 | 0b0100 | 0b0101 | 0b1000 | 0b1100 | 0b1101, _)
+                                    | (0b0111, true) => true,
+                                    _ => return false,
+                                }
+                            } else {
+                                return false;
+                            }
+                        }
+                    };
+                    (cond < 0xE || body_ft, 4)
+                }
+            }
+        };
+
+        if may_fallthrough {
+            let next = addr.wrapping_add(size);
+            if insns.get(i + 1) != Some(&next) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_one_function(
     program: &Program,
     known_targets: &AddrBitSet,
     leaf_targets: &AddrBitSet,
+    pure_return_targets: &AddrBitSet,
     func: &DedupFunc,
     func_idx: usize,
     options: CompileOptions,
@@ -1794,6 +2215,7 @@ fn compile_one_function(
         program,
         known_targets,
         leaf_targets,
+        pure_return_targets,
         func,
         func_idx,
         &func.labels,
@@ -1822,6 +2244,7 @@ fn compile_one_function(
                 program,
                 known_targets,
                 leaf_targets,
+                pure_return_targets,
                 func,
                 func_idx,
                 &resumable,
@@ -1865,6 +2288,7 @@ fn emit_function_pass(
     program: &Program,
     known_targets: &AddrBitSet,
     leaf_targets: &AddrBitSet,
+    pure_return_targets: &AddrBitSet,
     func: &DedupFunc,
     func_idx: usize,
     labels: &[u32],
@@ -1878,6 +2302,7 @@ fn emit_function_pass(
         text: &program.text,
         known_targets,
         leaf_targets,
+        pure_return_targets,
         labels,
         mode: func.mode,
         options,
@@ -1893,6 +2318,7 @@ fn emit_function_pass(
         oldest_far_cond: None,
         cold_mem_stubs: &mut scratch.cold_mem_stubs,
         cold_span_words: &mut scratch.cold_span_words,
+        cold_vfp_vecs: &mut scratch.cold_vfp_vecs,
         tbnz_stubs: &mut scratch.tbnz_stubs,
         cbz_stubs: &mut scratch.cbz_stubs,
         oldest_cold_tbnz: None,
@@ -1901,6 +2327,7 @@ fn emit_function_pass(
         stale_check: None,
         interpreted_addrs: &mut scratch.interpreted_addrs,
         folded_spans: &mut scratch.folded_spans,
+        suppress_vfp_vector_check: false,
         flags_live: false,
         flags_dirty: false,
     };
@@ -1922,8 +2349,11 @@ fn emit_function_pass(
     let label_map = &mut scratch.label_map;
     let spans = &mut scratch.spans;
     let mut lbl_cursor = 0usize;
+    const MAX_VEC_RUN: usize = 64;
 
-    for (i, &address) in insns.iter().enumerate() {
+    let mut i = 0usize;
+    while i < insns.len() {
+        let address = insns[i];
         while lbl_cursor < labels.len() && labels[lbl_cursor] < address {
             lbl_cursor += 1;
         }
@@ -1954,6 +2384,80 @@ fn emit_function_pass(
                 run += 1;
             }
             em.emit_block_budget(address, run);
+        }
+
+        // Block-level contiguous `FPSCR.LEN` run hoist for ARM VFPv2 DP/ext ops with `rd >= bank`.
+        if !thumb && em.options.emit_vfp_vectors {
+            let first_op = program.text.read32(address).unwrap_or(0);
+            if let Some(first_packed) = FnEmitter::decode_vfp_vector_packed(first_op) {
+                let vec_start = em.cold_vfp_vecs.len();
+                em.cold_vfp_vecs.push(first_packed);
+                let mut probe_lbl = lbl_cursor;
+                let mut j = i + 1;
+                while j < insns.len() && em.cold_vfp_vecs.len() - vec_start < MAX_VEC_RUN {
+                    let next_a = insns[j];
+                    if next_a != insns[j - 1].wrapping_add(4) {
+                        break;
+                    }
+                    while probe_lbl < labels.len() && labels[probe_lbl] < next_a {
+                        probe_lbl += 1;
+                    }
+                    if probe_lbl < labels.len() && labels[probe_lbl] == next_a {
+                        break;
+                    }
+                    let next_op = program.text.read32(next_a).unwrap_or(0);
+                    let Some(next_packed) = FnEmitter::decode_vfp_vector_packed(next_op) else {
+                        break;
+                    };
+                    em.cold_vfp_vecs.push(next_packed);
+                    j += 1;
+                }
+                let vec_len = em.cold_vfp_vecs.len() - vec_start;
+                if vec_len >= 2 {
+                    em.buf.emit(a64::ldr64_uoff(16, 19, offsets::CTX_FPSCR));
+                    em.buf.emit(a64::ldr32_uoff(16, 16, 0));
+                    em.buf.emit(a64::ubfx32(16, 16, 16, 3));
+                    let cbnz_patch = em.buf.emit(a64::nop());
+                    em.suppress_vfp_vector_check = true;
+                    for &v_addr in &insns[i..j] {
+                        let v_op = program.text.read32(v_addr).unwrap_or(0);
+                        let cont = em.lower_arm(v_addr, v_op);
+                        debug_assert!(cont, "hoisted VFP vector op must continue");
+                        match spans.last_mut() {
+                            Some(last) if last.1 == v_addr => last.1 = v_addr.saturating_add(4),
+                            _ => spans.push((v_addr, v_addr.saturating_add(4))),
+                        }
+                    }
+                    em.suppress_vfp_vector_check = false;
+                    let resume_word = em.buf.pos();
+                    em.push_cold_mem_stub(ColdMemStub {
+                        branch_patch: cbnz_patch,
+                        branch_kind: ColdBranchKind::Cbnz32(16),
+                        tbnz_patch: None,
+                        resume_word,
+                        flags_dirty: em.flags_dirty,
+                        kind: ColdMemKind::VfpVectorRun {
+                            start: vec_start as u32,
+                            len: vec_len as u32,
+                        },
+                    });
+                    let next = insns[j - 1].wrapping_add(4);
+                    i = j;
+                    let fell_through = if insns.get(i) != Some(&next) {
+                        em.emit_jump(next, false);
+                        false
+                    } else {
+                        true
+                    };
+                    let need_cold = em.should_flush_cold_mem();
+                    let need_far = em.should_flush_far_branches();
+                    if need_cold || need_far {
+                        em.flush_islands(fell_through, need_cold, need_far.then_some(80_000));
+                    }
+                    continue;
+                }
+                em.cold_vfp_vecs.truncate(vec_start);
+            }
         }
 
         let (continues, size) = if thumb {
@@ -1991,6 +2495,7 @@ fn emit_function_pass(
         if need_cold || need_far {
             em.flush_islands(fell_through, need_cold, need_far.then_some(80_000));
         }
+        i += 1;
     }
 
     debug_assert!(!em.flags_dirty, "end of function left flags_dirty=true");
@@ -2202,6 +2707,9 @@ impl FnEmitter<'_> {
     }
 
     fn emit_block_budget(&mut self, guest_addr: u32, count: u32) {
+        if !self.options.emit_budget_checks {
+            return;
+        }
         self.clobber_hw_flags();
         if count <= 0xFFF {
             self.buf.emit(a64::subs32_imm(22, 22, count as u16, false));
@@ -2282,6 +2790,7 @@ impl FnEmitter<'_> {
         }
         let est = match stub.kind {
             ColdMemKind::WordsSpan { len, .. } => 2 + (len as usize) * 4,
+            ColdMemKind::VfpVectorRun { len, .. } => 2 + (len as usize) * 3,
             _ => 5,
         };
         self.cold_mem_words_est += est;
@@ -2434,6 +2943,15 @@ impl FnEmitter<'_> {
                         self.buf.mov_imm32(16, packed);
                         self.stub_call_raw(StubId::VfpVector);
                     }
+                    ColdMemKind::VfpVectorRun { start, len } => {
+                        let s = start as usize;
+                        let l = len as usize;
+                        for j in 0..l {
+                            let packed = self.cold_vfp_vecs[s + j];
+                            self.buf.mov_imm32(16, packed);
+                            self.stub_call_raw(StubId::VfpVector);
+                        }
+                    }
                 }
                 let j_back = self.buf.pos();
                 self.buf.emit(a64::b_rel(stub.resume_word as i32 - j_back as i32));
@@ -2441,6 +2959,7 @@ impl FnEmitter<'_> {
             self.tbnz_stubs.clear();
             self.cbz_stubs.clear();
             self.cold_span_words.clear();
+            self.cold_vfp_vecs.clear();
         }
 
         if let Some(cutoff) = far_cutoff {
@@ -2494,8 +3013,42 @@ impl FnEmitter<'_> {
     // Memory Access Emitters (Zero NZCV clobber, x27 always preserved!)
     // -----------------------------------------------------------------------
 
+    fn emit_mask_addr(&mut self, dst: u8, src: u8, mask: u32) {
+        if mask == u32::MAX {
+            if dst != src {
+                self.buf.emit(a64::mov32(dst, src));
+            }
+        } else if mask == 0 {
+            self.buf.emit(a64::mov32(dst, ZR));
+        } else if let Some(insn) = a64::and32_imm(dst, src, mask) {
+            self.buf.emit(insn);
+        } else {
+            self.buf.mov_imm32(17, mask);
+            self.buf.emit(a64::and32_reg(dst, src, 17, Shift::Lsl, 0));
+        }
+    }
+
+    fn emit_fastmem_addr(&mut self, mask: Option<u32>) -> u8 {
+        match mask {
+            None => 16,
+            Some(m) => {
+                self.emit_mask_addr(25, 16, m);
+                25
+            }
+        }
+    }
+
     fn emit_read8(&mut self, dst: u8, signed: bool) {
         // Input: w16 = guest address.
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let idx_reg = self.emit_fastmem_addr(mask);
+            if signed {
+                self.buf.emit(a64::ldrsb32_reg_uxtw(dst, 20, idx_reg));
+            } else {
+                self.buf.emit(a64::ldrb_reg_uxtw(dst, 20, idx_reg));
+            }
+            return;
+        }
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
@@ -2518,6 +3071,15 @@ impl FnEmitter<'_> {
 
     fn emit_read16(&mut self, dst: u8, signed: bool) {
         // Input: w16 = guest address.
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let idx_reg = self.emit_fastmem_addr(mask);
+            if signed {
+                self.buf.emit(a64::ldrsh32_reg_uxtw(dst, 20, idx_reg));
+            } else {
+                self.buf.emit(a64::ldrh_reg_uxtw(dst, 20, idx_reg));
+            }
+            return;
+        }
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
@@ -2542,6 +3104,11 @@ impl FnEmitter<'_> {
 
     fn emit_read32_gpr(&mut self, dst: u8) {
         // Input: w16 = guest address.
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let idx_reg = self.emit_fastmem_addr(mask);
+            self.buf.emit(a64::ldr32_reg_uxtw(dst, 20, idx_reg));
+            return;
+        }
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
@@ -2562,6 +3129,11 @@ impl FnEmitter<'_> {
 
     fn emit_read32_vfp(&mut self, sd: u8) {
         // Input: w16 = guest address.
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let idx_reg = self.emit_fastmem_addr(mask);
+            self.buf.emit(a64::ldr_s_reg_uxtw(sd, 20, idx_reg));
+            return;
+        }
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
@@ -2583,6 +3155,11 @@ impl FnEmitter<'_> {
     fn emit_write8(&mut self, val_reg: u8) {
         // Input: w16 = guest address, val_reg = value.
         debug_assert!(val_reg != 16 && val_reg != 17 && val_reg != 25);
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let idx_reg = self.emit_fastmem_addr(mask);
+            self.buf.emit(a64::strb_reg_uxtw(val_reg, 20, idx_reg));
+            return;
+        }
         self.buf.emit(a64::lsr32_imm(17, 16, 12));
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::ldr64_reg_lsl3(17, 21, 17));
@@ -2601,6 +3178,11 @@ impl FnEmitter<'_> {
 
     fn emit_write16(&mut self, val_reg: u8) {
         debug_assert!(val_reg != 16 && val_reg != 17 && val_reg != 25);
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let idx_reg = self.emit_fastmem_addr(mask);
+            self.buf.emit(a64::strh_reg_uxtw(val_reg, 20, idx_reg));
+            return;
+        }
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::add32_imm(17, 25, 1, false));
         let tbnz_patch = self.buf.emit(a64::nop());
@@ -2621,6 +3203,11 @@ impl FnEmitter<'_> {
 
     fn emit_write32_gpr(&mut self, val_reg: u8) {
         debug_assert!(val_reg != 16 && val_reg != 17 && val_reg != 25);
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let idx_reg = self.emit_fastmem_addr(mask);
+            self.buf.emit(a64::str32_reg_uxtw(val_reg, 20, idx_reg));
+            return;
+        }
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::add32_imm(17, 25, 3, false));
         let tbnz_patch = self.buf.emit(a64::nop());
@@ -2640,6 +3227,11 @@ impl FnEmitter<'_> {
     }
 
     fn emit_write32_vfp(&mut self, sn: u8) {
+        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+            let idx_reg = self.emit_fastmem_addr(mask);
+            self.buf.emit(a64::str_s_reg_uxtw(sn, 20, idx_reg));
+            return;
+        }
         self.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
         self.buf.emit(a64::add32_imm(17, 25, 3, false));
         let tbnz_patch = self.buf.emit(a64::nop());
@@ -2662,12 +3254,32 @@ impl FnEmitter<'_> {
     // Control Flow Emitters (`call`, `jump`, `return`, `svc`, `interpret`)
     // -----------------------------------------------------------------------
 
+    fn emit_post_call_guard(&mut self, link: u32, caller_thumb: bool, target_is_pure_return: bool) {
+        self.emit_check_unwind();
+        if !self.options.verify_return_pc || target_is_pure_return {
+            return;
+        }
+        // RETURNED(link & !1): verify `w15 == (link & !1)` and `ctx.thumb == caller_thumb`!
+        let expected_pc = link & !1;
+        self.buf.mov_imm32(16, expected_pc);
+        self.buf.emit(a64::sub32_reg(16, 15, 16, Shift::Lsl, 0));
+        self.buf.emit(a64::ldrb_uoff(17, 19, offsets::CTX_THUMB));
+        if caller_thumb {
+            self.buf.emit(a64::eor32_imm(17, 17, 1).unwrap());
+        }
+        self.buf.emit(a64::orr32_reg(16, 16, 17, Shift::Lsl, 0));
+        self.buf.emit(a64::cbz32(16, 2));
+        self.stub_jump(StubId::IndirectJump);
+    }
+
     fn emit_call(&mut self, link: u32, target: u32, callee_thumb: bool) -> bool {
         self.clobber_hw_flags();
         let caller_thumb = (link & 1) != 0;
         let t_key = target | (callee_thumb as u32);
         let is_direct = self.known_targets.contains(t_key);
         let is_leaf = is_direct && self.leaf_targets.contains(t_key);
+        let is_pure_return =
+            is_leaf && caller_thumb == callee_thumb && self.pure_return_targets.contains(t_key);
 
         self.buf.mov_imm32(14, link);
         if !is_direct {
@@ -2707,19 +3319,15 @@ impl FnEmitter<'_> {
         if !is_leaf {
             self.buf.emit(a64::sub32_imm(24, 24, 1, false));
         }
-        self.emit_check_unwind();
-
-        // RETURNED(link & !1): verify `w15 == (link & !1)` and `ctx.thumb == caller_thumb`!
-        let expected_pc = link & !1;
-        self.buf.mov_imm32(16, expected_pc);
-        self.buf.emit(a64::sub32_reg(16, 15, 16, Shift::Lsl, 0));
-        self.buf.emit(a64::ldrb_uoff(17, 19, offsets::CTX_THUMB));
-        if caller_thumb {
-            self.buf.emit(a64::eor32_imm(17, 17, 1).unwrap());
+        self.emit_post_call_guard(link, caller_thumb, is_pure_return);
+        if !self.options.verify_return_pc && callee_thumb != caller_thumb {
+            if caller_thumb {
+                self.buf.mov_imm32(16, 1);
+                self.buf.emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
+            } else {
+                self.buf.emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+            }
         }
-        self.buf.emit(a64::orr32_reg(16, 16, 17, Shift::Lsl, 0));
-        self.buf.emit(a64::cbz32(16, 2));
-        self.stub_jump(StubId::IndirectJump);
         true
     }
 
@@ -2753,6 +3361,11 @@ impl FnEmitter<'_> {
     /// `RETURN_TO(val_reg)`: updates `ctx.thumb = val & 1`, `w15 = val & (thumb ? ~1 : ~3)`, returns.
     fn emit_return_to_reg(&mut self, val_reg: u8) -> bool {
         self.flush_hw_flags();
+        if !self.options.verify_return_pc {
+            self.buf.emit(a64::ldp64_post(29, 30, SP, 16));
+            self.buf.emit(a64::ret());
+            return false;
+        }
         if val_reg != 16 {
             self.buf.emit(a64::mov32(16, val_reg));
         }
@@ -3299,8 +3912,14 @@ impl FnEmitter<'_> {
             true
         } else if opcode == 13 && (op & 0x0200_0FFF) == 14 {
             // `mov pc, lr` returns without mode switch:
-            self.buf.emit(a64::and32_imm(15, out_reg, !3u32).unwrap());
-            self.emit_epilogue_jump();
+            if !self.options.verify_return_pc {
+                self.flush_hw_flags();
+                self.buf.emit(a64::ldp64_post(29, 30, SP, 16));
+                self.buf.emit(a64::ret());
+            } else {
+                self.buf.emit(a64::and32_imm(15, out_reg, !3u32).unwrap());
+                self.emit_epilogue_jump();
+            }
             false
         } else {
             self.buf.emit(a64::and32_imm(15, out_reg, !3u32).unwrap());
@@ -3559,37 +4178,7 @@ impl FnEmitter<'_> {
         true
     }
 
-    /// Emits a fast single-page span transfer with per-word fallback for `LDM`/`STM`/`VPUSH`/`VPOP`.
-    /// `w27` must hold starting guest address `p`. `x27` is preserved!
-    /// Caller must have pushed the span items to `self.cold_span_words[start..]`.
-    fn emit_words_span(&mut self, load: bool, start: usize) {
-        let len = self.cold_span_words.len() - start;
-        if len == 1 {
-            let single = self.cold_span_words.pop().unwrap();
-            self.buf.emit(a64::mov32(16, 27));
-            match single {
-                SpanWord::Gpr(r) if load => self.emit_read32_gpr(r),
-                SpanWord::Gpr(r) => self.emit_write32_gpr(r),
-                SpanWord::Const(val) => {
-                    self.buf.mov_imm32(26, val);
-                    self.emit_write32_gpr(26);
-                }
-                SpanWord::Vfp(s) if load => self.emit_read32_vfp(s),
-                SpanWord::Vfp(s) => self.emit_write32_vfp(s),
-            }
-            return;
-        }
-
-        let bytes = (len * 4) as u16;
-        let pages_reg = if load { 20 } else { 21 };
-        self.buf.emit(a64::and32_imm(25, 27, 0xFFF).unwrap());
-        self.buf.emit(a64::add32_imm(17, 25, bytes - 1, false));
-        let tbnz_patch = self.buf.emit(a64::nop()); // tbnz w17, #12, cold
-        self.buf.emit(a64::lsr32_imm(17, 27, 12));
-        self.buf.emit(a64::ldr64_reg_lsl3(17, pages_reg, 17));
-        let cbz_patch = self.buf.emit(a64::nop()); // cbz x17, cold
-        self.buf.emit(a64::add64_uxtw(17, 17, 25, 0));
-
+    fn emit_words_span_body(&mut self, load: bool, start: usize, len: usize) {
         let mut i = 0usize;
         while i < len {
             let off = (i * 4) as u16;
@@ -3632,6 +4221,74 @@ impl FnEmitter<'_> {
             }
             i += 1;
         }
+    }
+
+    /// Emits a fast single-page span transfer with per-word fallback for `LDM`/`STM`/`VPUSH`/`VPOP`.
+    /// `w27` must hold starting guest address `p`. `x27` is preserved!
+    /// Caller must have pushed the span items to `self.cold_span_words[start..]`.
+    fn emit_words_span(&mut self, load: bool, start: usize) {
+        let len = self.cold_span_words.len() - start;
+        if len == 1 {
+            let single = self.cold_span_words.pop().unwrap();
+            self.buf.emit(a64::mov32(16, 27));
+            match single {
+                SpanWord::Gpr(r) if load => self.emit_read32_gpr(r),
+                SpanWord::Gpr(r) => self.emit_write32_gpr(r),
+                SpanWord::Const(val) => {
+                    self.buf.mov_imm32(26, val);
+                    self.emit_write32_gpr(26);
+                }
+                SpanWord::Vfp(s) if load => self.emit_read32_vfp(s),
+                SpanWord::Vfp(s) => self.emit_write32_vfp(s),
+            }
+            return;
+        }
+
+        match self.options.memory_mode {
+            MemoryMode::Fastmem { mask: Some(m) } => {
+                for i in 0..len {
+                    let cur = self.cold_span_words[start + i];
+                    let off = (i * 4) as u32;
+                    if off == 0 {
+                        self.emit_mask_addr(25, 27, m);
+                    } else {
+                        self.buf.add_const32(16, 27, off, 17);
+                        self.emit_mask_addr(25, 16, m);
+                    }
+                    match cur {
+                        SpanWord::Gpr(r) if load => { self.buf.emit(a64::ldr32_reg_uxtw(r, 20, 25)); }
+                        SpanWord::Gpr(r) => { self.buf.emit(a64::str32_reg_uxtw(r, 20, 25)); }
+                        SpanWord::Const(val) => {
+                            self.buf.mov_imm32(16, val);
+                            self.buf.emit(a64::str32_reg_uxtw(16, 20, 25));
+                        }
+                        SpanWord::Vfp(s) if load => { self.buf.emit(a64::ldr_s_reg_uxtw(s, 20, 25)); }
+                        SpanWord::Vfp(s) => { self.buf.emit(a64::str_s_reg_uxtw(s, 20, 25)); }
+                    }
+                }
+                self.cold_span_words.truncate(start);
+                return;
+            }
+            MemoryMode::Fastmem { mask: None } => {
+                self.buf.emit(a64::add64_uxtw(17, 20, 27, 0));
+                self.emit_words_span_body(load, start, len);
+                self.cold_span_words.truncate(start);
+                return;
+            }
+            MemoryMode::PageTable => {}
+        }
+
+        let bytes = (len * 4) as u16;
+        let pages_reg = if load { 20 } else { 21 };
+        self.buf.emit(a64::and32_imm(25, 27, 0xFFF).unwrap());
+        self.buf.emit(a64::add32_imm(17, 25, bytes - 1, false));
+        let tbnz_patch = self.buf.emit(a64::nop()); // tbnz w17, #12, cold
+        self.buf.emit(a64::lsr32_imm(17, 27, 12));
+        self.buf.emit(a64::ldr64_reg_lsl3(17, pages_reg, 17));
+        let cbz_patch = self.buf.emit(a64::nop()); // cbz x17, cold
+        self.buf.emit(a64::add64_uxtw(17, 17, 25, 0));
+
+        self.emit_words_span_body(load, start, len);
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
             branch_patch: cbz_patch,
@@ -3985,15 +4642,10 @@ impl FnEmitter<'_> {
             self.stub_call(StubId::IndirectCall);
             self.flags_live = false;
             self.buf.emit(a64::sub32_imm(24, 24, 1, false));
-            self.emit_check_unwind();
-
-            // RETURNED(a + 4) (caller is ARM):
-            self.buf.mov_imm32(16, link_addr);
-            self.buf.emit(a64::sub32_reg(16, 15, 16, Shift::Lsl, 0));
-            self.buf.emit(a64::ldrb_uoff(17, 19, offsets::CTX_THUMB));
-            self.buf.emit(a64::orr32_reg(16, 16, 17, Shift::Lsl, 0));
-            self.buf.emit(a64::cbz32(16, 2));
-            self.stub_jump(StubId::IndirectJump);
+            self.emit_post_call_guard(link_addr, false, false);
+            if !self.options.verify_return_pc {
+                self.buf.emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+            }
             return true;
         }
         if rm == 14 {
@@ -4375,12 +5027,71 @@ impl FnEmitter<'_> {
         }
     }
 
+    /// Decodes an unconditional ARM VFPv2 DP/ext instruction into its `vfp_vector_helper`
+    /// packed format (`wide << 20 | op << 16 | d << 10 | n << 5 | m`) when `op` is in `0..=12`
+    /// and `rd >= bank`.
+    fn decode_vfp_vector_packed(op: u32) -> Option<u32> {
+        if (op >> 28) != 0xE
+            || ((op >> 25) & 7) != 0b111
+            || (op & 0x10) != 0
+            || (op & (1 << 24)) != 0
+        {
+            return None;
+        }
+        let coproc = (op >> 8) & 0xF;
+        if coproc != 10 && coproc != 11 {
+            return None;
+        }
+        let double = coproc == 11;
+        let bank = if double { 4 } else { 8 };
+        let (vd, vn, vm) = ((op >> 12) & 0xF, (op >> 16) & 0xF, op & 0xF);
+        let (d_bit, n_bit, m_bit) = ((op & (1 << 22)) != 0, (op & (1 << 7)) != 0, (op & (1 << 5)) != 0);
+        let (rd, rn, rm) = if double {
+            (Self::dreg(vd, d_bit), Self::dreg(vn, n_bit), Self::dreg(vm, m_bit))
+        } else {
+            (Self::sreg(vd, d_bit), Self::sreg(vn, n_bit), Self::sreg(vm, m_bit))
+        };
+        if rd < bank {
+            return None;
+        }
+        let negate = (op & (1 << 6)) != 0;
+        let (vop, rn_p) = match ((op >> 20) & 0b1011, negate) {
+            (0b0000, false) => (0u32, rn),
+            (0b0000, true) => (1, rn),
+            (0b0001, false) => (2, rn),
+            (0b0001, true) => (3, rn),
+            (0b0010, false) => (4, rn),
+            (0b0010, true) => (5, rn),
+            (0b0011, false) => (6, rn),
+            (0b0011, true) => (7, rn),
+            (0b1000, false) => (8, rn),
+            (0b1011, true) => {
+                let opc_ext = (op >> 16) & 0xF;
+                if opc_ext == 0b0000 || opc_ext == 0b0001 {
+                    let second = (opc_ext & 1) != 0;
+                    let top = (op & (1 << 7)) != 0;
+                    (9 + (((second as u32) << 1) | (top as u32)), rd)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        Some(
+            ((double as u32) << 20)
+                | ((vop & 0xF) << 16)
+                | (((rd as u32) & 31) << 10)
+                | (((rn_p as u32) & 31) << 5)
+                | ((rm as u32) & 31),
+        )
+    }
+
     fn vfp_maybe_vector<F>(&mut self, double: bool, op_code: u32, rd: u8, rn: u8, rm: u8, scalar_body: F) -> bool
     where
         F: FnOnce(&mut Self),
     {
         let bank = if double { 4 } else { 8 };
-        if !self.options.emit_vfp_vectors || rd < bank {
+        if !self.options.emit_vfp_vectors || self.suppress_vfp_vector_check || rd < bank {
             scalar_body(self);
             return true;
         }
@@ -5196,8 +5907,14 @@ impl FnEmitter<'_> {
                 true
             }
             2 if rd == 15 && rs == 14 => {
-                self.buf.emit(a64::and32_imm(15, 14, !1u32).unwrap());
-                self.emit_epilogue_jump();
+                if !self.options.verify_return_pc {
+                    self.flush_hw_flags();
+                    self.buf.emit(a64::ldp64_post(29, 30, SP, 16));
+                    self.buf.emit(a64::ret());
+                } else {
+                    self.buf.emit(a64::and32_imm(15, 14, !1u32).unwrap());
+                    self.emit_epilogue_jump();
+                }
                 false
             }
             2 if rd == 15 => {
@@ -5235,16 +5952,11 @@ impl FnEmitter<'_> {
                 self.stub_call(StubId::IndirectCall);
                 self.flags_live = false;
                 self.buf.emit(a64::sub32_imm(24, 24, 1, false));
-                self.emit_check_unwind();
-
-                // RETURNED_T(next):
-                self.buf.mov_imm32(16, next);
-                self.buf.emit(a64::sub32_reg(16, 15, 16, Shift::Lsl, 0));
-                self.buf.emit(a64::ldrb_uoff(17, 19, offsets::CTX_THUMB));
-                self.buf.emit(a64::eor32_imm(17, 17, 1).unwrap());
-                self.buf.emit(a64::orr32_reg(16, 16, 17, Shift::Lsl, 0));
-                self.buf.emit(a64::cbz32(16, 2));
-                self.stub_jump(StubId::IndirectJump);
+                self.emit_post_call_guard(next | 1, true, false);
+                if !self.options.verify_return_pc {
+                    self.buf.mov_imm32(16, 1);
+                    self.buf.emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
+                }
                 true
             }
             _ if rs == 14 => self.emit_return_to_reg(14),
@@ -5343,9 +6055,14 @@ mod size_tests {
 
     struct TestCompiled {
         buf: CodeBuf,
+        relocs: Vec<Reloc>,
     }
 
     fn compile_arm_snippet(arm_insns: &[u32]) -> TestCompiled {
+        compile_arm_snippet_with_opts(arm_insns, CompileOptions::default())
+    }
+
+    fn compile_arm_snippet_with_opts(arm_insns: &[u32], options: CompileOptions) -> TestCompiled {
         let base = 0x0010_0000u32;
         let bytes: Vec<u8> = arm_insns.iter().flat_map(|w| w.to_le_bytes()).collect();
         let text = Segment { base, bytes };
@@ -5366,19 +6083,24 @@ mod size_tests {
         known.insert(key(base, Mode::Arm));
         known.finalize();
         let leaves = AddrBitSet::empty();
+        let pure_returns = AddrBitSet::empty();
         let mut scratch = ChunkScratch::default();
         let mut out = ChunkOut::with_capacity(1);
         compile_one_function(
             &program,
             &known,
             &leaves,
+            &pure_returns,
             &func,
             0,
-            CompileOptions::default(),
+            options,
             &mut scratch,
             &mut out,
         );
-        TestCompiled { buf: CodeBuf { words: out.words } }
+        TestCompiled {
+            buf: CodeBuf { words: out.words },
+            relocs: out.relocs,
+        }
     }
 
     #[test]
@@ -5455,5 +6177,45 @@ mod size_tests {
                 assert_ne!(rt1, rt2, "found illegal ldp with duplicate target reg w{rt1}/s{rt1}");
             }
         }
+    }
+
+    #[test]
+    fn fastmem_unmasked_and_no_budget_checks() {
+        let opts = CompileOptions {
+            memory_mode: MemoryMode::Fastmem { mask: None },
+            emit_budget_checks: false,
+            ..CompileOptions::default()
+        };
+        let cf = compile_arm_snippet_with_opts(
+            &[
+                0xE593_2000, // LDR r2, [r3, #0]
+                0xE12F_FF1E, // BX lr
+            ],
+            opts,
+        );
+        let ldr_fastmem_count = cf
+            .buf
+            .words
+            .iter()
+            .filter(|&&w| w == a64::ldr32_reg_uxtw(2, 20, 16))
+            .count();
+        assert_eq!(ldr_fastmem_count, 1, "expected single ldr w2, [x20, w16, uxtw]");
+        assert!(
+            !cf.buf.words.iter().any(|&w| w == a64::ldr64_reg_lsl3(17, 20, 17)),
+            "fastmem must not emit page-table lookup"
+        );
+        assert!(
+            !cf.buf.words.iter().any(|&w| (w & 0xFF00_001F) == a64::cbz64(17, 0)),
+            "fastmem unmasked must not emit null-page check"
+        );
+        assert!(
+            !cf.buf.words.iter().any(|&w| (w & 0x7F00_0000) == 0x3700_0000),
+            "fastmem unmasked must not emit page-crossing tbnz check"
+        );
+        assert!(cf.relocs.is_empty(), "fastmem unmasked must emit zero cold stubs");
+        assert!(
+            !cf.buf.words.iter().any(|&w| (w & 0xFF80_03FF) == a64::subs32_imm(22, 22, 0, false)),
+            "emit_budget_checks: false must remove budget decrement"
+        );
     }
 }

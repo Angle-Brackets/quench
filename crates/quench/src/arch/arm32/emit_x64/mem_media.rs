@@ -3,7 +3,8 @@
 #![allow(dead_code)]
 
 use crate::arch::arm32::abi::offsets;
-use crate::backend::x64::{AluOp, ShiftOp, cc, R10, R11, R12, R13, R15, RAX, RBX, RCX, RDX};
+use crate::backend::x64::{AluOp, ShiftOp, cc, R10, R11, R12, R15, RAX, RBX, RCX, RDX};
+use crate::runtime::MemoryMode;
 
 use super::{
     and_eax_imm32, cmp_eax_imm32, pinned_gpr, ColdTail, FnEmitter, SpanWord, SpanWords, StubId,
@@ -45,7 +46,7 @@ impl FnEmitter<'_> {
                         let thumb = (v & 1) != 0;
                         return self.emit_jump(v & if thumb { !1 } else { !3 }, thumb);
                     }
-                    if let Some(p) = pinned_gpr(rd) {
+                    if let Some(p) = self.gpr_reg(rd) {
                         self.buf.mov_r32_imm32(p, val as u32);
                     } else {
                         self.buf.str_imm32_mem(RBX, (offsets::CTX_R0 as i32) + (rd as i32) * 4, val as u32);
@@ -60,7 +61,7 @@ impl FnEmitter<'_> {
                         let thumb = (val & 1) != 0;
                         return self.emit_jump(val & if thumb { !1 } else { !3 }, thumb);
                     }
-                    if let Some(p) = pinned_gpr(rd) {
+                    if let Some(p) = self.gpr_reg(rd) {
                         self.buf.mov_r32_imm32(p, val);
                     } else {
                         self.buf.str_imm32_mem(RBX, (offsets::CTX_R0 as i32) + (rd as i32) * 4, val);
@@ -126,7 +127,7 @@ impl FnEmitter<'_> {
             let imm = op & 0xFFF;
             let delta = if up { imm as i32 } else { (imm as i32).wrapping_neg() };
             if !pre {
-                if let Some(rn_p) = pinned_gpr(rn) {
+                if let Some(rn_p) = self.gpr_reg(rn) {
                     if !load || rn != rd {
                         imm_post_delta = delta;
                         post_inc_pinned = Some(rn_p);
@@ -142,8 +143,8 @@ impl FnEmitter<'_> {
                     R10
                 }
             } else if !writeback && delta == 0 {
-                self.read_gpr(rn, pc8, R10)
-            } else if let Some(rn_p) = pinned_gpr(rn) {
+                self.read_gpr_not(rn, pc8, R10, if !load { 1 << R11 } else { 0 })
+            } else if let Some(rn_p) = self.gpr_reg(rn) {
                 if delta != 0 {
                     self.buf.lea_r32_mem(R10, rn_p, delta);
                 } else {
@@ -160,7 +161,7 @@ impl FnEmitter<'_> {
         };
 
         if load {
-            let dst_r32 = if rd != 15 { pinned_gpr(rd).unwrap_or(RAX) } else { RAX };
+            let dst_r32 = if rd != 15 { self.gpr_reg(rd).unwrap_or(RAX) } else { RAX };
             if byte {
                 self.emit_read8(addr_reg, dst_r32, false);
             } else {
@@ -241,7 +242,7 @@ impl FnEmitter<'_> {
             let delta = if up { imm as i32 } else { (imm as i32).wrapping_neg() };
             if !pre {
                 if !pair {
-                    if let Some(rn_p) = pinned_gpr(rn) {
+                    if let Some(rn_p) = self.gpr_reg(rn) {
                         if !load || rn != rd {
                             imm_post_delta = delta;
                             post_inc_pinned = Some(rn_p);
@@ -262,8 +263,8 @@ impl FnEmitter<'_> {
                     R10
                 }
             } else if !writeback && !pair && delta == 0 {
-                self.read_gpr(rn, pc8, R10)
-            } else if let Some(rn_p) = pinned_gpr(rn) {
+                self.read_gpr_not(rn, pc8, R10, if !load { 1 << R11 } else { 0 })
+            } else if let Some(rn_p) = self.gpr_reg(rn) {
                 if delta != 0 {
                     self.buf.lea_r32_mem(R10, rn_p, delta);
                 } else {
@@ -298,7 +299,7 @@ impl FnEmitter<'_> {
             R10
         };
 
-        let dst_r32 = pinned_gpr(rd).unwrap_or(RAX);
+        let dst_r32 = self.gpr_reg(rd).unwrap_or(RAX);
         match (kind, load) {
             (1, true) => {
                 self.emit_read16(addr_reg, dst_r32, false);
@@ -471,23 +472,84 @@ impl FnEmitter<'_> {
             return;
         }
 
-        let bytes = (regs.len() * 4) as i32;
-        debug_assert!(bytes <= 0x1000);
-        let pages_reg = if load { R12 } else { R13 };
-
-        self.buf.mov_r32_r32(RAX, R10);
-        and_eax_imm32(&mut self.buf, 0xFFF);
-        cmp_eax_imm32(&mut self.buf, (0x1000 - bytes) as u32);
-        let j_cross = self.buf.jcc_rel32(cc::A);
-
-        self.buf.mov_r32_r32(RCX, R10);
-        self.buf.shift_r32_imm(ShiftOp::Shr, RCX, 12);
-        self.buf.ldr_r64_sib(RDX, pages_reg, RCX, 8, 0);
-        self.buf.test_r64_r64(RDX, RDX);
-        let j_null = self.buf.jcc_rel32(cc::Z);
-
-        self.buf.alu_r64_r64(AluOp::Add, RDX, RAX);
         let has_vfp = regs.iter().any(|w| matches!(w, SpanWord::Vfp(_)));
+        let (j_cross, j_null) = match self.options.memory_mode {
+            MemoryMode::Fastmem { mask: None } => {
+                self.buf.mov_r32_r32(RAX, R10);
+                self.buf.lea_r64_sib(RDX, R12, RAX, 1, 0);
+                (None, None)
+            }
+            MemoryMode::Fastmem { mask: Some(m) } => {
+                if has_vfp {
+                    self.buf.ldr_r64_mem(R11, RBX, offsets::CTX_VFP as i32);
+                }
+                for (i, &w) in regs.iter().enumerate() {
+                    let off = (i * 4) as u32;
+                    self.buf.mov_r32_r32(RAX, R10);
+                    if off != 0 {
+                        self.buf.alu_r32_imm32(AluOp::Add, RAX, off as i32);
+                    }
+                    and_eax_imm32(&mut self.buf, m);
+                    match w {
+                        SpanWord::Gpr(15) if load && keep_last_pc_in_rax && i + 1 == regs.len() => {
+                            self.buf.ldr_r32_sib(RAX, R12, RAX, 1, 0);
+                        }
+                        SpanWord::Gpr(r) if load => {
+                            if let Some(p) = pinned_gpr(r as u32) {
+                                self.buf.ldr_r32_sib(p, R12, RAX, 1, 0);
+                            } else {
+                                self.buf.ldr_r32_sib(RCX, R12, RAX, 1, 0);
+                                self.buf.str_r32_mem(RCX, RBX, (offsets::CTX_R0 as i32) + (r as i32) * 4);
+                            }
+                        }
+                        SpanWord::Gpr(r) => {
+                            if let Some(p) = pinned_gpr(r as u32) {
+                                self.buf.str_r32_sib(p, R12, RAX, 1, 0);
+                            } else {
+                                self.buf.ldr_r32_mem(RCX, RBX, (offsets::CTX_R0 as i32) + (r as i32) * 4);
+                                self.buf.str_r32_sib(RCX, R12, RAX, 1, 0);
+                            }
+                        }
+                        SpanWord::Const(val) => {
+                            self.buf.mov_r32_imm32(RCX, val);
+                            self.buf.str_r32_sib(RCX, R12, RAX, 1, 0);
+                        }
+                        SpanWord::Vfp(s) if load => {
+                            self.buf.ldr_r32_sib(RCX, R12, RAX, 1, 0);
+                            self.buf.str_r32_mem(RCX, R11, (s as i32) * 4);
+                        }
+                        SpanWord::Vfp(s) => {
+                            self.buf.ldr_r32_mem(RCX, R11, (s as i32) * 4);
+                            self.buf.str_r32_sib(RCX, R12, RAX, 1, 0);
+                        }
+                    }
+                }
+                return;
+            }
+            MemoryMode::PageTable => {
+                let bytes = (regs.len() * 4) as i32;
+                debug_assert!(bytes <= 0x1000);
+
+                self.buf.mov_r32_r32(RAX, R10);
+                and_eax_imm32(&mut self.buf, 0xFFF);
+                cmp_eax_imm32(&mut self.buf, (0x1000 - bytes) as u32);
+                let jc = self.buf.jcc_rel32(cc::A);
+
+                self.buf.mov_r32_r32(RCX, R10);
+                self.buf.shift_r32_imm(ShiftOp::Shr, RCX, 12);
+                if load {
+                    self.buf.ldr_r64_sib(RDX, R12, RCX, 8, 0);
+                } else {
+                    self.buf.ldr_r64_mem(RDX, RBX, offsets::CTX_WRITE_PAGES as i32);
+                    self.buf.ldr_r64_sib(RDX, RDX, RCX, 8, 0);
+                }
+                self.buf.test_r64_r64(RDX, RDX);
+                let jn = self.buf.jcc_rel32(cc::Z);
+
+                self.buf.alu_r64_r64(AluOp::Add, RDX, RAX);
+                (Some(jc), Some(jn))
+            }
+        };
         if has_vfp {
             self.buf.ldr_r64_mem(R11, RBX, offsets::CTX_VFP as i32);
         }
@@ -563,15 +625,17 @@ impl FnEmitter<'_> {
             }
             i += 1;
         }
-        let resume_pos = self.buf.pos();
-        self.cold_tails.push(ColdTail::SlowSpan {
-            j_cross,
-            j_null,
-            resume_pos,
-            load,
-            regs: SpanWords::from_slice(regs),
-            keep_last_pc_in_rax,
-        });
+        if let (Some(j_cross), Some(j_null)) = (j_cross, j_null) {
+            let resume_pos = self.buf.pos();
+            self.cold_tails.push(ColdTail::SlowSpan {
+                j_cross,
+                j_null,
+                resume_pos,
+                load,
+                regs: SpanWords::from_slice(regs),
+                keep_last_pc_in_rax,
+            });
+        }
     }
 
     pub(crate) fn arm_block_transfer(&mut self, a: u32, op: u32) -> bool {

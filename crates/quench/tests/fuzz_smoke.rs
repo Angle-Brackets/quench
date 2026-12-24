@@ -5,7 +5,8 @@ use std::io::Cursor;
 use quench::binary::{Program, SeedSource, Segment, NO_ORIGIN};
 use quench::{
     compile_program, CompileOptions, CompiledImage, ExecBuffer, GuestArch, HostArch, LoadedModule,
-    MAX_OVERRIDES,
+    MemoryMode, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET,
+    CACHE_FLAG_NO_VERIFY_RET, MAX_OVERRIDES,
 };
 
 struct Rng(u64);
@@ -171,28 +172,83 @@ fn fuzz_compile_random_arm_thumb_vfp_programs() {
 
         let program = Program::new(Segment::new(base, bytes), seeds);
         for target in [HostArch::X86_64, HostArch::AArch64] {
-            let opts = CompileOptions {
-                target,
-                fold_text_literals: i % 2 == 0,
-                emit_vfp_vectors: i % 3 != 0,
-                threads: Some(1),
-            };
-            let image = compile_program(i as u64, 0xABCD_0000 ^ i as u64, &program, &[], opts, |_, _| {});
-            assert_eq!(image.guest_arch, GuestArch::Arm32);
-            assert_eq!(image.host_arch, target);
-            assert!(!image.code.is_empty());
-            assert!((image.enter_offset as usize) < image.code.len());
-            assert_eq!(image.entries.len(), image.origins.owners.len());
-            assert!(!image.entries.windows(2).any(|w| w[0].0 >= w[1].0));
-            for &(addr, off) in &image.entries {
-                assert!((off as usize) < image.code.len(), "entry 0x{addr:08X} out of bounds");
+            let mut configs = vec![(
+                CompileOptions {
+                    target,
+                    fold_text_literals: i % 2 == 0,
+                    emit_vfp_vectors: i % 3 != 0,
+                    threads: Some(1),
+                    ..CompileOptions::default()
+                },
+                0u16,
+            )];
+            match i % 4 {
+                0 => configs.push((
+                    CompileOptions {
+                        target,
+                        fold_text_literals: i % 2 == 0,
+                        emit_vfp_vectors: i % 3 != 0,
+                        memory_mode: MemoryMode::Fastmem { mask: None },
+                        threads: Some(1),
+                        ..CompileOptions::default()
+                    },
+                    CACHE_FLAG_FASTMEM,
+                )),
+                1 => configs.push((
+                    CompileOptions {
+                        target,
+                        fold_text_literals: i % 2 == 0,
+                        emit_vfp_vectors: i % 3 != 0,
+                        memory_mode: MemoryMode::Fastmem {
+                            mask: Some(0x00FF_FFFF),
+                        },
+                        threads: Some(1),
+                        ..CompileOptions::default()
+                    },
+                    CACHE_FLAG_FASTMEM | CACHE_FLAG_FASTMEM_MASKED,
+                )),
+                2 => {
+                    let mut turbo = CompileOptions::turbo_fastmem(None);
+                    turbo.target = target;
+                    turbo.threads = Some(1);
+                    configs.push((
+                        turbo,
+                        CACHE_FLAG_FASTMEM | CACHE_FLAG_NO_BUDGET | CACHE_FLAG_NO_VERIFY_RET,
+                    ));
+                }
+                _ => {}
             }
-            for &owner in &image.origins.owners {
-                assert!(owner == NO_ORIGIN || (owner as usize) < image.origins.functions.len());
-            }
-            #[cfg(target_arch = "x86_64")]
-            if target == HostArch::X86_64 {
-                verify_x64_reachable(&image.code, image.enter_offset, &image.entries);
+            for (opts, expected_flags) in configs {
+                let image = compile_program(
+                    i as u64,
+                    0xABCD_0000 ^ i as u64,
+                    &program,
+                    &[],
+                    opts,
+                    |_, _| {},
+                );
+                assert_eq!(image.guest_arch, GuestArch::Arm32);
+                assert_eq!(image.host_arch, target);
+                assert_eq!(image.flags, expected_flags);
+                assert!(!image.code.is_empty());
+                assert!((image.enter_offset as usize) < image.code.len());
+                assert_eq!(image.entries.len(), image.origins.owners.len());
+                assert!(!image.entries.windows(2).any(|w| w[0].0 >= w[1].0));
+                for &(addr, off) in &image.entries {
+                    assert!(
+                        (off as usize) < image.code.len(),
+                        "entry 0x{addr:08X} out of bounds"
+                    );
+                }
+                for &owner in &image.origins.owners {
+                    assert!(
+                        owner == NO_ORIGIN || (owner as usize) < image.origins.functions.len()
+                    );
+                }
+                #[cfg(target_arch = "x86_64")]
+                if target == HostArch::X86_64 {
+                    verify_x64_reachable(&image.code, image.enter_offset, &image.entries);
+                }
             }
         }
     }
@@ -267,7 +323,12 @@ fn fuzz_quench01_cache_mutations_and_corruption() {
         HostArch::X86_64 => HostArch::AArch64 as u8,
         HostArch::AArch64 => HostArch::X86_64 as u8,
     }; bad_cases.push(("wrong_host_arch", b));
-    let mut b = valid.clone(); b[14] = 1; bad_cases.push(("nonzero_flags", b));
+    let mut b = valid.clone();
+    b[14..16].copy_from_slice(&0x8000u16.to_le_bytes());
+    bad_cases.push(("unknown_flag_bit_0x8000", b));
+    let mut b = valid.clone();
+    b[14..16].copy_from_slice(&CACHE_FLAG_FASTMEM_MASKED.to_le_bytes());
+    bad_cases.push(("fastmem_masked_without_fastmem", b));
     let mut b = valid.clone(); set_u32(&mut b, 32, code_len as u32); bad_cases.push(("enter_eq_len", b));
     let mut b = valid.clone(); set_u32(&mut b, 32, u32::MAX); bad_cases.push(("enter_max", b));
     let mut b = valid.clone(); set_u32(&mut b, 36, 0); bad_cases.push(("code_len_0", b));
@@ -332,6 +393,13 @@ fn fuzz_quench01_cache_mutations_and_corruption() {
     for (name, buf) in bad_cases {
         assert!(guarded_read(&buf).is_err(), "expected Err for mutation case '{name}'");
     }
+
+    let mut valid_fastmem = valid.clone();
+    valid_fastmem[14..16].copy_from_slice(&CACHE_FLAG_FASTMEM.to_le_bytes());
+    assert!(
+        guarded_read(&valid_fastmem).is_ok(),
+        "expected Ok for valid CACHE_FLAG_FASTMEM"
+    );
 
     // 320 seeded random mutations across header, tables, code, and lengths.
     let mut rng = Rng(0xDEAD_BEEF_1234_5678);
@@ -417,6 +485,37 @@ fn edge_case_compile_tests() {
     );
     assert_eq!(foreign_img.host_arch, foreign);
     assert!(foreign_img.into_loaded_exec().is_err());
+
+    // 6. PageTable + no budget checks + no return-PC verification with Thumb BLX -> ARM MOV pc, lr
+    let base = 0x0010_0000u32;
+    let mut cm_bytes = Vec::new();
+    cm_bytes.extend_from_slice(&0xF000u16.to_le_bytes()); // blx base + 8 (hi)
+    cm_bytes.extend_from_slice(&0xE802u16.to_le_bytes()); // blx base + 8 (lo)
+    cm_bytes.extend_from_slice(&0xDF42u16.to_le_bytes()); // svc #0x42
+    cm_bytes.extend_from_slice(&0x4770u16.to_le_bytes()); // bx lr
+    cm_bytes.extend_from_slice(&0xE280_0005u32.to_le_bytes()); // add r0, r0, #5
+    cm_bytes.extend_from_slice(&0xE1A0_F00Eu32.to_le_bytes()); // mov pc, lr
+    let cm_prog = Program::new(
+        Segment::new(base, cm_bytes),
+        vec![(base | 1, SeedSource::Entry), (base + 8, SeedSource::Call)],
+    );
+    let no_guard_opts = CompileOptions {
+        target,
+        memory_mode: MemoryMode::PageTable,
+        emit_budget_checks: false,
+        verify_return_pc: false,
+        ..CompileOptions::default()
+    };
+    let cm_img = compile_program(6, 0, &cm_prog, &[], no_guard_opts, |_, _| {});
+    assert_eq!(
+        cm_img.flags,
+        CACHE_FLAG_NO_BUDGET | CACHE_FLAG_NO_VERIFY_RET
+    );
+    assert!(!cm_img.code.is_empty());
+    assert!((cm_img.enter_offset as usize) < cm_img.code.len());
+    let mut cm_buf = Vec::new();
+    cm_img.write_to(&mut cm_buf).unwrap();
+    assert!(guarded_read(&cm_buf).is_ok());
 }
 
 #[test]
@@ -450,6 +549,7 @@ fn clone_image(img: &CompiledImage) -> CompiledImage {
     CompiledImage {
         guest_arch: img.guest_arch,
         host_arch: img.host_arch,
+        flags: img.flags,
         program_id: img.program_id,
         text_hash: img.text_hash,
         enter_offset: img.enter_offset,
@@ -553,10 +653,25 @@ fn into_loaded_exec_and_read_streaming_validation() {
     });
     assert!(short_res.is_err(), "expected Err for short ExecBuffer");
 
-    // Non-zero flags
+    // Flag validation: reject unknown bit 0x8000 and MASKED without FASTMEM; accept FASTMEM.
     let mut bad_flags = serialized.clone();
-    bad_flags[14..16].copy_from_slice(&1u16.to_le_bytes());
-    assert!(guarded_read(&bad_flags).is_err(), "expected Err for non-zero flags");
+    bad_flags[14..16].copy_from_slice(&0x8000u16.to_le_bytes());
+    assert!(
+        guarded_read(&bad_flags).is_err(),
+        "expected Err for unknown flag bit 0x8000"
+    );
+    let mut masked_only = serialized.clone();
+    masked_only[14..16].copy_from_slice(&CACHE_FLAG_FASTMEM_MASKED.to_le_bytes());
+    assert!(
+        guarded_read(&masked_only).is_err(),
+        "expected Err for CACHE_FLAG_FASTMEM_MASKED without CACHE_FLAG_FASTMEM"
+    );
+    let mut valid_fastmem = serialized.clone();
+    valid_fastmem[14..16].copy_from_slice(&CACHE_FLAG_FASTMEM.to_le_bytes());
+    assert!(
+        guarded_read(&valid_fastmem).is_ok(),
+        "expected Ok for valid CACHE_FLAG_FASTMEM"
+    );
 
     // Trailing garbage bytes
     let mut trailing = serialized.clone();
