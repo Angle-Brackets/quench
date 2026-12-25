@@ -132,7 +132,10 @@ fn find_a64_objdump() -> Option<String> {
         if Command::new(bin)
             .arg("--version")
             .output()
-            .is_ok_and(|o| o.status.success())
+            .is_ok_and(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains("GNU")
+            })
         {
             return Some(bin.to_owned());
         }
