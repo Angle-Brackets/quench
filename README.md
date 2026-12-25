@@ -159,7 +159,7 @@ Measured on **AMD Ryzen 5 5600X** (6-core / 12-thread `x86_64` Linux), `rustc 1.
 - **Vs `gcc -O2` vs `-O3`:** Parity on `mem_stride` is against scalar `gcc -O2` (`0.708 ms`). Across 7 independent `bench --lazy` process runs, `AOT (Turbo)` `mem_stride` had median **0.829 ms** (range **0.715–0.852 ms**, **83%–99% of `gcc -O2`**) and `Lazy (Turbo)` had median **0.840 ms** (range **0.783–0.855 ms**, **83%–90% of `gcc -O2`**). `gcc -O3` auto-vectorizes integer summation to **0.177 ms** (4× faster than `-O2`).
 - **`fib(28)`:** `Quench (Turbo)` takes **2.2× as long as `gcc -O2`** (1.465 ms vs 0.671 ms). `gcc -O2` tail-recursion-eliminates half the calls (514K vs Quench's 1.03M guest calls), so Quench Turbo is ~9% slower per call than `gcc -O2`.
 - **Why `matvec` beats `gcc -O2`/`-O3`:** Both emit strict IEEE-754 scalar SSE2 (`mulss`/`addss`, no packed SIMD, no `-ffast-math`). Quench's loop-persistent `VfpCache` keeps all 4 outputs (`xmm3..xmm6`), vector inputs (`xmm7..xmm10`), and accumulators (`xmm11..xmm14`) in separate XMM registers while streaming matrix loads (hitting Zen 3's 12-cycle scalar dependency bound: `mulss` + 3× `addss`), whereas `gcc -O2`/`-O3` spills 12 matrix floats to `[rsp - 48..rsp - 4]` and reuses `xmm0..xmm7` across rows.
-- **Platform note:** All execution numbers above are native `x86_64` only. Locally, the `aarch64` backend is verified by cross-checking (`cargo check --target aarch64-unknown-linux-gnu`) and static `aarch64-linux-gnu-objdump` disassembly/ABI auditing (`crates/quench/tests/audit_a64.rs`: alignment, branch bounds, zero invalid encodings, zero `x18`/`w18` usage). Actual AArch64 runtime execution and native benchmarks are covered by GitHub Actions CI (`ubuntu-24.04-arm` and `macos-latest`) and have not yet been run locally on ARM64 hardware.
+- **Platform note:** The tables immediately above are native `x86_64` only. Locally, the `aarch64` backend is cross-checked (`cargo check --target aarch64-unknown-linux-gnu`) and statically audited via `aarch64-linux-gnu-objdump` (`crates/quench/tests/audit_a64.rs`: alignment, branch bounds, zero invalid encodings, zero `x18`/`w18` usage). Native AArch64 runtime execution and benchmarks are verified on GitHub Actions CI (`macos-26-arm64` and `ubuntu-24.04-arm`) — see [Native AArch64 Benchmarks](#native-aarch64-benchmarks-github-actions-ci) below.
 
 ### Lazy On-Demand Compile Latency (`quench bench --lazy`, Native `x86_64`)
 
@@ -179,6 +179,47 @@ Measured on **AMD Ryzen 5 5600X** (6-core / 12-thread `x86_64` Linux), `rustc 1.
 | VFPv2 4x4 matvec (25k) | 0.070 ms | 0.071 ms (99%) | 0.071 ms | 0.071 ms (100%) | `0x81000536` |
 
 *Note: Percentages show Lazy throughput relative to matching AOT mode (100% = parity). With `emit_stale_checks=false` in `CompileOptions::turbo_fastmem`, `AOT (Turbo)` dropped from `1.538 ms` to `1.471 ms` on `fib(28)` (~5% speedup, matching `Lazy (Turbo)` at `1.460 ms`); `Default` keeps entry `stale_check` enabled for safe AOT patching (~7.6% cost on `fib(28)`, `2.915 ms` vs `2.694 ms`). On `mem_stride`, `AOT (Turbo)` and `Lazy (Turbo)` emit the same 32-byte-aligned 5-instruction loop; across 7 independent runs `AOT (Turbo)` ranged `0.715–0.852 ms` (median `0.829 ms`) and `Lazy (Turbo)` ranged `0.783–0.855 ms` (median `0.840 ms`).*
+
+### Native AArch64 Benchmarks (GitHub Actions CI)
+
+Verified in CI run `51775258034` (`9c5ebdd`; all 4 jobs passing: `macos-26-arm64`, `ubuntu-24.04-arm`, `ubuntu-26.04`, `windows-latest`). All checksums matched across every compiler and mode (`0x928596D1`, `0x0004D973`, `0x61090000`, `0x81000536`).
+
+#### macOS Apple Silicon (`macos-26-arm64`, `MAP_JIT`)
+
+- **Compile throughput:** 2 MiB in **99.36 ms** (`215.57 MB/s` host, `20.43 MiB`, `10.21x`); 4 MiB in **166.87 ms** (`257.61 MB/s` host, `40.99 MiB`, `10.25x`).
+- **200-fn `--compare-cc`:** Quench **0.41 ms** (`493,320` funcs/s, `100.7 KiB`) vs `gcc -O0` `183.47 ms` (`452.5x`), `gcc -O2` `350.39 ms` (`864.3x`), `clang -O2` `341.23 ms`.
+
+| Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Quench (Default) | Quench (Turbo) |
+|--------|-----------------:|-----------------:|------------------:|-----------------:|---------------:|
+| ALU mix (100k) | 0.272 ms (100%) | 0.268 ms (101%) | 0.286 ms (95%) | **0.268 ms (101%)** | 0.306 ms (89%)* |
+| Recursive `fib(28)` | 0.907 ms (100%) | 0.849 ms (107%) | 3.674 ms (25%) | **2.783 ms (33%)** | **0.969 ms (94%)** |
+| Mem stride sum (64K x200) | 0.119 ms (100%)† | 0.118 ms (100%) | 1.894 ms (6%) | **3.048 ms (4%)** | **0.959 ms (12%)** |
+| VFPv2 4x4 matvec (25k) | 0.137 ms (100%) | 0.135 ms (101%) | 0.135 ms (101%) | **0.133 ms (103%)** | **0.129 ms (107%)** |
+
+- **Vs Recomp-to-C `-O2`:** `Quench (Turbo)` is **3.8× faster** on `fib(28)`, **2.0× faster** on `mem_stride`, and matches/slightly edges `matvec` (`0.129` vs `0.135 ms`).
+- **Lazy 200-fn latency (`bench --lazy`):** **2.62 µs** min / **4.38 µs** p50 / **7.92 µs** p95 / **13.67 µs** p99 / `5525.25 µs` max (single shared-VM preemption spike; `82.9 KiB`, 1 slab, 0 rejected misses). Warm Lazy vs AOT: ALU `95%`/`97%`, `fib` `125%`/`115%`, `mem_stride` `93%`/`99%`, `matvec` `109%`/`92%`.
+
+*\*Shared-runner jitter on `ALU mix`: in the separate `bench --lazy` warm pass on the same runner, AOT measured `0.245 ms` (Default) / `0.246 ms` (Turbo) and Lazy measured `0.259 ms` / `0.253 ms`.*
+*†`gcc -O2` auto-vectorized integer summation on `macos-26-arm64` (`0.119 ms` vs `-O3` `0.118 ms`).*
+
+#### Linux aarch64 (`ubuntu-24.04-arm`, `mprotect(RX)` + `dc cvau`/`ic ivau`)
+
+- **Compile throughput:** 2 MiB in **115.24 ms** (`185.86 MB/s` host, `20.43 MiB`, `10.21x`); 4 MiB in **252.54 ms** (`170.21 MB/s` host, `40.99 MiB`, `10.25x`).
+- **200-fn `--compare-cc`:** Quench **0.46 ms** (`435,421` funcs/s, `100.7 KiB`) vs `gcc -O0` `250.98 ms` (`546.4x`), `gcc -O2` `1,255.93 ms` (`2,734.3x`), `clang -O2` `2,137.84 ms`.
+
+| Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Quench (Default) | Quench (Turbo) |
+|--------|-----------------:|-----------------:|------------------:|-----------------:|---------------:|
+| ALU mix (100k) | 0.147 ms (100%) | 0.147 ms (100%) | 0.147 ms (100%) | **0.147 ms (100%)** | **0.147 ms (100%)** |
+| Recursive `fib(28)` | 0.729 ms (100%) | 0.725 ms (101%) | 6.872 ms (11%) | **2.778 ms (26%)** | **1.342 ms (54%)** |
+| Mem stride sum (64K x200) | 1.174 ms (100%)‡ | 0.484 ms (243%) | 2.761 ms (43%) | **2.898 ms (41%)** | **1.207 ms (97%)** |
+| VFPv2 4x4 matvec (25k) | 0.125 ms (100%) | 0.125 ms (100%) | 0.177 ms (71%) | **0.152 ms (82%)** | **0.153 ms (82%)** |
+
+- **Vs Recomp-to-C `-O2`:** ALU is a tie (`0.147 ms`); `Quench (Turbo)` is **5.1× faster** on `fib(28)`, **2.3× faster** on `mem_stride`, and **1.16× faster** on `matvec`.
+- **Lazy 200-fn latency (`bench --lazy`):** **8.00 µs** min / **10.46 µs** p50 / **13.40 µs** p95 / **20.94 µs** p99 / **45.51 µs** max (`82.9 KiB`, 1 slab, 0 rejected misses). Warm Lazy vs AOT: `100%` across ALU, `fib(28)` Turbo, `mem_stride`, and `matvec` (`106%` on `fib(28)` Default).
+
+*‡On `ubuntu-24.04-arm`, `gcc -O2` remained scalar (`1.174 ms`), while `gcc -O3` auto-vectorized to `0.484 ms`.*
+
+*Note: All CI timings reflect shared GitHub-hosted VMs and can vary run-to-run.*
 
 ## Verification & CI
 
