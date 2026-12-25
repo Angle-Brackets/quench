@@ -721,16 +721,18 @@ impl LoadedModule {
     /// clears `icache`, and reclaims any retired slabs (safe because `&mut self` proves `enter_depth == 0`).
     ///
     /// `[start, end)` is half-open over `u32`, so byte `0xFFFF_FFFF` cannot be included.
-    pub fn invalidate_code_range(&mut self, start: u32, end: u32) -> usize {
+    ///
+    /// Returns `Err` without mutating any state if this module was compiled with
+    /// [`CACHE_FLAG_NO_STALE`] and `[start, end)` overlaps one or more AOT functions
+    /// (direct AOT-to-AOT calls omit entry stale checks). Disjoint lazy overlay ranges
+    /// remain valid and succeed even on `CACHE_FLAG_NO_STALE` modules.
+    pub fn try_invalidate_code_range(&mut self, start: u32, end: u32) -> Result<usize, String> {
         if start >= end {
-            return 0;
+            return Ok(0);
         }
-        let mut invalidated = self.lazy.invalidate_range(start, end, true);
         let pieces = &self.origins.pieces;
+        let mut aot_hits = Vec::new();
         if !pieces.is_empty() && !self.origins.functions.is_empty() {
-            if self.stale.len() < self.origins.functions.len() {
-                self.stale.resize(self.origins.functions.len(), 0);
-            }
             // Prefix-sum scan for piece overlap using half-open [start, end).
             let mut changed_before = Vec::with_capacity(pieces.len() + 1);
             changed_before.push(0u32);
@@ -740,7 +742,6 @@ impl LoadedModule {
                 changed_before.push(prev.saturating_add(hit));
             }
             let runs = &self.origins.runs;
-            let mut any_stale = self.any_stale;
             for (i, func) in self.origins.functions.iter().enumerate() {
                 let f_runs = func
                     .first
@@ -759,22 +760,46 @@ impl LoadedModule {
                     None => false,
                 };
                 if hit {
-                    if self.stale[i] == 0 {
-                        self.stale[i] = 1;
-                        invalidated += 1;
-                    }
-                    any_stale = true;
+                    aot_hits.push(i);
                 }
             }
-            self.any_stale = any_stale;
-            if any_stale && (self.flags & CACHE_FLAG_NO_STALE) != 0 {
-                log::warn!(
-                    "invalidate_code_range marked AOT functions stale on a CACHE_FLAG_NO_STALE module; direct AOT-to-AOT calls omit entry stale checks (indirect lookups still honor staleness)"
-                );
+        }
+        if !aot_hits.is_empty() && (self.flags & CACHE_FLAG_NO_STALE) != 0 {
+            return Err(format!(
+                "cannot invalidate {} AOT function(s) in [0x{start:08X}, 0x{end:08X}) on a CACHE_FLAG_NO_STALE module: direct AOT-to-AOT calls omit entry stale checks; recompile with CompileOptions::emit_stale_checks = true",
+                aot_hits.len()
+            ));
+        }
+
+        let mut invalidated = self.lazy.invalidate_range(start, end, true);
+        if !aot_hits.is_empty() {
+            if self.stale.len() < self.origins.functions.len() {
+                self.stale.resize(self.origins.functions.len(), 0);
             }
+            for i in aot_hits {
+                if self.stale[i] == 0 {
+                    self.stale[i] = 1;
+                    invalidated += 1;
+                }
+            }
+            self.any_stale = true;
         }
         self.clear_icache();
-        invalidated
+        Ok(invalidated)
+    }
+
+    /// Invalidates all lazy entries AND marks overlapping AOT functions stale for `[start, end)`,
+    /// clears `icache`, and reclaims any retired slabs (safe because `&mut self` proves `enter_depth == 0`).
+    ///
+    /// `[start, end)` is half-open over `u32`, so byte `0xFFFF_FFFF` cannot be included.
+    ///
+    /// # Panics
+    /// Panics if this module was compiled with [`CACHE_FLAG_NO_STALE`] and `[start, end)`
+    /// overlaps any AOT function. Use [`LoadedModule::try_invalidate_code_range`] to handle
+    /// this fallibly.
+    pub fn invalidate_code_range(&mut self, start: u32, end: u32) -> usize {
+        self.try_invalidate_code_range(start, end)
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Live-safe invalidation callable from inside an [`OverrideFn`] during `enter()`.
@@ -798,42 +823,46 @@ impl LoadedModule {
     }
 
     /// Checks guest memory against [`OriginData::pieces`] and marks modified functions stale.
-    pub fn check(&mut self, mut read: impl FnMut(u32, &mut [u8])) -> usize {
+    ///
+    /// Returns `Err` without mutating any staleness state if this module was compiled with
+    /// [`CACHE_FLAG_NO_STALE`] and one or more AOT functions were modified (direct AOT-to-AOT
+    /// calls omit entry stale checks).
+    pub fn try_check(&mut self, mut read: impl FnMut(u32, &mut [u8])) -> Result<usize, String> {
         let pieces = &self.origins.pieces;
         let Some((first, last)) = pieces.first().zip(pieces.last()) else {
             self.stale.fill(0);
             self.any_stale = false;
             self.clear_icache();
-            return 0;
+            return Ok(0);
         };
         let Some(span) = last.end.checked_sub(first.start) else {
             self.stale.fill(0);
             self.any_stale = false;
             self.clear_icache();
-            return 0;
+            return Ok(0);
         };
         if span == 0 {
             self.stale.fill(0);
             self.any_stale = false;
             self.clear_icache();
-            return 0;
-        }
-        if self.stale.len() < self.origins.functions.len() {
-            self.stale.resize(self.origins.functions.len(), 0);
+            return Ok(0);
         }
         if span > MAX_ORIGIN_SPAN_BYTES {
+            if (self.flags & CACHE_FLAG_NO_STALE) != 0 && !self.origins.functions.is_empty() {
+                return Err(format!(
+                    "check() origin span {span} exceeds MAX_ORIGIN_SPAN_BYTES ({MAX_ORIGIN_SPAN_BYTES}) on a CACHE_FLAG_NO_STALE module: direct AOT-to-AOT calls omit entry stale checks; recompile with CompileOptions::emit_stale_checks = true"
+                ));
+            }
             log::warn!(
                 "origin span {span} exceeds MAX_ORIGIN_SPAN_BYTES ({MAX_ORIGIN_SPAN_BYTES}); marking all functions stale"
             );
+            if self.stale.len() < self.origins.functions.len() {
+                self.stale.resize(self.origins.functions.len(), 0);
+            }
             self.stale.fill(1);
             self.any_stale = !self.origins.functions.is_empty();
-            if self.any_stale && (self.flags & CACHE_FLAG_NO_STALE) != 0 {
-                log::warn!(
-                    "check() marked AOT functions stale on a CACHE_FLAG_NO_STALE module; direct AOT-to-AOT calls omit entry stale checks (indirect lookups still honor staleness)"
-                );
-            }
             self.clear_icache();
-            return self.origins.functions.len();
+            return Ok(self.origins.functions.len());
         }
         let mut code = vec![0u8; span as usize];
         read(first.start, &mut code);
@@ -854,6 +883,7 @@ impl LoadedModule {
             changed_before.push(prev.saturating_add(changed));
         }
         let runs = &self.origins.runs;
+        let mut new_stale = vec![0u8; self.origins.functions.len().max(1)];
         let mut stale_count = 0;
         for (i, func) in self.origins.functions.iter().enumerate() {
             let f_runs = func
@@ -872,19 +902,27 @@ impl LoadedModule {
                 }),
                 None => true,
             };
-            if let Some(slot) = self.stale.get_mut(i) {
-                *slot = changed as u8;
-            }
+            new_stale[i] = changed as u8;
             stale_count += changed as usize;
         }
-        self.any_stale = stale_count > 0;
-        if self.any_stale && (self.flags & CACHE_FLAG_NO_STALE) != 0 {
-            log::warn!(
-                "check() marked {stale_count} AOT function(s) stale on a CACHE_FLAG_NO_STALE module; direct AOT-to-AOT calls omit entry stale checks (indirect lookups still honor staleness)"
-            );
+        if stale_count > 0 && (self.flags & CACHE_FLAG_NO_STALE) != 0 {
+            return Err(format!(
+                "check() detected {stale_count} modified AOT function(s) on a CACHE_FLAG_NO_STALE module: direct AOT-to-AOT calls omit entry stale checks; recompile with CompileOptions::emit_stale_checks = true"
+            ));
         }
+        self.stale = new_stale;
+        self.any_stale = stale_count > 0;
         self.clear_icache();
-        stale_count
+        Ok(stale_count)
+    }
+
+    /// Checks guest memory against [`OriginData::pieces`] and marks modified functions stale.
+    ///
+    /// # Panics
+    /// Panics if this module was compiled with [`CACHE_FLAG_NO_STALE`] and any AOT function
+    /// was modified. Use [`LoadedModule::try_check`] to handle this fallibly.
+    pub fn check(&mut self, read: impl FnMut(u32, &mut [u8])) -> usize {
+        self.try_check(read).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Enters compiled AOT code starting at `target_body_rx`, mutating `ctx` in place.

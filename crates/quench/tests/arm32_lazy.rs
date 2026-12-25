@@ -2420,3 +2420,118 @@ fn m1_oversized_lazy_function_preserves_existing_slab() {
     assert_eq!(m.ctx.r[0], 0x42);
     assert_eq!(loaded.lazy_stats().compiled_functions, 1);
 }
+
+#[test]
+fn no_stale_rejects_aot_invalidation_and_allows_disjoint_lazy_overlay() {
+    let mut b_aot = Builder::new(BASE);
+    let aot_fn = b_aot.addr();
+    b_aot.arm(dp_imm(AL, OP_MOV, false, 0, 0, 0x33, 0));
+    b_aot.arm(0xE12F_FF1E);
+
+    let mut ov1 = Builder::new(OVERLAY_BASE);
+    emit_mov_imm16(&mut ov1, 0, 0x1111);
+    ov1.arm(0xE12F_FF1E);
+
+    let mut ov2 = Builder::new(OVERLAY_BASE);
+    emit_mov_imm16(&mut ov2, 0, 0x2222);
+    ov2.arm(0xE12F_FF1E);
+
+    let opts = CompileOptions {
+        emit_stale_checks: false,
+        ..CompileOptions::default()
+    };
+    let (_, mut loaded) = compile_loaded_with_opts(
+        b_aot.bytes.clone(),
+        &[(aot_fn, SeedSource::Entry)],
+        &[],
+        opts,
+    );
+    assert_ne!(loaded.flags() & quench::CACHE_FLAG_NO_STALE, 0);
+
+    let mut m = Machine::new(&MINIMAL_HOST);
+    m.host.map_code(BASE, &b_aot.bytes);
+    m.host.map_code(OVERLAY_BASE, &ov1.bytes);
+
+    // Disjoint lazy overlay runs and hot-swaps cleanly on a NO_STALE module.
+    assert!(m.run_pc(&loaded, OVERLAY_BASE, 100_000));
+    assert_eq!(m.ctx.r[0], 0x1111);
+    m.host.write_code_bytes(OVERLAY_BASE, &ov2.bytes);
+    assert_eq!(
+        loaded.try_invalidate_code_range(OVERLAY_BASE, OVERLAY_BASE + 0x100),
+        Ok(1)
+    );
+    assert!(m.run_pc(&loaded, OVERLAY_BASE, 100_000));
+    assert_eq!(m.ctx.r[0], 0x2222);
+
+    // Overlapping AOT invalidation fails loudly without mutating staleness or breaking AOT.
+    assert!(loaded.try_invalidate_code_range(aot_fn, aot_fn + 8).is_err());
+    assert!(loaded.lookup(aot_fn).is_some());
+    assert!(m.run_pc(&loaded, aot_fn, 100_000));
+    assert_eq!(m.ctx.r[0], 0x33);
+
+    // Unmodified check() succeeds; modified check() returns Err without mutating staleness.
+    let unmodified = b_aot.bytes.clone();
+    assert_eq!(
+        loaded.try_check(|addr, out| {
+            let s = (addr - BASE) as usize;
+            out.copy_from_slice(&unmodified[s..s + out.len()]);
+        }),
+        Ok(0)
+    );
+    let mut modified = b_aot.bytes.clone();
+    modified[0] ^= 0xFF;
+    assert!(loaded
+        .try_check(|addr, out| {
+            let s = (addr - BASE) as usize;
+            out.copy_from_slice(&modified[s..s + out.len()]);
+        })
+        .is_err());
+    assert!(loaded.lookup(aot_fn).is_some());
+}
+
+#[test]
+#[should_panic(expected = "CACHE_FLAG_NO_STALE")]
+fn no_stale_invalidate_code_range_panics_on_aot_overlap() {
+    let mut b_aot = Builder::new(BASE);
+    let aot_fn = b_aot.addr();
+    b_aot.arm(dp_imm(AL, OP_MOV, false, 0, 0, 0x33, 0));
+    b_aot.arm(0xE12F_FF1E);
+
+    let opts = CompileOptions {
+        emit_stale_checks: false,
+        ..CompileOptions::default()
+    };
+    let (_, mut loaded) = compile_loaded_with_opts(
+        b_aot.bytes,
+        &[(aot_fn, SeedSource::Entry)],
+        &[],
+        opts,
+    );
+    let _ = loaded.invalidate_code_range(aot_fn, aot_fn + 4);
+}
+
+#[test]
+#[should_panic(expected = "CACHE_FLAG_NO_STALE")]
+fn no_stale_check_panics_on_modified_aot() {
+    let mut b_aot = Builder::new(BASE);
+    let aot_fn = b_aot.addr();
+    b_aot.arm(dp_imm(AL, OP_MOV, false, 0, 0, 0x33, 0));
+    b_aot.arm(0xE12F_FF1E);
+
+    let opts = CompileOptions {
+        emit_stale_checks: false,
+        ..CompileOptions::default()
+    };
+    let (_, mut loaded) = compile_loaded_with_opts(
+        b_aot.bytes.clone(),
+        &[(aot_fn, SeedSource::Entry)],
+        &[],
+        opts,
+    );
+    let mut modified = b_aot.bytes;
+    modified[0] ^= 0xFF;
+    let _ = loaded.check(|addr, out| {
+        let s = (addr - BASE) as usize;
+        out.copy_from_slice(&modified[s..s + out.len()]);
+    });
+}

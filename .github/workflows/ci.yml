@@ -38,9 +38,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.95"
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
         run: cargo test --workspace
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run native AArch64 benchmarks
+        run: |
+          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200
+          cargo run --release -p quench-cli -- bench --lazy
 
   linux-arm64:
     name: Linux aarch64 (icache & mprotect RX native)
@@ -50,9 +57,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.95"
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
         run: cargo test --workspace
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run native AArch64 benchmarks
+        run: |
+          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200
+          cargo run --release -p quench-cli -- bench --lazy
 
   windows-x64:
     name: Windows x86_64 (VirtualAlloc & sysv64 ABI)
