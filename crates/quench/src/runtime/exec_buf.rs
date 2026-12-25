@@ -305,7 +305,7 @@ impl Drop for MunmapGuard {
 }
 
 #[cfg(all(unix, not(target_os = "horizon")))]
-fn unix_page_size() -> usize {
+pub(crate) fn unix_page_size() -> usize {
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if page_size > 0 {
         page_size as usize
@@ -320,7 +320,7 @@ fn unix_page_size() -> usize {
     not(target_os = "macos"),
     target_arch = "aarch64"
 ))]
-unsafe fn clear_icache(ptr: *const u8, len: usize) {
+pub(crate) unsafe fn clear_icache(ptr: *const u8, len: usize) {
     if len == 0 {
         return;
     }

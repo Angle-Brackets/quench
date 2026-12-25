@@ -238,6 +238,30 @@ mod imp {
             Ok(())
         }
 
+        /// Copies the contiguous mapped prefix starting at `guest_addr` into
+        /// `out` and returns the number of bytes copied, stopping at the end of
+        /// the mapped interval without touching unmapped (`PROT_NONE`) memory.
+        pub fn read_mapped_prefix(&self, guest_addr: u32, out: &mut [u8]) -> usize {
+            if out.is_empty() {
+                return 0;
+            }
+            let start = guest_addr as u64;
+            let idx = self.mapped.partition_point(|&(_, e)| e <= start);
+            if idx >= self.mapped.len() || self.mapped[idx].0 > start {
+                return 0;
+            }
+            let e = self.mapped[idx].1;
+            let avail = (e - start).min(out.len() as u64) as usize;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.base.add(guest_addr as usize),
+                    out.as_mut_ptr(),
+                    avail,
+                );
+            }
+            avail
+        }
+
         /// Returns `true` if `[guest_addr, guest_addr + len)` lies completely within mapped
         /// (page-aligned) RAM intervals.
         #[inline]
@@ -384,6 +408,41 @@ mod imp {
                 (base as u64, base as u64 + (ps as u64) * 5)
             );
             assert!(arena.is_mapped(base, ps * 5));
+        }
+
+        #[test]
+        fn read_mapped_prefix_stops_at_boundary_and_avoids_unmapped_or_overflow() {
+            let mut arena = FastmemArena::new_4gb().expect("reserve 4 GiB fastmem arena");
+            let ps = arena.page_size;
+
+            // Empty output returns 0 even for unmapped addresses.
+            assert_eq!(arena.read_mapped_prefix(0x2000_0000, &mut []), 0);
+            assert_eq!(arena.read_mapped_prefix(u32::MAX, &mut []), 0);
+
+            // Unmapped address returns 0 without faulting.
+            let mut buf = [0xEEu8; 8];
+            assert_eq!(arena.read_mapped_prefix(0x2000_0000, &mut buf), 0);
+            assert_eq!(buf, [0xEE; 8]);
+            assert_eq!(arena.read_mapped_prefix(u32::MAX, &mut buf), 0);
+            assert_eq!(buf, [0xEE; 8]);
+
+            // Mapped prefix stops cleanly at the page boundary.
+            let base = 0x0200_0000u32;
+            arena.map_ram(base, ps).unwrap();
+            let page_end = base + ps as u32;
+            arena.write_slice(page_end - 3, &[0x12, 0x34, 0x56]).unwrap();
+            assert_eq!(arena.read_mapped_prefix(page_end - 3, &mut buf), 3);
+            assert_eq!(&buf[..3], &[0x12, 0x34, 0x56]);
+            assert_eq!(&buf[3..], &[0xEE; 5]);
+            assert_eq!(arena.read_mapped_prefix(page_end, &mut buf), 0);
+
+            // Last byte of the 4 GiB guest space does not overflow.
+            let last_page = (ARENA_SIZE - ps) as u32;
+            arena.map_ram(last_page, ps).unwrap();
+            arena.write_slice(u32::MAX, &[0x7F]).unwrap();
+            let mut tail = [0xAAu8; 4];
+            assert_eq!(arena.read_mapped_prefix(u32::MAX, &mut tail), 1);
+            assert_eq!(tail, [0x7F, 0xAA, 0xAA, 0xAA]);
         }
     }
 }

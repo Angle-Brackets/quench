@@ -89,6 +89,9 @@ cargo run --release -p quench-cli -- bench --size-mb 4 --target both
 # Compare compile speed and kernel execution speed against GCC/Clang
 cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-cc --cc-funcs 500
 
+# Benchmark lazy on-demand per-function compile latency & warm steady-state execution
+cargo run --release -p quench-cli -- bench --lazy
+
 # Compile a raw guest binary to a QUENCH01 cache file
 cargo run --release -p quench-cli -- compile code.bin -o code.qnc --base 0x00100000 --entry 0x00100000 --target native
 
@@ -105,6 +108,17 @@ cargo run --release -p quench-cli -- inspect code.qnc
 - **`MemoryMode::Fastmem { mask: None }`** — Maps guest addresses directly onto a contiguous 4 GiB (+ 64 KiB guard tail) `FastmemArena` reservation, collapsing every software page-table lookup into a single native indexed load/store.
 - **`MemoryMode::Fastmem { mask: Some(m) }`** — Wraps addresses into a power-of-two arena window (`addr & m`). Unaligned multi-byte scalar accesses require at least 4 trailing mapped/guard bytes past `m + 1`.
 - **`CompileOptions::turbo_fastmem(mask)`** — Convenience preset enabling `Fastmem`, disabling `emit_vfp_vectors`, `emit_budget_checks`, and `verify_return_pc` (assumes AAPCS callers: return CPSR flags are unspecified and `r[15]`/`thumb` are not updated on normal return; cross-mode `BLX` still restores `ctx.thumb`).
+
+### Lazy On-Demand Compilation Fallback
+
+- **Enabled by default (zero upfront cost)** — Every `LoadedModule` enables lazy on-demand compilation automatically, reserving `0` bytes of dynamic `JitSlab` memory until the first compilable miss. Missed indirect targets, overlays, and unseeded entries compile directly into native code — removing any requirement for a host-supplied interpreter.
+- **BYOI opt-out** — Hosts that supply their own interpreter ("bring your own interpreter") can disable lazy compilation with `.without_lazy_fallback()` or toggle it dynamically with `.set_lazy_enabled(false)`.
+- **Minimal host wiring** — Built-in `EXIT_UNDEF = 4`, `default_interpret`, `default_lookup`, `Arm32Host::minimal(...)` (caller slow-path memory callbacks only), and `Arm32Host::fastmem_only()` (traps slow-path accesses with `EXIT_UNDEF`) eliminate boilerplate callback stubs.
+- **Pure-lazy zero-AOT mode** — `LoadedModule::empty_lazy(options, config)` boots with only the ~2–4 KiB runtime `enter` stub and compiles functions strictly on demand via `lookup_with_ctx` / `enter_pc`.
+- **Dynamic overlays & live AOT patching** — `invalidate_code_range(start, end)` drops overlapping lazy entries, marks overlapping AOT functions stale, clears `icache`, and reclaims retired slabs (`&mut self`); `invalidate_code_range_live(start, end)` is safe inside an `OverrideFn` during `enter()` and defers slab unmapping until `enter()` returns.
+- **Fault-free code readers** — `CodeReader::{PageTable, StaticSlice, Custom}` supply guest instruction bytes without invoking I/O fault handlers. `PageTable` reads `ctx.read_pages` directly (no-op on `Fastmem` modules); for `Fastmem` arenas, pass `StaticSlice` or `Custom` backed by `FastmemArena::read_mapped_prefix`.
+- **`.hints` discovery** — Call `loaded.lazy_discovered_entries()` to export deduplicated `guest_pc | thumb` keys compiled lazily at runtime for seeding future AOT builds.
+- **`QUENCH01` v1 compatibility** — `FORMAT_VERSION = 1` is unchanged; `fastmem_mask` is propagated in-memory. When configuring lazy fallback on a masked-fastmem v1 cache loaded from disk, pass `LazyConfig::fastmem_mask`.
 
 ## Benchmarks
 
@@ -140,6 +154,25 @@ Measured on **AMD Ryzen 5 5600X** (6-core / 12-thread `x86_64` Linux), `rustc 1.
 | VFPv2 4x4 matvec (25k) | 0.076 ms (100%) | 0.076 ms (100%) | 0.114 ms (67%) | **0.070 ms (109%)** | **0.071 ms (107%)** | `0x81000536` |
 
 *Note: Percentages report throughput relative to Native `gcc -O2` (100% = parity; higher is faster). `Quench (Default)` runs with `PageTable`, `emit_vfp_vectors=true`, `emit_budget_checks=true`, and `verify_return_pc=true`. `Quench (Turbo)` enables `CompileOptions::turbo_fastmem(None)`. `gcc -O2` tail-recursion-eliminates half the calls in `fib(28)` (514K calls vs Quench's 1.03M guest calls — Quench Turbo is ~1.14x `gcc -O2` per call and 4.1x faster than Recomp-to-C `-O2`). Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body.*
+
+### Lazy On-Demand Compile Latency (`quench bench --lazy`, Native `x86_64`)
+
+200 distinct ARM32 + Thumb-1 + VFPv2 functions (8,808 guest bytes), `LoadedModule::empty_lazy` + `CodeReader::StaticSlice` + `Arm32Host::minimal` (zero interpreter), 0 rejected misses, 0 retired slabs:
+
+| Min (µs) | p50 (µs) | p95 (µs) | p99 (µs) | Max (µs) | Compiled | Emitted (KiB) | Slabs |
+|---------:|---------:|---------:|---------:|---------:|---------:|--------------:|------:|
+| 7.38 | 8.38 | 11.85 | 18.02 | 46.41 | 200 | 102.8 | 1 |
+
+### Warm Steady-State Execution: AOT vs Pure-Lazy (Median of 7 Runs After 1 Warmup)
+
+| Kernel | AOT (Default) | Lazy (Default) | AOT (Turbo) | Lazy (Turbo) | Checksum |
+|--------|--------------:|---------------:|------------:|-------------:|----------|
+| ALU mix (100k) | 0.172 ms | 0.172 ms (100%) | 0.172 ms | 0.172 ms (100%) | `0x928596D1` |
+| Recursive `fib(28)` | 2.915 ms | 2.694 ms (108%) | 1.538 ms | 1.453 ms (106%) | `0x0004D973` |
+| Mem stride sum (64K x200) | 1.449 ms | 1.449 ms (100%) | 0.714 ms | 0.838 ms (85%) | `0x61090000` |
+| VFPv2 4x4 matvec (25k) | 0.070 ms | 0.070 ms (100%) | 0.071 ms | 0.071 ms (100%) | `0x81000536` |
+
+*Note: Percentages show Lazy throughput relative to matching AOT mode (100% = parity). Pure-lazy modules compile with `LazyConfig::default()` (`fold_literals=false`, `StaticSlice` reader); Turbo uses `CompileOptions::turbo_fastmem(None)` with `emit_vfp_vectors=false`.*
 
 ## Verification & CI
 

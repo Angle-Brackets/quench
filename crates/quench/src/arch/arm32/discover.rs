@@ -989,3 +989,840 @@ fn cut_pieces(spans: &[(u32, u32)]) -> Vec<(u32, u32)> {
     }
     pieces
 }
+
+const LAZY_CHUNK_SIZE: usize = 4096;
+const LAZY_MAX_CHUNKS: usize = 64;
+const MAX_BRANCH_DIST: u32 = 0x1_0000;
+
+/// Output of [`explore_single`]: a materialized segment covering the discovered
+/// function, the function's instruction/label metadata, and coalesced code spans.
+#[derive(Debug, Clone)]
+pub struct SingleExploreResult {
+    pub segment: Segment,
+    pub func: Function,
+    pub spans: Vec<(u32, u32)>,
+    pub has_unmapped_gaps: bool,
+}
+
+struct CacheChunk {
+    base: u32,
+    data: Box<[u8; LAZY_CHUNK_SIZE]>,
+    len: usize,
+}
+
+struct LazyMemView<'a> {
+    read: &'a mut dyn FnMut(u32, &mut [u8]) -> usize,
+    chunks: Vec<CacheChunk>,
+}
+
+impl<'a> LazyMemView<'a> {
+    fn new(read: &'a mut dyn FnMut(u32, &mut [u8]) -> usize) -> Self {
+        Self { read, chunks: Vec::new() }
+    }
+
+    fn lookup_cached(&self, addr: u32) -> Option<(usize, usize)> {
+        for (idx, chunk) in self.chunks.iter().enumerate().rev() {
+            if let Some(off) = addr.checked_sub(chunk.base) {
+                let off = off as usize;
+                if off < chunk.len {
+                    return Some((idx, off));
+                }
+            }
+        }
+        None
+    }
+
+    fn insert_chunk(&mut self, base: u32, data: Box<[u8; LAZY_CHUNK_SIZE]>, len: usize) -> usize {
+        if self.chunks.len() >= LAZY_MAX_CHUNKS {
+            self.chunks.remove(0);
+        }
+        self.chunks.push(CacheChunk { base, data, len });
+        self.chunks.len() - 1
+    }
+
+    fn fetch_chunk(&mut self, addr: u32) -> Option<usize> {
+        let page_base = addr & !(LAZY_CHUNK_SIZE as u32 - 1);
+        let page_max = ((u32::MAX as u64 - page_base as u64) + 1)
+            .min(LAZY_CHUNK_SIZE as u64) as usize;
+        let mut data = Box::new([0u8; LAZY_CHUNK_SIZE]);
+        let page_n = (self.read)(page_base, &mut data[..page_max]).min(page_max);
+        let page_off = (addr - page_base) as usize;
+        if page_n > page_off {
+            return Some(self.insert_chunk(page_base, data, page_n));
+        }
+        // Fallback for unaligned reader bases (e.g. `StaticSlice { base: 0x0010_0100, .. }`)
+        // or partial pages that end before `addr`.
+        let direct_max = ((u32::MAX as u64 - addr as u64) + 1)
+            .min(LAZY_CHUNK_SIZE as u64) as usize;
+        let n = (self.read)(addr, &mut data[..direct_max]).min(direct_max);
+        if n > 0 {
+            Some(self.insert_chunk(addr, data, n))
+        } else {
+            None
+        }
+    }
+
+    fn read_bytes(&mut self, addr: u32, dst: &mut [u8]) -> usize {
+        let mut copied = 0usize;
+        while copied < dst.len() {
+            let Some(cur) = u32::try_from(copied).ok().and_then(|c| addr.checked_add(c)) else {
+                break;
+            };
+            let (idx, off) = match self.lookup_cached(cur) {
+                Some(hit) => hit,
+                None => match self.fetch_chunk(cur) {
+                    Some(idx) => {
+                        let chunk = &self.chunks[idx];
+                        (idx, (cur - chunk.base) as usize)
+                    }
+                    None => break,
+                },
+            };
+            let chunk = &self.chunks[idx];
+            let avail = chunk.len - off;
+            let take = (dst.len() - copied).min(avail);
+            dst[copied..copied + take].copy_from_slice(&chunk.data[off..off + take]);
+            copied += take;
+        }
+        copied
+    }
+
+    fn read16(&mut self, addr: u32) -> Option<u16> {
+        let mut buf = [0u8; 2];
+        (self.read_bytes(addr, &mut buf) == 2).then(|| u16::from_le_bytes(buf))
+    }
+
+    fn read32(&mut self, addr: u32) -> Option<u32> {
+        let mut buf = [0u8; 4];
+        (self.read_bytes(addr, &mut buf) == 4).then(|| u32::from_le_bytes(buf))
+    }
+
+    fn decode_at(&mut self, addr: u32, mode: Mode) -> Option<(Instruction, u32)> {
+        match mode {
+            Mode::Arm => {
+                let word = self.read32(addr)?;
+                Some((decode_arm(word, addr), 4))
+            }
+            Mode::Thumb => {
+                let halfword = self.read16(addr)?;
+                let next = if (halfword >> 11) == 0b11110 {
+                    addr.checked_add(2).and_then(|next_addr| self.read16(next_addr))
+                } else {
+                    None
+                };
+                Some(decode_thumb(halfword, next, addr))
+            }
+        }
+    }
+}
+
+#[inline]
+fn within_bounds(addr: u32, size: u32, min_addr: u32, max_end: u64, max_span: u32) -> bool {
+    let end = addr as u64 + size as u64;
+    if end > u32::MAX as u64 + 1 {
+        return false;
+    }
+    let new_min = min_addr.min(addr) as u64;
+    let new_max = max_end.max(end);
+    new_max - new_min <= max_span as u64
+}
+
+#[inline]
+fn in_code_ranges(addr: u32, size: u32, code_ranges: &[(u32, u32)]) -> bool {
+    if code_ranges.is_empty() {
+        return true;
+    }
+    let end = addr as u64 + size as u64;
+    code_ranges
+        .iter()
+        .any(|&(s, e)| s < e && addr >= s && end <= e as u64)
+}
+
+#[inline]
+fn is_aligned(addr: u32, mode: Mode) -> bool {
+    match mode {
+        Mode::Arm => (addr & 3) == 0,
+        Mode::Thumb => (addr & 1) == 0,
+    }
+}
+
+#[inline]
+fn mark_literal(literals: &mut BTreeSet<u32>, addr: u32, size: u32) {
+    let count = size.min(8);
+    for i in 0..count {
+        if let Some(byte_addr) = addr.checked_add(i) {
+            literals.insert(byte_addr);
+        }
+    }
+}
+
+#[inline]
+fn range_overlaps_set(set: &BTreeSet<u32>, addr: u32, size: u32) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let end = addr.saturating_add(size - 1);
+    set.range(addr..=end).next().is_some()
+}
+
+/// Performs bounded intra-function CFG discovery for a single guest entry point,
+/// reading guest memory lazily via `read_bytes`.
+pub fn explore_single(
+    entry: u32,
+    mode: Mode,
+    max_insns: usize,
+    max_span: u32,
+    code_ranges: &[(u32, u32)],
+    read_bytes: &mut dyn FnMut(u32, &mut [u8]) -> usize,
+) -> Option<SingleExploreResult> {
+    if !is_aligned(entry, mode) {
+        return None;
+    }
+    let min_insn_size = if mode == Mode::Arm { 4 } else { 2 };
+    if !in_code_ranges(entry, min_insn_size, code_ranges) {
+        return None;
+    }
+    let mut view = LazyMemView::new(read_bytes);
+    let (first_insn, first_size) = view.decode_at(entry, mode)?;
+    if first_insn.flow == Flow::Undefined || !in_code_ranges(entry, first_size, code_ranges) {
+        return None;
+    }
+
+    let max_insns = max_insns.max(1);
+    let mut min_addr = entry;
+    let mut max_end = entry as u64 + first_size as u64;
+
+    let mut seen = BTreeSet::new();
+    let mut queued = BTreeSet::new();
+    let mut literals = BTreeSet::new();
+    let mut code_sizes: Vec<(u32, u32)> = Vec::new();
+    let mut labels_raw: Vec<u32> = Vec::new();
+    let mut worklist: Vec<u32> = vec![entry];
+    queued.insert(entry);
+    let mut first = Some((first_insn, first_size));
+
+    while let Some(start) = worklist.pop() {
+        if code_sizes.len() >= max_insns {
+            break;
+        }
+        labels_raw.push(start);
+        let mut addr = start;
+        while code_sizes.len() < max_insns {
+            if !is_aligned(addr, mode) || seen.contains(&addr) || literals.contains(&addr) {
+                break;
+            }
+            let (insn, size) = match first.take() {
+                Some(pair) => pair,
+                None => match view.decode_at(addr, mode) {
+                    Some(pair) => pair,
+                    None => break,
+                },
+            };
+            if insn.flow == Flow::Undefined {
+                break;
+            }
+            if range_overlaps_set(&literals, addr, size) {
+                break;
+            }
+            if !code_sizes.is_empty()
+                && (!within_bounds(addr, size, min_addr, max_end, max_span)
+                    || !in_code_ranges(addr, size, code_ranges))
+            {
+                break;
+            }
+            seen.insert(addr);
+            min_addr = min_addr.min(addr);
+            max_end = max_end.max(addr as u64 + size as u64);
+            code_sizes.push((addr, size));
+
+            let conditional = insn.is_conditional();
+            let returns = matches!(
+                insn.flow,
+                Flow::Branch { link: true, .. }
+                    | Flow::CallOtherMode { .. }
+                    | Flow::BranchRegister { link: true, .. }
+                    | Flow::Svc
+            );
+            if returns {
+                if let Some(next) = addr.checked_add(size) {
+                    labels_raw.push(next);
+                }
+            }
+
+            match insn.flow {
+                Flow::Branch { link: true, .. }
+                | Flow::CallOtherMode { .. }
+                | Flow::BranchRegister { link: true, .. }
+                | Flow::Svc => {}
+                Flow::Branch { target, link: false } => {
+                    if is_aligned(target, mode)
+                        && target.abs_diff(addr) <= MAX_BRANCH_DIST
+                        && within_bounds(target, min_insn_size, min_addr, max_end, max_span)
+                        && in_code_ranges(target, min_insn_size, code_ranges)
+                    {
+                        labels_raw.push(target);
+                        if queued.insert(target) {
+                            worklist.push(target);
+                        }
+                    }
+                    if !conditional {
+                        break;
+                    }
+                }
+                Flow::BranchRegister { link: false, .. } | Flow::IndirectJump | Flow::Return => {
+                    if !conditional {
+                        break;
+                    }
+                }
+                Flow::JumpTable => {
+                    let mut slot = addr.checked_add(4);
+                    while let Some(slot_addr) = slot {
+                        if code_sizes.len().saturating_add(worklist.len()) >= max_insns {
+                            break;
+                        }
+                        if !within_bounds(slot_addr, 4, min_addr, max_end, max_span)
+                            || !in_code_ranges(slot_addr, 4, code_ranges)
+                        {
+                            break;
+                        }
+                        let Some(word) = view.read32(slot_addr) else { break };
+                        match decode_arm(word, slot_addr) {
+                            Instruction { condition: ALWAYS, flow: Flow::Branch { link: false, .. } } => {
+                                labels_raw.push(slot_addr);
+                                if queued.insert(slot_addr) {
+                                    worklist.push(slot_addr);
+                                }
+                                slot = slot_addr.checked_add(4);
+                            }
+                            _ => break,
+                        }
+                    }
+                    break;
+                }
+                Flow::AddressTable { index } => {
+                    let entries = addr
+                        .checked_sub(4)
+                        .and_then(|prev| view.read32(prev))
+                        .and_then(compare_immediate)
+                        .filter(|&(reg, _)| reg == index)
+                        .map(|(_, limit)| (limit as usize).saturating_add(1));
+                    if let Some(table) = addr.checked_add(8) {
+                        let limit = entries.unwrap_or(256).min(max_insns.max(256));
+                        for i in 0..limit {
+                            if code_sizes.len().saturating_add(worklist.len()) >= max_insns {
+                                break;
+                            }
+                            let Some(slot) = u32::try_from(i)
+                                .ok()
+                                .and_then(|n| n.checked_mul(4))
+                                .and_then(|off| table.checked_add(off))
+                            else {
+                                break;
+                            };
+                            if !within_bounds(slot, 4, min_addr, max_end, max_span)
+                                || !in_code_ranges(slot, 4, code_ranges)
+                                || range_overlaps_set(&seen, slot, 4)
+                            {
+                                break;
+                            }
+                            let Some(target) = view.read32(slot) else { break };
+                            if (target & 3) != 0 {
+                                break;
+                            }
+                            if target.abs_diff(addr) > MAX_BRANCH_DIST
+                                || !within_bounds(target, 4, min_addr, max_end, max_span)
+                                || !in_code_ranges(target, 4, code_ranges)
+                            {
+                                break;
+                            }
+                            mark_literal(&mut literals, slot, 4);
+                            labels_raw.push(target);
+                            if queued.insert(target) {
+                                worklist.push(target);
+                            }
+                        }
+                    }
+                    if !conditional {
+                        break;
+                    }
+                }
+                Flow::LoadPcLiteral { literal } => {
+                    if !range_overlaps_set(&seen, literal, 4) {
+                        mark_literal(&mut literals, literal, 4);
+                    }
+                    if !conditional {
+                        break;
+                    }
+                }
+                Flow::LiteralLoad { literal, size } => {
+                    if !range_overlaps_set(&seen, literal, size) {
+                        mark_literal(&mut literals, literal, size);
+                    }
+                }
+                Flow::Undefined => break,
+                Flow::Other => {}
+            }
+
+            let Some(next) = addr.checked_add(size) else { break };
+            addr = next;
+        }
+    }
+
+    code_sizes.sort_unstable_by_key(|&(addr, _)| addr);
+    code_sizes.dedup_by_key(|entry| entry.0);
+    let code: Vec<u32> = code_sizes.iter().map(|&(addr, _)| addr).collect();
+
+    let mut labels = BTreeSet::new();
+    if !code.is_empty() && !labels_raw.is_empty() {
+        labels_raw.sort_unstable();
+        labels_raw.dedup();
+        let mut ci = 0usize;
+        for &label in &labels_raw {
+            if ci >= code.len() {
+                break;
+            }
+            if code[ci] == label {
+                labels.insert(label);
+                ci += 1;
+            } else {
+                match code[ci..].binary_search(&label) {
+                    Ok(rel) => {
+                        labels.insert(label);
+                        ci += rel + 1;
+                    }
+                    Err(rel) => {
+                        ci += rel;
+                    }
+                }
+            }
+        }
+    }
+    debug_assert!(labels.contains(&entry));
+
+    let seg_len = (max_end - min_addr as u64) as usize;
+    let mut bytes = vec![0u8; seg_len];
+    let mut has_unmapped_gaps = false;
+    let mut cs_idx = 0usize;
+    let mut off = 0usize;
+    while off < seg_len {
+        let cur = min_addr + off as u32;
+        let n = view.read_bytes(cur, &mut bytes[off..]);
+        if n > 0 {
+            off += n;
+            continue;
+        }
+        has_unmapped_gaps = true;
+        while cs_idx < code_sizes.len() && code_sizes[cs_idx].0 <= cur {
+            cs_idx += 1;
+        }
+        let next_insn = code_sizes
+            .get(cs_idx)
+            .map(|&(a, _)| a as u64)
+            .unwrap_or(max_end);
+        let next_lit = cur
+            .checked_add(1)
+            .and_then(|start| literals.range(start..).next().copied())
+            .map(|a| a as u64)
+            .unwrap_or(max_end);
+        let next_target = next_insn.min(next_lit).min(max_end);
+        debug_assert!(next_target > cur as u64);
+        off = (next_target - min_addr as u64) as usize;
+    }
+
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for &(addr, size) in &code_sizes {
+        let end = addr.saturating_add(size);
+        if addr >= end {
+            continue;
+        }
+        if let Some(last) = spans.last_mut() {
+            if addr <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        spans.push((addr, end));
+    }
+
+    Some(SingleExploreResult {
+        segment: Segment { base: min_addr, bytes },
+        func: Function { source: Source::Hint, mode, instructions: code, labels },
+        spans,
+        has_unmapped_gaps,
+    })
+}
+
+#[cfg(test)]
+mod single_explore_tests {
+    use super::*;
+
+    fn slice_reader<'a>(base: u32, data: &'a [u8]) -> impl FnMut(u32, &mut [u8]) -> usize + 'a {
+        move |addr: u32, dst: &mut [u8]| {
+            let Some(off) = addr.checked_sub(base).map(|o| o as usize) else {
+                return 0;
+            };
+            if off >= data.len() {
+                return 0;
+            }
+            let n = (data.len() - off).min(dst.len());
+            dst[..n].copy_from_slice(&data[off..off + n]);
+            n
+        }
+    }
+
+    fn arm_words(words: &[u32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn thumb_hws(hws: &[u16]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(hws.len() * 2);
+        for &h in hws {
+            bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn encode_arm_branch(cond: u32, link: bool, from: u32, to: u32) -> u32 {
+        let delta = to.wrapping_sub(from.wrapping_add(8)) as i32;
+        let imm24 = ((delta >> 2) as u32) & 0x00FF_FFFF;
+        (cond << 28) | 0x0A00_0000 | if link { 1 << 24 } else { 0 } | imm24
+    }
+
+    fn encode_thumb_bl(from: u32, to: u32) -> (u16, u16) {
+        let delta = to.wrapping_sub(from.wrapping_add(4)) as i32;
+        let high = ((delta >> 12) as u16) & 0x07FF;
+        let low = ((delta >> 1) as u16) & 0x07FF;
+        (0xF000 | high, 0xF800 | low)
+    }
+
+    #[test]
+    fn arm_conditional_branch_and_loop() {
+        let base = 0x0010_0000u32;
+        let words = [
+            0xE3A0_0000,                                // 0x100000: mov r0, #0
+            0xE280_0001,                                // 0x100004: loop: add r0, r0, #1
+            0xE350_0004,                                // 0x100008: cmp r0, #4
+            encode_arm_branch(0x1, false, base + 0x0C, base + 0x04), // 0x10000C: bne loop
+            encode_arm_branch(0x0, false, base + 0x10, base + 0x18), // 0x100010: beq done
+            0xE3A0_1001,                                // 0x100014: mov r1, #1
+            0xE12F_FF1E,                                // 0x100018: done: bx lr
+        ];
+        let mem = arm_words(&words);
+        let mut read = slice_reader(base, &mem);
+        let res = explore_single(base, Mode::Arm, 64, 0x1000, &[], &mut read).unwrap();
+
+        assert_eq!(res.func.source, Source::Hint);
+        assert_eq!(res.func.mode, Mode::Arm);
+        assert_eq!(
+            res.func.instructions,
+            vec![
+                base,
+                base + 0x04,
+                base + 0x08,
+                base + 0x0C,
+                base + 0x10,
+                base + 0x14,
+                base + 0x18,
+            ]
+        );
+        assert!(res.func.labels.contains(&base));
+        assert!(res.func.labels.contains(&(base + 0x04)));
+        assert!(res.func.labels.contains(&(base + 0x18)));
+        assert_eq!(res.spans, vec![(base, base + 0x1C)]);
+        assert_eq!(res.segment.base, base);
+        assert_eq!(res.segment.bytes, mem);
+    }
+
+    #[test]
+    fn thumb_bl_keeps_return_label_and_skips_callee() {
+        let base = 0x0020_0000u32;
+        let callee = base + 0x20;
+        let (bl_hi, bl_lo) = encode_thumb_bl(base + 0x02, callee);
+        let mut mem = thumb_hws(&[
+            0x2001, // 0x200000: mov r0, #1
+            bl_hi,  // 0x200002: bl callee (4-byte)
+            bl_lo,
+            0x4770, // 0x200006: bx lr
+        ]);
+        mem.resize(0x20, 0);
+        mem.extend_from_slice(&thumb_hws(&[
+            0x2002, // 0x200020: callee: mov r0, #2
+            0x4770, // 0x200022: bx lr
+        ]));
+
+        let mut read = slice_reader(base, &mem);
+        let res = explore_single(base, Mode::Thumb, 64, 0x1000, &[], &mut read).unwrap();
+
+        assert_eq!(res.func.mode, Mode::Thumb);
+        assert_eq!(res.func.instructions, vec![base, base + 0x02, base + 0x06]);
+        assert!(!res.func.instructions.contains(&callee));
+        assert!(res.func.labels.contains(&base));
+        assert!(res.func.labels.contains(&(base + 0x06)));
+        assert_eq!(res.spans, vec![(base, base + 0x08)]);
+        assert_eq!(res.segment.base, base);
+        assert_eq!(res.segment.bytes.len(), 8);
+    }
+
+    #[test]
+    fn arm_jump_table_follows_contiguous_branches() {
+        let base = 0x0030_0000u32;
+        let words = [
+            0xE08F_F100,                                              // 0x00: add pc, pc, r0, lsl #2
+            encode_arm_branch(ALWAYS, false, base + 0x04, base + 0x0C), // 0x04: b case0
+            encode_arm_branch(ALWAYS, false, base + 0x08, base + 0x14), // 0x08: b case1
+            0xE3A0_0001,                                              // 0x0C: case0: mov r0, #1
+            0xE12F_FF1E,                                              // 0x10: bx lr
+            0xE3A0_0002,                                              // 0x14: case1: mov r0, #2
+            0xE12F_FF1E,                                              // 0x18: bx lr
+        ];
+        let mem = arm_words(&words);
+        let mut read = slice_reader(base, &mem);
+        let res = explore_single(base, Mode::Arm, 64, 0x1000, &[], &mut read).unwrap();
+
+        assert_eq!(
+            res.func.instructions,
+            vec![
+                base,
+                base + 0x04,
+                base + 0x08,
+                base + 0x0C,
+                base + 0x10,
+                base + 0x14,
+                base + 0x18,
+            ]
+        );
+        assert!(res.func.labels.contains(&(base + 0x04)));
+        assert!(res.func.labels.contains(&(base + 0x08)));
+        assert!(res.func.labels.contains(&(base + 0x0C)));
+        assert!(res.func.labels.contains(&(base + 0x14)));
+        assert_eq!(res.spans, vec![(base, base + 0x1C)]);
+    }
+
+    #[test]
+    fn arm_address_table_marks_slots_and_follows_targets() {
+        let base = 0x0040_0000u32;
+        let case0 = base + 0x14;
+        let case1 = base + 0x1C;
+        let words = [
+            0xE350_0001, // 0x00: cmp r0, #1 (2 entries)
+            0xE79F_F100, // 0x04: ldr pc, [pc, r0, lsl #2] (table at 0x0C)
+            0xE12F_FF1E, // 0x08: bx lr (padding / unreachable)
+            case0,       // 0x0C: table[0]
+            case1,       // 0x10: table[1]
+            0xE3A0_000A, // 0x14: case0: mov r0, #10
+            0xE12F_FF1E, // 0x18: bx lr
+            0xE3A0_000B, // 0x1C: case1: mov r0, #11
+            0xE12F_FF1E, // 0x20: bx lr
+        ];
+        let mem = arm_words(&words);
+        let mut read = slice_reader(base, &mem);
+        let res = explore_single(base, Mode::Arm, 64, 0x1000, &[], &mut read).unwrap();
+
+        assert_eq!(
+            res.func.instructions,
+            vec![base, base + 0x04, case0, case0 + 4, case1, case1 + 4]
+        );
+        assert!(res.func.labels.contains(&case0));
+        assert!(res.func.labels.contains(&case1));
+        assert!(!res.func.instructions.contains(&(base + 0x0C)));
+        assert!(!res.func.instructions.contains(&(base + 0x10)));
+        assert_eq!(res.spans, vec![(base, base + 0x08), (case0, base + 0x24)]);
+    }
+
+    #[test]
+    fn enforces_max_insns_cap() {
+        let base = 0x0050_0000u32;
+        let words = [0xE3A0_0000u32; 16];
+        let mem = arm_words(&words);
+        let mut read = slice_reader(base, &mem);
+        let res = explore_single(base, Mode::Arm, 5, 0x1000, &[], &mut read).unwrap();
+
+        assert_eq!(res.func.instructions.len(), 5);
+        assert_eq!(res.spans, vec![(base, base + 20)]);
+    }
+
+    #[test]
+    fn enforces_max_span_rejecting_far_branch() {
+        let base = 0x0060_0000u32;
+        let far = base + 0x100;
+        let mut mem = arm_words(&[
+            encode_arm_branch(0x0, false, base, far), // beq far (outside max_span = 0x20)
+            0xE12F_FF1E,                              // bx lr
+        ]);
+        mem.resize(0x104, 0);
+        mem[0x100..0x104].copy_from_slice(&0xE12F_FF1Eu32.to_le_bytes());
+
+        let mut read = slice_reader(base, &mem);
+        let res = explore_single(base, Mode::Arm, 64, 0x20, &[], &mut read).unwrap();
+
+        assert_eq!(res.func.instructions, vec![base, base + 4]);
+        assert!(!res.func.labels.contains(&far));
+        assert_eq!(res.spans, vec![(base, base + 8)]);
+    }
+
+    #[test]
+    fn unmapped_entry_returns_none() {
+        let mut read = |_addr: u32, _dst: &mut [u8]| 0;
+        assert!(explore_single(0x0070_0000, Mode::Arm, 64, 0x1000, &[], &mut read).is_none());
+        assert!(explore_single(0x0070_0000, Mode::Thumb, 64, 0x1000, &[], &mut read).is_none());
+    }
+
+    #[test]
+    fn leading_udf_returns_none() {
+        let base = 0x0080_0000u32;
+        let mem = thumb_hws(&[0xDE00, 0x4770]);
+        let mut read = slice_reader(base, &mem);
+        assert!(explore_single(base, Mode::Thumb, 64, 0x1000, &[], &mut read).is_none());
+    }
+
+    #[test]
+    fn unaligned_entry_returns_none() {
+        let base = 0x0090_0000u32;
+        let mem = arm_words(&[0xE12F_FF1E, 0xE12F_FF1E]);
+        let mut read = slice_reader(base, &mem);
+        assert!(explore_single(base + 1, Mode::Arm, 64, 0x1000, &[], &mut read).is_none());
+        assert!(explore_single(base + 2, Mode::Arm, 64, 0x1000, &[], &mut read).is_none());
+        assert!(explore_single(base + 1, Mode::Thumb, 64, 0x1000, &[], &mut read).is_none());
+    }
+
+    #[test]
+    fn unaligned_static_slice_base_reads_cleanly() {
+        let base = 0x0010_0100u32;
+        let words = [0xE3A0_002Au32, 0xE12F_FF1E];
+        let mem = arm_words(&words);
+        let mut read = slice_reader(base, &mem);
+        let res = explore_single(base, Mode::Arm, 64, 0x1000, &[], &mut read).unwrap();
+
+        assert_eq!(res.func.instructions, vec![base, base + 4]);
+        assert_eq!(res.segment.base, base);
+        assert_eq!(res.segment.bytes, mem);
+        assert_eq!(res.spans, vec![(base, base + 8)]);
+    }
+
+    #[test]
+    fn end_of_address_space_arm_and_thumb_do_not_wrap() {
+        let arm_addr = u32::MAX - 3; // 0xFFFF_FFFC
+        let arm_mem = arm_words(&[0xE12F_FF1E]);
+        let mut arm_read = slice_reader(arm_addr, &arm_mem);
+        let arm_res = explore_single(arm_addr, Mode::Arm, 64, 0x1000, &[], &mut arm_read).unwrap();
+        assert_eq!(arm_res.func.instructions, vec![arm_addr]);
+        assert!(arm_res.func.labels.contains(&arm_addr));
+        assert_eq!(arm_res.segment.base, arm_addr);
+        assert_eq!(arm_res.segment.bytes, arm_mem);
+        assert_eq!(arm_res.spans, vec![(arm_addr, u32::MAX)]);
+
+        let thumb_addr = u32::MAX - 1; // 0xFFFF_FFFE
+        let thumb_mem = thumb_hws(&[0x4770]);
+        let mut thumb_read = slice_reader(thumb_addr, &thumb_mem);
+        let thumb_res =
+            explore_single(thumb_addr, Mode::Thumb, 64, 0x1000, &[], &mut thumb_read).unwrap();
+        assert_eq!(thumb_res.func.instructions, vec![thumb_addr]);
+        assert!(thumb_res.func.labels.contains(&thumb_addr));
+        assert_eq!(thumb_res.segment.base, thumb_addr);
+        assert_eq!(thumb_res.segment.bytes, thumb_mem);
+        assert_eq!(thumb_res.spans, vec![(thumb_addr, u32::MAX)]);
+    }
+
+    #[test]
+    fn code_ranges_block_entry_fallthrough_and_branch_escape() {
+        let base = 0x00A0_0000u32;
+        let out_branch = base + 0x10;
+        let mem = arm_words(&[
+            encode_arm_branch(0x0, false, base, out_branch), // 0x00: beq out_branch (blocked)
+            0xE3A0_0001,                                     // 0x04: mov r0, #1 (last in range)
+            0xE3A0_0002,                                     // 0x08: mov r0, #2 (outside range)
+            0xE12F_FF1E,                                     // 0x0C: bx lr
+            0xE12F_FF1E,                                     // 0x10: out_branch: bx lr
+        ]);
+        let ranges = [(base, base + 0x08)];
+        let mut read = slice_reader(base, &mem);
+        assert!(explore_single(out_branch, Mode::Arm, 64, 0x1000, &ranges, &mut read).is_none());
+        let res = explore_single(base, Mode::Arm, 64, 0x1000, &ranges, &mut read).unwrap();
+        assert_eq!(res.func.instructions, vec![base, base + 0x04]);
+        assert!(!res.func.labels.contains(&out_branch));
+        assert!(!res.has_unmapped_gaps);
+        assert_eq!(res.spans, vec![(base, base + 0x08)]);
+    }
+
+    #[test]
+    fn unmapped_gap_skips_with_minimal_reads_and_sets_flag() {
+        let base = 0x00B0_0000u32;
+        let far = base + 0x1_0000; // 64 KiB gap
+        let page0 = arm_words(&[encode_arm_branch(ALWAYS, false, base, far)]);
+        let page1 = arm_words(&[0xE3A0_002A, 0xE12F_FF1E]);
+        let mut calls = 0usize;
+        let mut read = |addr: u32, dst: &mut [u8]| {
+            calls += 1;
+            let (seg_base, seg) = if addr >= base && addr < base + page0.len() as u32 {
+                (base, &page0[..])
+            } else if addr >= far && addr < far + page1.len() as u32 {
+                (far, &page1[..])
+            } else {
+                return 0;
+            };
+            let off = (addr - seg_base) as usize;
+            let n = (seg.len() - off).min(dst.len());
+            dst[..n].copy_from_slice(&seg[off..off + n]);
+            n
+        };
+        let res = explore_single(base, Mode::Arm, 64, 0x2_0000, &[], &mut read).unwrap();
+        assert!(res.has_unmapped_gaps);
+        assert_eq!(res.func.instructions, vec![base, far, far + 4]);
+        assert_eq!(&res.segment.bytes[..4], &page0[..]);
+        assert_eq!(&res.segment.bytes[0x1_0000..0x1_0008], &page1[..]);
+        assert!(calls < 100, "expected minimal read_bytes calls across 64 KiB gap, got {calls}");
+    }
+
+    #[test]
+    fn address_table_enforces_worklist_cap_and_dedups_targets() {
+        let base = 0x00C0_0000u32;
+        let shared_target = base + 0x24;
+        let other_target = base + 0x28;
+        let capped_target = base + 0x2C;
+        let words = [
+            0xE350_0005,   // 0x00: cmp r0, #5 (6 entries)
+            0xE79F_F100,   // 0x04: ldr pc, [pc, r0, lsl #2] (table at 0x0C)
+            0xE12F_FF1E,   // 0x08: bx lr
+            shared_target, // 0x0C: table[0]
+            shared_target, // 0x10: table[1] (duplicate)
+            shared_target, // 0x14: table[2] (duplicate)
+            shared_target, // 0x18: table[3] (duplicate)
+            other_target,  // 0x1C: table[4] (distinct)
+            capped_target, // 0x20: table[5] (blocked by max_insns cap)
+            0xE12F_FF1E,   // 0x24: shared_target: bx lr
+            0xE12F_FF1E,   // 0x28: other_target: bx lr
+            0xE12F_FF1E,   // 0x2C: capped_target: bx lr
+        ];
+        let mem = arm_words(&words);
+        let mut read = slice_reader(base, &mem);
+        // With max_insns = 4: entry(0x00) + ldr pc(0x04) leaves room for 2 queued items;
+        // deduplicating shared_target lets other_target be queued while capping capped_target.
+        let res = explore_single(base, Mode::Arm, 4, 0x1000, &[], &mut read).unwrap();
+        assert_eq!(res.func.instructions, vec![base, base + 0x04, shared_target, other_target]);
+        assert!(!res.func.instructions.contains(&capped_target));
+    }
+
+    #[test]
+    fn literal_load_overlapping_decoded_code_does_not_block() {
+        let base = 0x00D0_0000u32;
+        let words = [
+            0xE3A0_0000,                                // 0x00: mov r0, #0 (also read as literal!)
+            0xE51F_100C,                                // 0x04: ldr r1, [pc, #-12] -> reads 0x00
+            0xE350_0000,                                // 0x08: cmp r0, #0
+            encode_arm_branch(0x1, false, base + 0x0C, base), // 0x0C: bne 0x00
+            0xE12F_FF1E,                                // 0x10: bx lr
+        ];
+        let mem = arm_words(&words);
+        let mut read = slice_reader(base, &mem);
+        let res = explore_single(base, Mode::Arm, 64, 0x1000, &[], &mut read).unwrap();
+        assert_eq!(
+            res.func.instructions,
+            vec![base, base + 0x04, base + 0x08, base + 0x0C, base + 0x10]
+        );
+        assert!(res.func.labels.contains(&base));
+    }
+}

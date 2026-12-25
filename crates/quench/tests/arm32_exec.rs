@@ -321,6 +321,7 @@ fn compile_loaded_with_opts(
         entries: image.entries.clone(),
         origins: image.origins.clone(),
         override_keys: image.override_keys.clone(),
+        fastmem_mask: image.fastmem_mask,
     };
     let loaded = bytes_for_load.into_loaded_exec().expect("into_loaded_exec failed");
     (image, loaded)

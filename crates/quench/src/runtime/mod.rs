@@ -10,6 +10,8 @@ use crate::arch::arm32::helpers::{
     do_interpret, lookup_body, media_parallel_helper, slow_read16, slow_read32, slow_read8,
     slow_write16, slow_write32, slow_write8, vfp_to_int_helper, vfp_vector_helper,
 };
+#[cfg(not(target_os = "horizon"))]
+use crate::arch::arm32::{emit_a64, emit_x64};
 use crate::arch::GuestArch;
 use crate::backend::HostArch;
 use crate::binary::{CodeHash, OriginData, NO_ORIGIN};
@@ -18,6 +20,8 @@ use cache::MAX_ORIGIN_SPAN_BYTES;
 pub mod cache;
 pub mod exec_buf;
 pub mod fastmem;
+pub mod jit_slab;
+pub mod lazy;
 
 pub use cache::{
     CacheHeader, CompiledImage, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED,
@@ -27,6 +31,12 @@ pub use cache::{
 pub use exec_buf::ExecBuffer;
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 pub use fastmem::FastmemArena;
+pub use jit_slab::{JitSlab, DEFAULT_SLAB_BYTES, MAX_SLAB_BYTES};
+pub use lazy::{
+    CodeReader, LazyConfig, LazyStats, DEFAULT_MAX_INSNS_PER_FN, DEFAULT_MAX_SLABS,
+    DEFAULT_MAX_SPAN_BYTES, MAX_LAZY_SPAN_BYTES, MAX_TOTAL_SLAB_BYTES,
+};
+use lazy::{LazyLookup, LazyRuntime};
 
 /// Native Rust function override signature invoked from compiled machine code.
 #[cfg(target_arch = "x86_64")]
@@ -244,6 +254,7 @@ pub struct LoadedModule {
     guest_arch: GuestArch,
     host_arch: HostArch,
     flags: u16,
+    fastmem_mask: Option<u32>,
     pub program_id: u64,
     pub text_hash: u64,
     enter_offset: u32,
@@ -258,7 +269,8 @@ pub struct LoadedModule {
     override_keys: Vec<u32>,
     overrides: [usize; MAX_OVERRIDES],
     plugin_state: UnsafeCell<PluginState>,
-    in_enter: Cell<bool>,
+    enter_depth: Cell<u32>,
+    lazy: LazyRuntime,
 }
 
 // SAFETY: `LoadedModule` is accessed exclusively on the emulated CPU thread during `enter()`.
@@ -297,6 +309,7 @@ impl LoadedModule {
             guest_arch,
             host_arch,
             flags: 0,
+            fastmem_mask: None,
             program_id,
             text_hash,
             enter_offset,
@@ -309,7 +322,8 @@ impl LoadedModule {
             override_keys: Vec::new(),
             overrides: [0usize; MAX_OVERRIDES],
             plugin_state: UnsafeCell::new(PluginState::default()),
-            in_enter: Cell::new(false),
+            enter_depth: Cell::new(0),
+            lazy: LazyRuntime::default_opt_out(),
         }
     }
 
@@ -322,6 +336,98 @@ impl LoadedModule {
     #[inline]
     pub fn flags(&self) -> u16 {
         self.flags
+    }
+
+    /// Attaches the optional fastmem address mask used when compiling this module.
+    pub fn with_fastmem_mask(mut self, mask: Option<u32>) -> Self {
+        self.fastmem_mask = mask;
+        self
+    }
+
+    #[inline]
+    pub fn fastmem_mask(&self) -> Option<u32> {
+        self.fastmem_mask
+    }
+
+    /// Disables built-in lazy on-demand compilation fallback (BYOI opt-out).
+    pub fn without_lazy_fallback(self) -> Self {
+        self.lazy.set_enabled(false);
+        self
+    }
+
+    /// Dynamically enables or disables built-in lazy on-demand compilation fallback.
+    ///
+    /// Passing `false` blocks new compilations while leaving previously compiled
+    /// lazy entries reachable until invalidated.
+    pub fn set_lazy_enabled(&mut self, enabled: bool) {
+        self.lazy.set_enabled(enabled);
+        self.clear_icache();
+    }
+
+    /// Returns whether built-in lazy on-demand compilation fallback is enabled.
+    #[inline]
+    pub fn is_lazy_enabled(&self) -> bool {
+        self.lazy.is_enabled()
+    }
+
+    /// Replaces the default lazy configuration, validating it against this module's ABI flags.
+    pub fn with_lazy_config(mut self, config: LazyConfig) -> Result<Self, String> {
+        let lazy = LazyRuntime::from_config(self.flags, self.fastmem_mask, config)?;
+        self.lazy = lazy;
+        self.clear_icache();
+        Ok(self)
+    }
+
+    /// Creates a pure-lazy module containing only the ~2–4 KiB runtime `enter` stub
+    /// (zero upfront static AOT compilation).
+    #[cfg(not(target_os = "horizon"))]
+    pub fn empty_lazy(options: CompileOptions, config: LazyConfig) -> Result<Self, String> {
+        let native = HostArch::native()
+            .ok_or_else(|| "unsupported host architecture for native execution".to_owned())?;
+        if options.target != native {
+            return Err(format!(
+                "cannot create {} lazy module on {} host",
+                options.target, native
+            ));
+        }
+        let (code, enter_offset) = match options.target {
+            HostArch::X86_64 => {
+                let hdr = emit_x64::emit_stub_header(options);
+                (hdr.bytes, hdr.enter_offset)
+            }
+            HostArch::AArch64 => {
+                let hdr = emit_a64::emit_stub_header();
+                (hdr.bytes, hdr.enter_offset)
+            }
+        };
+        let exec = ExecBuffer::exec_copy(&code)?;
+        let fastmem_mask = match options.memory_mode {
+            MemoryMode::Fastmem { mask } => mask,
+            MemoryMode::PageTable => None,
+        };
+        Self::new(
+            GuestArch::Arm32,
+            options.target,
+            0,
+            0,
+            enter_offset,
+            exec,
+            Vec::new(),
+            OriginData::default(),
+        )
+        .with_flags(options.cache_flags())
+        .with_fastmem_mask(fastmem_mask)
+        .with_lazy_config(config)
+    }
+
+    /// Returns deduplicated `guest_pc | thumb` keys discovered lazily (for `.hints` export).
+    pub fn lazy_discovered_entries(&self) -> Vec<u32> {
+        self.lazy.discovered_entries()
+    }
+
+    /// Returns a snapshot of lazy compilation counters and slab usage.
+    pub fn lazy_stats(&self) -> LazyStats {
+        self.lazy.stats()
     }
 
     /// Attaches normalized override slot keys (`guest_pc | thumb`) for each slot index.
@@ -437,7 +543,7 @@ impl LoadedModule {
     }
 
     #[inline]
-    pub fn lookup_uncached(&self, key: u32) -> Option<*const u8> {
+    fn lookup_uncached_aot(&self, key: u32) -> Option<*const u8> {
         let idx = self.entries.binary_search_by_key(&key, |&(a, _)| a).ok()?;
         let owner = *self.origins.owners.get(idx)?;
         if owner != NO_ORIGIN && self.stale.get(owner as usize).copied().unwrap_or(0) != 0 {
@@ -451,20 +557,225 @@ impl LoadedModule {
     }
 
     #[inline]
+    pub(crate) fn lookup_or_compile(
+        &self,
+        key: u32,
+        ctx: Option<&Arm32Context>,
+    ) -> LazyLookup {
+        if let Some(rx) = self.lookup_uncached_aot(key) {
+            return LazyLookup::Hit {
+                rx,
+                reclaimed: false,
+            };
+        }
+        if let Some(rx) = self.lazy.lookup_existing(key) {
+            return LazyLookup::Hit {
+                rx,
+                reclaimed: false,
+            };
+        }
+        self.lazy.compile_on_miss(
+            self.host_arch,
+            self.flags,
+            self.fastmem_mask,
+            self.enter_depth.get() > 0,
+            key,
+            ctx,
+        )
+    }
+
+    /// Looks up `key` without reading or populating `icache`.
+    ///
+    /// `PageTable` modules require [`LoadedModule::lookup_with_ctx`] to compile
+    /// previously uncompiled targets.
+    #[inline]
+    pub fn lookup_uncached(&self, key: u32) -> Option<*const u8> {
+        match self.lookup_or_compile(key, None) {
+            LazyLookup::Hit { rx, reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                Some(rx)
+            }
+            LazyLookup::MissCacheable { reclaimed } | LazyLookup::MissTransient { reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
     pub fn lookup(&self, key: u32) -> Option<*const u8> {
         let slot = icache_slot(key);
         let entry = unsafe { *self.icache.add(slot) };
         if entry.key == key as u64 {
             return (entry.rx_body != 0).then_some(entry.rx_body as *const u8);
         }
-        let found = self.lookup_uncached(key);
-        unsafe {
-            *self.icache.add(slot) = ICacheSlot {
-                key: key as u64,
-                rx_body: found.map_or(0, |p| p as u64),
-            };
+        match self.lookup_or_compile(key, None) {
+            LazyLookup::Hit { rx, reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                unsafe {
+                    *self.icache.add(slot) = ICacheSlot {
+                        key: key as u64,
+                        rx_body: rx as u64,
+                    };
+                }
+                Some(rx)
+            }
+            LazyLookup::MissCacheable { reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                if !self.lazy.needs_ctx_to_compile(self.flags) {
+                    unsafe {
+                        *self.icache.add(slot) = ICacheSlot {
+                            key: key as u64,
+                            rx_body: 0,
+                        };
+                    }
+                }
+                None
+            }
+            LazyLookup::MissTransient { reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                None
+            }
         }
-        found
+    }
+
+    /// Looks up `key` (AOT -> `LazyTable` -> lazy compile if enabled), supplying `ctx`
+    /// so [`CodeReader::PageTable`] can read guest code pages before `enter()`.
+    #[inline]
+    pub fn lookup_with_ctx(&self, key: u32, ctx: &Arm32Context) -> Option<*const u8> {
+        let slot = icache_slot(key);
+        let entry = unsafe { *self.icache.add(slot) };
+        if entry.key == key as u64 {
+            return (entry.rx_body != 0).then_some(entry.rx_body as *const u8);
+        }
+        match self.lookup_or_compile(key, Some(ctx)) {
+            LazyLookup::Hit { rx, reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                unsafe {
+                    *self.icache.add(slot) = ICacheSlot {
+                        key: key as u64,
+                        rx_body: rx as u64,
+                    };
+                }
+                Some(rx)
+            }
+            LazyLookup::MissCacheable { reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                unsafe {
+                    *self.icache.add(slot) = ICacheSlot {
+                        key: key as u64,
+                        rx_body: 0,
+                    };
+                }
+                None
+            }
+            LazyLookup::MissTransient { reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                None
+            }
+        }
+    }
+
+    /// Looks up or lazily compiles `key` and enters compiled execution in one call.
+    /// Returns `false` (leaving `ctx` untouched) if `key` is unmapped or uncompilable.
+    ///
+    /// # Safety
+    /// Same requirements as [`LoadedModule::enter`].
+    pub unsafe fn enter_pc(&self, ctx: &mut Arm32Context, key: u32) -> bool {
+        let Some(rx) = self.lookup_with_ctx(key, ctx) else {
+            return false;
+        };
+        ctx.r[15] = key & !1;
+        ctx.thumb = (key & 1) as u8;
+        unsafe { self.enter(ctx, rx) };
+        true
+    }
+
+    /// Invalidates all lazy entries AND marks overlapping AOT functions stale for `[start, end)`,
+    /// clears `icache`, and reclaims any retired slabs (safe because `&mut self` proves `enter_depth == 0`).
+    ///
+    /// `[start, end)` is half-open over `u32`, so byte `0xFFFF_FFFF` cannot be included.
+    pub fn invalidate_code_range(&mut self, start: u32, end: u32) -> usize {
+        if start >= end {
+            return 0;
+        }
+        let mut invalidated = self.lazy.invalidate_range(start, end, true);
+        let pieces = &self.origins.pieces;
+        if !pieces.is_empty() && !self.origins.functions.is_empty() {
+            if self.stale.len() < self.origins.functions.len() {
+                self.stale.resize(self.origins.functions.len(), 0);
+            }
+            // Prefix-sum scan for piece overlap using half-open [start, end).
+            let mut changed_before = Vec::with_capacity(pieces.len() + 1);
+            changed_before.push(0u32);
+            for p in pieces {
+                let prev = changed_before.last().copied().unwrap_or(0);
+                let hit = (p.start < end && start < p.end) as u32;
+                changed_before.push(prev.saturating_add(hit));
+            }
+            let runs = &self.origins.runs;
+            let mut any_stale = self.any_stale;
+            for (i, func) in self.origins.functions.iter().enumerate() {
+                let f_runs = func
+                    .first
+                    .checked_add(func.count)
+                    .and_then(|r_end| runs.get(func.first as usize..r_end as usize));
+                let hit = match f_runs {
+                    Some(slice) => slice.iter().any(|r| {
+                        match (
+                            changed_before.get(r.first as usize),
+                            changed_before.get(r.end as usize),
+                        ) {
+                            (Some(&lo), Some(&hi)) => hi > lo,
+                            _ => false,
+                        }
+                    }),
+                    None => false,
+                };
+                if hit {
+                    if self.stale[i] == 0 {
+                        self.stale[i] = 1;
+                        invalidated += 1;
+                    }
+                    any_stale = true;
+                }
+            }
+            self.any_stale = any_stale;
+        }
+        self.clear_icache();
+        invalidated
+    }
+
+    /// Live-safe invalidation callable from inside an [`OverrideFn`] during `enter()`.
+    /// Drops overlapping lazy entries and clears `icache`, deferring slab unmapping until
+    /// `enter()` returns.
+    ///
+    /// `[start, end)` is half-open over `u32` (excluding byte `0xFFFF_FFFF`).
+    /// This only invalidates lazy entries and clears `icache`; AOT `stale`
+    /// invalidation requires [`LoadedModule::invalidate_code_range`] outside `enter()`.
+    pub fn invalidate_code_range_live(&self, start: u32, end: u32) -> usize {
+        if start >= end {
+            return 0;
+        }
+        let invalidated = self.lazy.invalidate_range(start, end, false);
+        self.clear_icache();
+        invalidated
     }
 
     pub fn has_code(&self, key: u32) -> bool {
@@ -562,15 +873,23 @@ impl LoadedModule {
     /// Must only be called on `aarch64` or `x86_64` with a valid [`Arm32Context`] and
     /// `target_body_rx` returned by `self.lookup(...)` from this same module.
     pub unsafe fn enter(&self, ctx: &mut Arm32Context, target_body_rx: *const u8) {
-        debug_assert!(!self.in_enter.get(), "re-entrant LoadedModule::enter");
-        struct EnterGuard<'a>(&'a Cell<bool>);
+        let prev_depth = self.enter_depth.get();
+        debug_assert_eq!(prev_depth, 0, "re-entrant LoadedModule::enter");
+        struct EnterGuard<'a>(&'a LoadedModule);
         impl Drop for EnterGuard<'_> {
             fn drop(&mut self) {
-                self.0.set(false);
+                let depth = self.0.enter_depth.get().saturating_sub(1);
+                self.0.enter_depth.set(depth);
+                if depth == 0 && self.0.lazy.gc_if_pending() {
+                    self.0.clear_icache();
+                }
             }
         }
-        self.in_enter.set(true);
-        let _enter_guard = EnterGuard(&self.in_enter);
+        let next_depth = prev_depth
+            .checked_add(1)
+            .expect("LoadedModule::enter depth overflow");
+        self.enter_depth.set(next_depth);
+        let _enter_guard = EnterGuard(self);
 
         let enter_ptr = unsafe { self.exec.rx_ptr().add(self.enter_offset as usize) };
         let icache_ptr = self.icache;
@@ -646,6 +965,7 @@ mod tests {
             guest_arch: GuestArch::Arm32,
             host_arch: host,
             flags: CACHE_FLAG_FASTMEM,
+            fastmem_mask: None,
             program_id: 0x0004_0000_0003_0100,
             text_hash: 0xD6E0_28C6_175A_2B07,
             enter_offset: 0x40,
@@ -766,6 +1086,7 @@ mod tests {
             guest_arch: GuestArch::Arm32,
             host_arch: host,
             flags: 0,
+            fastmem_mask: None,
             program_id: 1,
             text_hash: 2,
             enter_offset: 0,

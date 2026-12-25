@@ -52,6 +52,7 @@ pub struct CompiledImage {
     pub guest_arch: GuestArch,
     pub host_arch: HostArch,
     pub flags: u16,
+    pub fastmem_mask: Option<u32>,
     pub program_id: u64,
     pub text_hash: u64,
     pub enter_offset: u32,
@@ -364,6 +365,7 @@ impl CompiledImage {
             self.origins,
         )
         .with_flags(self.flags)
+        .with_fastmem_mask(self.fastmem_mask)
         .with_override_keys(self.override_keys))
     }
 

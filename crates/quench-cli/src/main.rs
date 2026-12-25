@@ -4,12 +4,14 @@
 //! Author: Soupa
 
 use std::fs::{self, File};
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 use std::hint::black_box;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_os = "horizon"))]
+use std::sync::Arc;
 use std::time::Instant;
 
 use quench::arch::arm32::discover;
@@ -19,42 +21,44 @@ use quench::{
     CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
     CACHE_FLAG_NO_VERIFY_RET,
 };
-#[cfg(unix)]
-use quench::{Arm32Context, Arm32Host, EXIT_NONE};
-#[cfg(all(unix, target_pointer_width = "64", not(target_os = "horizon")))]
-use quench::{FastmemArena, LoadedModule};
+#[cfg(not(target_os = "horizon"))]
+use quench::{Arm32Context, Arm32Host, CodeReader, LazyConfig, LoadedModule, EXIT_NONE};
+#[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+use quench::FastmemArena;
 
 const DEFAULT_BASE: u32 = 0x0010_0000;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const RAM_BASE: u32 = 0x0020_0000;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const RAM_SIZE: usize = 256 * 1024;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const MAT_ADDR: u32 = RAM_BASE + 0x1_0000;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const VEC_ADDR: u32 = RAM_BASE + 0x1_0040;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const ZERO_VEC_ADDR: u32 = VEC_ADDR + 16;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const STACK_TOP: u32 = RAM_BASE + 0x3_FFF0;
 
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const MEM_WORDS: usize = 16_384; // 64 KiB array
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const MEM_REPS: u32 = 200;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const ALU_ITERS: u32 = 100_000;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const ALU_SEED: u32 = 0x811C_9DC5;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const FIB_N: u32 = 28;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const MATVEC_REPS: u32 = 25_000;
 
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const BENCH_WARMUP: usize = 1;
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 const BENCH_RUNS: usize = 7;
+#[cfg(not(target_os = "horizon"))]
+const LAZY_BENCH_FUNCS: usize = 200;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -104,6 +108,7 @@ SUBCOMMANDS:
           --compare-cc           Compare compile time & kernel exec speed vs GCC/Clang
           --cc <gcc|clang>       Primary C compiler (default: auto-detect gcc then clang)
           --cc-funcs <N>         Function count for --compare-cc (default: 500)
+          --lazy                 Benchmark lazy on-demand compile latency & warm exec speed
 
     compile <input.bin> -o <out.qnc> [OPTIONS]
         Compile a raw ARM32 guest binary into a QUENCH01 cache file.
@@ -418,6 +423,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut compare_cc = false;
     let mut cc_override: Option<String> = None;
     let mut cc_funcs: usize = 500;
+    let mut lazy_bench = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -444,6 +450,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 threads = Some(n);
             }
             "--compare-cc" => compare_cc = true,
+            "--lazy" => lazy_bench = true,
             "--cc" => {
                 let c = next_arg(args, &mut i, a)?;
                 if c != "gcc" && c != "clang" {
@@ -521,6 +528,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     if compare_cc {
         println!();
         run_compare_cc(&targets, threads, cc_override.as_deref(), cc_funcs)?;
+    }
+
+    if lazy_bench {
+        println!();
+        run_lazy_bench(threads)?;
     }
 
     Ok(())
@@ -642,7 +654,7 @@ fn arm_str_imm(cond: u32, rd: u32, rn: u32, off: i32) -> u32 {
     (cond << 28) | 0x0500_0000 | (u << 23) | ((rn & 0xF) << 16) | ((rd & 0xF) << 12) | abs
 }
 
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 #[inline]
 fn arm_ldr_post_inc(cond: u32, rd: u32, rn: u32, inc: u32) -> u32 {
     debug_assert!(inc < 4096);
@@ -717,7 +729,7 @@ fn vfp_vsub_s(sd: u32, sn: u32, sm: u32) -> u32 {
     vfp_dp_s(0x0E30_0040, sd, sn, sm)
 }
 
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 #[inline]
 fn vfp_vmov_s(sd: u32, sm: u32) -> u32 {
     let vd = sd >> 1;
@@ -727,7 +739,7 @@ fn vfp_vmov_s(sd: u32, sm: u32) -> u32 {
     (COND_AL << 28) | 0x0EB0_0A40 | (d << 22) | (vd << 12) | (m << 5) | vm
 }
 
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 #[inline]
 fn vfp_vldmia_s(rn: u32, first_s: u32, count: u32) -> u32 {
     let vd = first_s >> 1;
@@ -858,6 +870,148 @@ impl CodeBuilder {
 // Synthetic multi-function ARM32 + Thumb-1 + VFPv2 corpus generator
 // ---------------------------------------------------------------------------
 
+fn emit_synthetic_function(
+    b: &mut CodeBuilder,
+    seeds: &mut Vec<(u32, SeedSource)>,
+    arm_fn_addrs: &mut Vec<u32>,
+    idx: u32,
+) {
+    b.align4();
+    let fn_addr = b.here();
+    let src = if idx == 0 {
+        SeedSource::Entry
+    } else {
+        SeedSource::Hint
+    };
+    match idx % 6 {
+        0 => {
+            // ARM32 ALU loop + literal pool
+            seeds.push((fn_addr, src));
+            arm_fn_addrs.push(fn_addr);
+            let lit_off_pos = b.bytes.len();
+            let lit_pc = b.here();
+            b.emit32(0); // patched below
+            b.emit32(arm_mov_imm(COND_AL, 2, (idx & 0xFF) | 1));
+            b.emit32(arm_mov_reg(COND_AL, 3, 0));
+            let loop_addr = b.here();
+            b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 3, 3, 3, 1, 7 + (idx % 9)));
+            b.emit32(arm_mul(COND_AL, 12, 3, 1));
+            b.emit32(arm_add_reg(COND_AL, 3, 12, 2));
+            b.emit32(arm_sub_imm(COND_AL, true, 2, 2, 1));
+            b.emit32(arm_branch(COND_NE, false, b.here(), loop_addr));
+            b.emit32(arm_mov_reg(COND_AL, 0, 3));
+            b.emit32(arm_bx(COND_AL, LR));
+            let lit_addr = b.here();
+            b.emit32(0x0100_0193u32.wrapping_add(idx.wrapping_mul(0x101)));
+            let ldr = arm_ldr_pc_lit(1, lit_pc, lit_addr);
+            b.bytes[lit_off_pos..lit_off_pos + 4].copy_from_slice(&ldr.to_le_bytes());
+        }
+        1 => {
+            // ARM32 conditional diamond + memory loads/stores + push/pop
+            seeds.push((fn_addr, src));
+            arm_fn_addrs.push(fn_addr);
+            b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << LR)));
+            b.emit32(arm_ldr_imm(COND_AL, 4, 0, 0));
+            b.emit32(arm_cmp_imm(COND_AL, 4, idx & 0x7F));
+            let beq_pos = b.bytes.len();
+            let beq_addr = b.here();
+            b.emit32(0); // patched
+            b.emit32(arm_ldr_imm(COND_AL, 5, 0, 4));
+            b.emit32(arm_add_reg(COND_AL, 4, 4, 5));
+            b.emit32(arm_str_imm(COND_AL, 4, 0, 8));
+            let b_end_pos = b.bytes.len();
+            let b_end_addr = b.here();
+            b.emit32(0);
+            let else_addr = b.here();
+            b.emit32(arm_sub_imm(COND_AL, false, 4, 4, (idx & 0x3F) + 1));
+            b.emit32(arm_eor_reg(COND_AL, 4, 4, 1));
+            b.emit32(arm_str_imm(COND_AL, 4, 0, 12));
+            let end_addr = b.here();
+            b.emit32(arm_mov_reg(COND_AL, 0, 4));
+            b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << PC)));
+            let beq = arm_branch(COND_EQ, false, beq_addr, else_addr);
+            let b_end = arm_branch(COND_AL, false, b_end_addr, end_addr);
+            b.bytes[beq_pos..beq_pos + 4].copy_from_slice(&beq.to_le_bytes());
+            b.bytes[b_end_pos..b_end_pos + 4].copy_from_slice(&b_end.to_le_bytes());
+        }
+        2 => {
+            // ARM32 direct BL caller (calls two recent ARM functions)
+            seeds.push((fn_addr, src));
+            arm_fn_addrs.push(fn_addr);
+            b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << LR)));
+            b.emit32(arm_mov_reg(COND_AL, 4, 0));
+            if arm_fn_addrs.len() >= 3 {
+                let t1 = arm_fn_addrs[arm_fn_addrs.len() - 2];
+                let t2 = arm_fn_addrs[arm_fn_addrs.len() - 3];
+                b.emit32(arm_branch(COND_AL, true, b.here(), t1));
+                b.emit32(arm_mov_reg(COND_AL, 5, 0));
+                b.emit32(arm_mov_reg(COND_AL, 0, 4));
+                b.emit32(arm_branch(COND_AL, true, b.here(), t2));
+                b.emit32(arm_eor_reg(COND_AL, 0, 0, 5));
+            } else {
+                b.emit32(arm_add_imm(COND_AL, false, 0, 4, 17));
+            }
+            b.emit32(arm_add_imm(COND_AL, false, 0, 0, idx & 0xFF));
+            b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << PC)));
+        }
+        3 => {
+            // ARM32 VFPv2 scalar ops
+            seeds.push((fn_addr, src));
+            arm_fn_addrs.push(fn_addr);
+            b.emit32(vfp_vldr_s(0, 0, 0));
+            b.emit32(vfp_vldr_s(1, 0, 4));
+            b.emit32(vfp_vldr_s(2, 0, 8));
+            b.emit32(vfp_vldr_s(3, 0, 12));
+            b.emit32(vfp_vmul_s(4, 0, 1));
+            b.emit32(vfp_vmla_s(4, 2, 3));
+            b.emit32(vfp_vadd_s(5, 4, 0));
+            b.emit32(vfp_vsub_s(6, 5, 1));
+            b.emit32(vfp_vstr_s(6, 0, 16));
+            b.emit32(vfp_vmov_r_s(0, 6));
+            b.emit32(arm_bx(COND_AL, LR));
+        }
+        4 => {
+            // Thumb-1 helper function (seed flagged with bit 0 = 1)
+            seeds.push((fn_addr | 1, src));
+            b.emit16(t_push_r4_lr());
+            b.emit16(t_movs_imm(4, ((idx & 0x1F) + 4) as u16));
+            b.emit16(t_movs_imm(1, (idx & 0x7F) as u16));
+            let loop_addr = b.here();
+            b.emit16(t_lsls_imm(2, 0, 3));
+            b.emit16(t_lsrs_imm(3, 0, 5));
+            b.emit16(t_eors(2, 3));
+            b.emit16(t_adds_reg(0, 0, 2));
+            b.emit16(t_eors(0, 1));
+            b.emit16(t_adds_imm(1, 7));
+            b.emit16(t_subs_imm(4, 1));
+            b.emit16(t_cmp_imm(4, 0));
+            b.emit16(t_bne(b.here(), loop_addr));
+            b.emit16(t_pop_r4_pc());
+            b.align4();
+        }
+        _ => {
+            // ARM32 stack-frame + conditional ALU + field updates
+            seeds.push((fn_addr, src));
+            arm_fn_addrs.push(fn_addr);
+            b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << LR)));
+            b.emit32(arm_sub_imm(COND_AL, false, SP, SP, 16));
+            b.emit32(arm_str_imm(COND_AL, 0, SP, 0));
+            b.emit32(arm_str_imm(COND_AL, 1, SP, 4));
+            b.emit32(arm_ldr_imm(COND_AL, 4, SP, 0));
+            b.emit32(arm_ldr_imm(COND_AL, 5, SP, 4));
+            b.emit32(arm_dp_reg(COND_AL, OP_ADD, false, 6, 4, 5, 0, 2));
+            b.emit32(arm_cmp_imm(COND_AL, 6, idx & 0xFF));
+            b.emit32(arm_add_imm(COND_GT, false, 6, 6, 13));
+            b.emit32(arm_sub_imm(COND_LE, false, 6, 6, 7));
+            b.emit32(arm_orr_reg(COND_AL, 7, 6, 4));
+            b.emit32(arm_str_imm(COND_AL, 7, SP, 8));
+            b.emit32(arm_ldr_imm(COND_AL, 0, SP, 8));
+            b.emit32(arm_add_imm(COND_AL, false, SP, SP, 16));
+            b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << PC)));
+        }
+    }
+}
+
 fn generate_synthetic_corpus(base: u32, target_bytes: usize) -> Program {
     let target_bytes = (target_bytes + 3) & !3;
     let mut b = CodeBuilder::new(base, target_bytes + 256);
@@ -866,140 +1020,7 @@ fn generate_synthetic_corpus(base: u32, target_bytes: usize) -> Program {
     let mut idx: u32 = 0;
 
     while b.bytes.len() + 128 <= target_bytes {
-        b.align4();
-        let fn_addr = b.here();
-        let src = if idx == 0 {
-            SeedSource::Entry
-        } else {
-            SeedSource::Hint
-        };
-        match idx % 6 {
-            0 => {
-                // ARM32 ALU loop + literal pool
-                seeds.push((fn_addr, src));
-                arm_fn_addrs.push(fn_addr);
-                let lit_off_pos = b.bytes.len();
-                let lit_pc = b.here();
-                b.emit32(0); // patched below
-                b.emit32(arm_mov_imm(COND_AL, 2, (idx & 0xFF) | 1));
-                b.emit32(arm_mov_reg(COND_AL, 3, 0));
-                let loop_addr = b.here();
-                b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 3, 3, 3, 1, 7 + (idx % 9)));
-                b.emit32(arm_mul(COND_AL, 12, 3, 1));
-                b.emit32(arm_add_reg(COND_AL, 3, 12, 2));
-                b.emit32(arm_sub_imm(COND_AL, true, 2, 2, 1));
-                b.emit32(arm_branch(COND_NE, false, b.here(), loop_addr));
-                b.emit32(arm_mov_reg(COND_AL, 0, 3));
-                b.emit32(arm_bx(COND_AL, LR));
-                let lit_addr = b.here();
-                b.emit32(0x0100_0193u32.wrapping_add(idx.wrapping_mul(0x101)));
-                let ldr = arm_ldr_pc_lit(1, lit_pc, lit_addr);
-                b.bytes[lit_off_pos..lit_off_pos + 4].copy_from_slice(&ldr.to_le_bytes());
-            }
-            1 => {
-                // ARM32 conditional diamond + memory loads/stores + push/pop
-                seeds.push((fn_addr, src));
-                arm_fn_addrs.push(fn_addr);
-                b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << LR)));
-                b.emit32(arm_ldr_imm(COND_AL, 4, 0, 0));
-                b.emit32(arm_cmp_imm(COND_AL, 4, idx & 0x7F));
-                let beq_pos = b.bytes.len();
-                let beq_addr = b.here();
-                b.emit32(0); // patched
-                b.emit32(arm_ldr_imm(COND_AL, 5, 0, 4));
-                b.emit32(arm_add_reg(COND_AL, 4, 4, 5));
-                b.emit32(arm_str_imm(COND_AL, 4, 0, 8));
-                let b_end_pos = b.bytes.len();
-                let b_end_addr = b.here();
-                b.emit32(0);
-                let else_addr = b.here();
-                b.emit32(arm_sub_imm(COND_AL, false, 4, 4, (idx & 0x3F) + 1));
-                b.emit32(arm_eor_reg(COND_AL, 4, 4, 1));
-                b.emit32(arm_str_imm(COND_AL, 4, 0, 12));
-                let end_addr = b.here();
-                b.emit32(arm_mov_reg(COND_AL, 0, 4));
-                b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << PC)));
-                let beq = arm_branch(COND_EQ, false, beq_addr, else_addr);
-                let b_end = arm_branch(COND_AL, false, b_end_addr, end_addr);
-                b.bytes[beq_pos..beq_pos + 4].copy_from_slice(&beq.to_le_bytes());
-                b.bytes[b_end_pos..b_end_pos + 4].copy_from_slice(&b_end.to_le_bytes());
-            }
-            2 => {
-                // ARM32 direct BL caller (calls two recent ARM functions)
-                seeds.push((fn_addr, src));
-                arm_fn_addrs.push(fn_addr);
-                b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << LR)));
-                b.emit32(arm_mov_reg(COND_AL, 4, 0));
-                if arm_fn_addrs.len() >= 3 {
-                    let t1 = arm_fn_addrs[arm_fn_addrs.len() - 2];
-                    let t2 = arm_fn_addrs[arm_fn_addrs.len() - 3];
-                    b.emit32(arm_branch(COND_AL, true, b.here(), t1));
-                    b.emit32(arm_mov_reg(COND_AL, 5, 0));
-                    b.emit32(arm_mov_reg(COND_AL, 0, 4));
-                    b.emit32(arm_branch(COND_AL, true, b.here(), t2));
-                    b.emit32(arm_eor_reg(COND_AL, 0, 0, 5));
-                } else {
-                    b.emit32(arm_add_imm(COND_AL, false, 0, 4, 17));
-                }
-                b.emit32(arm_add_imm(COND_AL, false, 0, 0, idx & 0xFF));
-                b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << PC)));
-            }
-            3 => {
-                // ARM32 VFPv2 scalar ops
-                seeds.push((fn_addr, src));
-                arm_fn_addrs.push(fn_addr);
-                b.emit32(vfp_vldr_s(0, 0, 0));
-                b.emit32(vfp_vldr_s(1, 0, 4));
-                b.emit32(vfp_vldr_s(2, 0, 8));
-                b.emit32(vfp_vldr_s(3, 0, 12));
-                b.emit32(vfp_vmul_s(4, 0, 1));
-                b.emit32(vfp_vmla_s(4, 2, 3));
-                b.emit32(vfp_vadd_s(5, 4, 0));
-                b.emit32(vfp_vsub_s(6, 5, 1));
-                b.emit32(vfp_vstr_s(6, 0, 16));
-                b.emit32(vfp_vmov_r_s(0, 6));
-                b.emit32(arm_bx(COND_AL, LR));
-            }
-            4 => {
-                // Thumb-1 helper function (seed flagged with bit 0 = 1)
-                seeds.push((fn_addr | 1, src));
-                b.emit16(t_push_r4_lr());
-                b.emit16(t_movs_imm(4, ((idx & 0x1F) + 4) as u16));
-                b.emit16(t_movs_imm(1, (idx & 0x7F) as u16));
-                let loop_addr = b.here();
-                b.emit16(t_lsls_imm(2, 0, 3));
-                b.emit16(t_lsrs_imm(3, 0, 5));
-                b.emit16(t_eors(2, 3));
-                b.emit16(t_adds_reg(0, 0, 2));
-                b.emit16(t_eors(0, 1));
-                b.emit16(t_adds_imm(1, 7));
-                b.emit16(t_subs_imm(4, 1));
-                b.emit16(t_cmp_imm(4, 0));
-                b.emit16(t_bne(b.here(), loop_addr));
-                b.emit16(t_pop_r4_pc());
-                b.align4();
-            }
-            _ => {
-                // ARM32 stack-frame + conditional ALU + field updates
-                seeds.push((fn_addr, src));
-                arm_fn_addrs.push(fn_addr);
-                b.emit32(arm_push(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << LR)));
-                b.emit32(arm_sub_imm(COND_AL, false, SP, SP, 16));
-                b.emit32(arm_str_imm(COND_AL, 0, SP, 0));
-                b.emit32(arm_str_imm(COND_AL, 1, SP, 4));
-                b.emit32(arm_ldr_imm(COND_AL, 4, SP, 0));
-                b.emit32(arm_ldr_imm(COND_AL, 5, SP, 4));
-                b.emit32(arm_dp_reg(COND_AL, OP_ADD, false, 6, 4, 5, 0, 2));
-                b.emit32(arm_cmp_imm(COND_AL, 6, idx & 0xFF));
-                b.emit32(arm_add_imm(COND_GT, false, 6, 6, 13));
-                b.emit32(arm_sub_imm(COND_LE, false, 6, 6, 7));
-                b.emit32(arm_orr_reg(COND_AL, 7, 6, 4));
-                b.emit32(arm_str_imm(COND_AL, 7, SP, 8));
-                b.emit32(arm_ldr_imm(COND_AL, 0, SP, 8));
-                b.emit32(arm_add_imm(COND_AL, false, SP, SP, 16));
-                b.emit32(arm_pop(COND_AL, (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << PC)));
-            }
-        }
+        emit_synthetic_function(&mut b, &mut seeds, &mut arm_fn_addrs, idx);
         idx += 1;
     }
 
@@ -1007,6 +1028,17 @@ fn generate_synthetic_corpus(base: u32, target_bytes: usize) -> Program {
         b.emit32(arm_bx(COND_AL, LR));
     }
 
+    Program::new(Segment::new(base, b.bytes), seeds)
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn generate_lazy_corpus(base: u32, func_count: usize) -> Program {
+    let mut b = CodeBuilder::new(base, func_count * 64);
+    let mut seeds = Vec::with_capacity(func_count);
+    let mut arm_fn_addrs = Vec::with_capacity(func_count);
+    for idx in 0..func_count as u32 {
+        emit_synthetic_function(&mut b, &mut seeds, &mut arm_fn_addrs, idx);
+    }
     Program::new(Segment::new(base, b.bytes), seeds)
 }
 
@@ -1571,7 +1603,7 @@ void recomp_matvec(Arm32Context *ctx) {
 "#
 }
 
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 /// Builds the 4 real hand-assembled ARMv6K + VFPv2 benchmark kernels.
 /// Returns `(program, [alu_addr, fib_addr, mem_addr, matvec_addr])`.
 fn build_exec_bench_arm32(base: u32) -> (Program, [u32; 4]) {
@@ -1706,30 +1738,39 @@ fn build_exec_bench_arm32(base: u32) -> (Program, [u32; 4]) {
     )
 }
 
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 unsafe extern "C" fn stub_read8(_: *mut Arm32Context, addr: u32) -> u8 {
     panic!("unexpected slow read8 at 0x{addr:08X}");
 }
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 unsafe extern "C" fn stub_read16(_: *mut Arm32Context, addr: u32) -> u16 {
     panic!("unexpected slow read16 at 0x{addr:08X}");
 }
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 unsafe extern "C" fn stub_read32(_: *mut Arm32Context, addr: u32) -> u32 {
     panic!("unexpected slow read32 at 0x{addr:08X}");
 }
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 unsafe extern "C" fn stub_write8(_: *mut Arm32Context, addr: u32, _: u8) {
     panic!("unexpected slow write8 at 0x{addr:08X}");
 }
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 unsafe extern "C" fn stub_write16(_: *mut Arm32Context, addr: u32, _: u16) {
     panic!("unexpected slow write16 at 0x{addr:08X}");
 }
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 unsafe extern "C" fn stub_write32(_: *mut Arm32Context, addr: u32, _: u32) {
     panic!("unexpected slow write32 at 0x{addr:08X}");
 }
+#[cfg(not(target_os = "horizon"))]
+static LAZY_HOST: Arm32Host = Arm32Host::minimal(
+    stub_read8,
+    stub_read16,
+    stub_read32,
+    stub_write8,
+    stub_write16,
+    stub_write32,
+);
 #[cfg(unix)]
 unsafe extern "C" fn stub_interpret(_: *mut Arm32Context, addr: u32, op: u32) {
     panic!("unexpected interpret fallback at 0x{addr:08X} opcode 0x{op:08X}");
@@ -1751,13 +1792,13 @@ static BENCH_HOST: Arm32Host = Arm32Host {
     lookup: stub_lookup,
 };
 
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 fn median_ms(mut samples: Vec<f64>) -> f64 {
     samples.sort_by(f64::total_cmp);
     samples[samples.len() / 2]
 }
 
-#[cfg(unix)]
+#[cfg(not(target_os = "horizon"))]
 fn bench_fn<F: FnMut() -> u32>(mut f: F) -> (u32, f64) {
     let mut last = 0u32;
     for _ in 0..BENCH_WARMUP {
@@ -1839,7 +1880,7 @@ fn run_exec_compare(_tmp_dir: &Path, _cc: &str, _threads: Option<usize>) -> Resu
     Ok(())
 }
 
-#[cfg(all(unix, target_pointer_width = "64", not(target_os = "horizon")))]
+#[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 fn setup_turbo_fastmem(
     arm_prog: &Program,
     native_arch: HostArch,
@@ -2305,6 +2346,464 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
     );
     if let Some(reason) = turbo_skip_reason {
         println!("Note: `Quench (Turbo)` column skipped ({reason}).");
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `--lazy`: per-function first-miss compile latency & warm steady-state bench
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "horizon")]
+fn run_lazy_bench(_threads: Option<usize>) -> Result<(), String> {
+    println!("Lazy On-Demand Compilation Benchmark");
+    println!("------------------------------------");
+    println!("(skipped on Horizon target)");
+    Ok(())
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn init_exec_ram() -> (Vec<u32>, Vec<u8>) {
+    let mut ram_words = vec![0u32; RAM_SIZE / 4];
+    for (i, word) in ram_words.iter_mut().take(MEM_WORDS).enumerate() {
+        *word = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(17);
+    }
+    let matrix: [f32; 16] = [
+        0.5, 0.5, 0.5, -0.5, -0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.5, -0.5,
+    ];
+    let vec_in: [f32; 4] = [1.1, -0.3, 0.7, -0.9];
+    let mat_word_off = ((MAT_ADDR - RAM_BASE) / 4) as usize;
+    for (i, &f) in matrix.iter().enumerate() {
+        ram_words[mat_word_off + i] = f.to_bits();
+    }
+    let vec_word_off = ((VEC_ADDR - RAM_BASE) / 4) as usize;
+    for (i, &f) in vec_in.iter().enumerate() {
+        ram_words[vec_word_off + i] = f.to_bits();
+    }
+    let zero_word_off = ((ZERO_VEC_ADDR - RAM_BASE) / 4) as usize;
+    ram_words[zero_word_off..zero_word_off + 4].fill(0);
+    let ram_init: Vec<u8> = ram_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    (ram_words, ram_init)
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn make_lazy_ctx(
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    pages_ptr: *const *mut u8,
+    vfp_ptr: *mut u32,
+    fpscr_ptr: *mut u32,
+) -> Arm32Context {
+    let mut r = [0u32; 16];
+    r[0] = r0;
+    r[1] = r1;
+    r[2] = r2;
+    r[13] = STACK_TOP;
+    r[14] = 0;
+    Arm32Context {
+        r,
+        n: 0,
+        z: 0,
+        c: 0,
+        v: 0,
+        q: 0,
+        thumb: 0,
+        ge: 0,
+        exclusive: 0,
+        budget: i32::MAX,
+        exit: EXIT_NONE,
+        svc: 0,
+        depth: 0,
+        exclusive_address: 0,
+        tls: 0,
+        read_pages: pages_ptr,
+        write_pages: pages_ptr,
+        vfp: vfp_ptr,
+        fpscr: fpscr_ptr,
+        host: &LAZY_HOST,
+        user: std::ptr::null_mut(),
+    }
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn percentile_us(sorted_ns: &[u64], pct: usize) -> f64 {
+    if sorted_ns.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted_ns.len() - 1) * pct) / 100;
+    sorted_ns[idx] as f64 / 1000.0
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn run_lazy_bench(threads: Option<usize>) -> Result<(), String> {
+    let Some(native_arch) = HostArch::native() else {
+        println!("Lazy On-Demand Compilation Benchmark");
+        println!("------------------------------------");
+        println!("(skipped: unsupported native host architecture)");
+        return Ok(());
+    };
+
+    println!(
+        "Lazy On-Demand Compilation Benchmark (native {native_arch}, Arm32Host::minimal, zero interpreter)"
+    );
+    println!("--------------------------------------------------------------------------------");
+
+    // 1. Per-function first-miss latency across 200 distinct ARM32 + Thumb-1 + VFPv2 functions.
+    let corpus = generate_lazy_corpus(DEFAULT_BASE, LAZY_BENCH_FUNCS);
+    let keys: Vec<u32> = corpus.seeds.iter().map(|&(addr, _)| addr).collect();
+    let code_arc: Arc<[u8]> = Arc::from(corpus.text.bytes.as_slice());
+    let default_opts = CompileOptions {
+        target: native_arch,
+        threads,
+        ..CompileOptions::default()
+    };
+    let lazy_cfg = LazyConfig::default().with_reader(CodeReader::StaticSlice {
+        base: DEFAULT_BASE,
+        bytes: code_arc,
+    });
+    let loaded = LoadedModule::empty_lazy(default_opts, lazy_cfg)?;
+
+    let mut vfp = [0u32; 32];
+    let mut fpscr = 0u32;
+    let ctx = make_lazy_ctx(
+        0,
+        0,
+        0,
+        std::ptr::null(),
+        vfp.as_mut_ptr(),
+        &mut fpscr,
+    );
+
+    let mut latencies_ns = Vec::with_capacity(keys.len());
+    for &key in &keys {
+        let t0 = Instant::now();
+        let rx = black_box(loaded.lookup_with_ctx(key, &ctx));
+        let ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if rx.is_none() {
+            return Err(format!("lazy compilation failed for seed key 0x{key:08X}"));
+        }
+        latencies_ns.push(ns);
+    }
+    latencies_ns.sort_unstable();
+    let stats = loaded.lazy_stats();
+    let min_us = percentile_us(&latencies_ns, 0);
+    let p50_us = percentile_us(&latencies_ns, 50);
+    let p95_us = percentile_us(&latencies_ns, 95);
+    let p99_us = percentile_us(&latencies_ns, 99);
+    let max_us = percentile_us(&latencies_ns, 100);
+
+    println!();
+    println!(
+        "### First-Miss Compile Latency ({} distinct ARM32 + Thumb-1 + VFPv2 functions)",
+        keys.len()
+    );
+    println!();
+    println!(
+        "| Min (µs) | p50 (µs) | p95 (µs) | p99 (µs) | Max (µs) | Compiled | Emitted (KiB) | Slabs |"
+    );
+    println!(
+        "|---------:|---------:|---------:|---------:|---------:|---------:|--------------:|------:|"
+    );
+    println!(
+        "| {min_us:>8.2} | {p50_us:>8.2} | {p95_us:>8.2} | {p99_us:>8.2} | {max_us:>8.2} | {:>8} | {:>13.1} | {:>5} |",
+        stats.compiled_functions,
+        stats.compiled_bytes as f64 / 1024.0,
+        stats.slab_count,
+    );
+    println!();
+    println!(
+        "Note: guest corpus is {} bytes across {} functions (ARM32 ALU/literal, conditional diamond, BL caller, VFPv2 scalar, Thumb-1, stack frame); rejected misses: {}, retired slabs: {}.",
+        corpus.text.bytes.len(),
+        keys.len(),
+        stats.rejected_misses,
+        stats.retired_slabs,
+    );
+
+    // 2. Warm steady-state execution comparison: AOT vs Pure-Lazy (Default & Turbo Fastmem).
+    let (arm_prog, addrs) = build_exec_bench_arm32(DEFAULT_BASE);
+    let kernel_bytes: Arc<[u8]> = Arc::from(arm_prog.text.bytes.as_slice());
+
+    let aot_default = compile_program(
+        0,
+        arm_prog.text.hash(),
+        &arm_prog,
+        &[],
+        default_opts,
+        |_, _| {},
+    )
+    .into_loaded_exec()?;
+    let lazy_default = LoadedModule::empty_lazy(
+        default_opts,
+        LazyConfig::default().with_reader(CodeReader::StaticSlice {
+            base: DEFAULT_BASE,
+            bytes: Arc::clone(&kernel_bytes),
+        }),
+    )?;
+
+    let (mut ram_words, ram_init) = init_exec_ram();
+    let ram_bytes = ram_words.as_mut_ptr() as *mut u8;
+    let text_page_len = (arm_prog.text.bytes.len() + 4095) & !4095;
+    let mut text_pages_buf = vec![0u8; text_page_len];
+    text_pages_buf[..arm_prog.text.bytes.len()].copy_from_slice(&arm_prog.text.bytes);
+    let mut pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
+    let text_page_base = (DEFAULT_BASE >> 12) as usize;
+    for p in 0..(text_page_len / 4096) {
+        pages[text_page_base + p] = unsafe { text_pages_buf.as_mut_ptr().add(p * 4096) };
+    }
+    let ram_page_base = (RAM_BASE >> 12) as usize;
+    for p in 0..(RAM_SIZE / 4096) {
+        pages[ram_page_base + p] = unsafe { ram_bytes.add(p * 4096) };
+    }
+
+    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+    let turbo_pair: Result<(FastmemArena, LoadedModule, [*const u8; 4], LoadedModule), String> = (|| {
+        let (mut arena, aot_turbo, aot_turbo_entries) =
+            setup_turbo_fastmem(&arm_prog, native_arch, threads, addrs, &ram_init)?;
+        // Map guest .text so unfolded PC-relative literal loads under LazyConfig::default() succeed.
+        arena.map_ram(DEFAULT_BASE, text_page_len)?;
+        arena.write_slice(DEFAULT_BASE, &arm_prog.text.bytes)?;
+        let mut turbo_opts = CompileOptions::turbo_fastmem(None);
+        turbo_opts.target = native_arch;
+        turbo_opts.threads = threads;
+        let lazy_turbo = LoadedModule::empty_lazy(
+            turbo_opts,
+            LazyConfig::default()
+                .with_emit_vfp_vectors(false)
+                .with_reader(CodeReader::StaticSlice {
+                    base: DEFAULT_BASE,
+                    bytes: Arc::clone(&kernel_bytes),
+                }),
+        )?;
+        Ok((arena, aot_turbo, aot_turbo_entries, lazy_turbo))
+    })();
+    #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+    let turbo_pair: Result<((), (), [*const u8; 4], ()), String> =
+        Err("4 GiB fastmem requires a 64-bit non-Horizon host".to_owned());
+    let _ = &ram_init;
+
+    let (turbo, turbo_skip_reason) = match turbo_pair {
+        Ok(t) => (Some(t), None),
+        Err(reason) => (None, Some(reason)),
+    };
+
+    let aot_default_entries = [
+        aot_default
+            .lookup(addrs[0])
+            .ok_or_else(|| "missing AOT default entry for alu kernel".to_owned())?,
+        aot_default
+            .lookup(addrs[1])
+            .ok_or_else(|| "missing AOT default entry for fib kernel".to_owned())?,
+        aot_default
+            .lookup(addrs[2])
+            .ok_or_else(|| "missing AOT default entry for mem kernel".to_owned())?,
+        aot_default
+            .lookup(addrs[3])
+            .ok_or_else(|| "missing AOT default entry for matvec kernel".to_owned())?,
+    ];
+
+    // Compile all 4 kernels lazily during warmup before measuring steady-state execution.
+    let warm_ctx = make_lazy_ctx(
+        0,
+        0,
+        0,
+        pages.as_ptr(),
+        vfp.as_mut_ptr(),
+        &mut fpscr,
+    );
+    let mut lazy_default_entries = [std::ptr::null::<u8>(); 4];
+    for (i, &addr) in addrs.iter().enumerate() {
+        lazy_default_entries[i] = lazy_default
+            .lookup_with_ctx(addr, &warm_ctx)
+            .ok_or_else(|| format!("missing lazy default entry for kernel {i} at 0x{addr:08X}"))?;
+    }
+
+    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+    let lazy_turbo_entries = if let Some((arena, _, _, lazy_turbo)) = &turbo {
+        let arena_ctx = make_lazy_ctx(
+            0,
+            0,
+            0,
+            arena.base_ptr() as *const *mut u8,
+            vfp.as_mut_ptr(),
+            &mut fpscr,
+        );
+        let mut entries = [std::ptr::null::<u8>(); 4];
+        for (i, &addr) in addrs.iter().enumerate() {
+            entries[i] = lazy_turbo
+                .lookup_with_ctx(addr, &arena_ctx)
+                .ok_or_else(|| format!("missing lazy turbo entry for kernel {i} at 0x{addr:08X}"))?;
+        }
+        Some(entries)
+    } else {
+        None
+    };
+
+    struct KernelSpec {
+        name: &'static str,
+        idx: usize,
+        r0: u32,
+        r1: u32,
+        r2: u32,
+        reset_fpscr: bool,
+    }
+    let specs = [
+        KernelSpec {
+            name: "ALU mix (100k)",
+            idx: 0,
+            r0: ALU_ITERS,
+            r1: ALU_SEED,
+            r2: 0,
+            reset_fpscr: false,
+        },
+        KernelSpec {
+            name: "Recursive fib(28)",
+            idx: 1,
+            r0: FIB_N,
+            r1: 0,
+            r2: 0,
+            reset_fpscr: false,
+        },
+        KernelSpec {
+            name: "Mem stride sum (64K x200)",
+            idx: 2,
+            r0: RAM_BASE,
+            r1: MEM_WORDS as u32,
+            r2: MEM_REPS,
+            reset_fpscr: false,
+        },
+        KernelSpec {
+            name: "VFPv2 4x4 matvec (25k)",
+            idx: 3,
+            r0: MAT_ADDR,
+            r1: VEC_ADDR,
+            r2: MATVEC_REPS,
+            reset_fpscr: true,
+        },
+    ];
+
+    println!();
+    println!(
+        "### Warm Steady-State Execution: AOT vs Pure-Lazy (median of {BENCH_RUNS} runs after {BENCH_WARMUP} warmup)"
+    );
+    println!();
+    if turbo.is_some() {
+        println!(
+            "| Kernel | AOT (Default) | Lazy (Default) | AOT (Turbo) | Lazy (Turbo) | Checksum |"
+        );
+        println!(
+            "|--------|--------------:|---------------:|------------:|-------------:|----------|"
+        );
+    } else {
+        println!("| Kernel | AOT (Default) | Lazy (Default) | Checksum |");
+        println!("|--------|--------------:|---------------:|----------|");
+    }
+
+    for s in &specs {
+        let run_mod = |module: &LoadedModule,
+                       entry: *const u8,
+                       pages_ptr: *const *mut u8,
+                       label: &str,
+                       vfp_arr: &mut [u32; 32],
+                       fpscr_val: &mut u32|
+         -> (u32, f64) {
+            bench_fn(|| {
+                if s.reset_fpscr {
+                    *fpscr_val = 0;
+                }
+                let mut ctx = make_lazy_ctx(
+                    black_box(s.r0),
+                    black_box(s.r1),
+                    black_box(s.r2),
+                    pages_ptr,
+                    vfp_arr.as_mut_ptr(),
+                    fpscr_val,
+                );
+                unsafe { module.enter(&mut ctx, entry) };
+                assert_eq!(ctx.exit, EXIT_NONE, "{label} kernel {} exited early: {}", s.idx, ctx.exit);
+                ctx.r[0]
+            })
+        };
+
+        let aot_d = run_mod(
+            &aot_default,
+            aot_default_entries[s.idx],
+            pages.as_ptr(),
+            "AOT default",
+            &mut vfp,
+            &mut fpscr,
+        );
+        let lazy_d = run_mod(
+            &lazy_default,
+            lazy_default_entries[s.idx],
+            pages.as_ptr(),
+            "Lazy default",
+            &mut vfp,
+            &mut fpscr,
+        );
+        if aot_d.0 != lazy_d.0 {
+            return Err(format!(
+                "lazy default checksum mismatch in '{}': AOT=0x{:08X}, Lazy=0x{:08X}",
+                s.name, aot_d.0, lazy_d.0
+            ));
+        }
+
+        #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+        let turbo_res = if let (Some((arena, aot_t, aot_t_entries, lazy_t)), Some(lazy_t_entries)) =
+            (&turbo, &lazy_turbo_entries)
+        {
+            let arena_ptr = arena.base_ptr() as *const *mut u8;
+            let at = run_mod(
+                aot_t,
+                aot_t_entries[s.idx],
+                arena_ptr,
+                "AOT turbo",
+                &mut vfp,
+                &mut fpscr,
+            );
+            let lt = run_mod(
+                lazy_t,
+                lazy_t_entries[s.idx],
+                arena_ptr,
+                "Lazy turbo",
+                &mut vfp,
+                &mut fpscr,
+            );
+            if at.0 != aot_d.0 || lt.0 != aot_d.0 {
+                return Err(format!(
+                    "lazy turbo checksum mismatch in '{}': AOT-D=0x{:08X}, AOT-T=0x{:08X}, Lazy-T=0x{:08X}",
+                    s.name, aot_d.0, at.0, lt.0
+                ));
+            }
+            Some((at, lt))
+        } else {
+            None
+        };
+        #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+        let turbo_res: Option<((u32, f64), (u32, f64))> = None;
+
+        if let Some((at, lt)) = turbo_res {
+            let d_pct = (aot_d.1 / lazy_d.1.max(1e-9)) * 100.0;
+            let t_pct = (at.1 / lt.1.max(1e-9)) * 100.0;
+            println!(
+                "| {} | {:.3} ms | {:.3} ms ({d_pct:.0}%) | {:.3} ms | {:.3} ms ({t_pct:.0}%) | `0x{:08X}` |",
+                s.name, aot_d.1, lazy_d.1, at.1, lt.1, aot_d.0
+            );
+        } else {
+            let d_pct = (aot_d.1 / lazy_d.1.max(1e-9)) * 100.0;
+            println!(
+                "| {} | {:.3} ms | {:.3} ms ({d_pct:.0}%) | `0x{:08X}` |",
+                s.name, aot_d.1, lazy_d.1, aot_d.0
+            );
+        }
+    }
+    println!();
+    println!(
+        "Note: percentages show Lazy throughput relative to matching AOT mode (100% = parity). Pure-lazy modules compile with `LazyConfig::default()` (`fold_literals=false`, `StaticSlice` reader); Turbo uses `CompileOptions::turbo_fastmem(None)` with `emit_vfp_vectors=false`."
+    );
+    if let Some(reason) = turbo_skip_reason {
+        println!("Note: `Turbo` columns skipped ({reason}).");
     }
 
     Ok(())

@@ -12,8 +12,8 @@ pub mod binary;
 pub mod runtime;
 
 pub use arch::arm32::abi::{
-    Arm32Code, Arm32Context, Arm32Host, EXIT_BUDGET, EXIT_NONE, EXIT_SVC, EXIT_UNWIND,
-    RECOMP_DEPTH_LIMIT,
+    default_interpret, default_lookup, Arm32Code, Arm32Context, Arm32Host, EXIT_BUDGET,
+    EXIT_NONE, EXIT_SVC, EXIT_UNDEF, EXIT_UNWIND, RECOMP_DEPTH_LIMIT,
 };
 pub use arch::arm32::{compile_layout, compile_program};
 pub use arch::GuestArch;
@@ -25,8 +25,10 @@ pub use binary::{
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 pub use runtime::FastmemArena;
 pub use runtime::{
-    call_original, CacheHeader, CompileOptions, CompiledImage, ExecBuffer, ExecContext,
-    ICacheSlot, LoadedModule, MemoryMode, OverrideFn, PluginState, CACHE_FLAG_FASTMEM,
-    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
-    CACHE_FLAG_NO_VERIFY_RET, CACHE_MAGIC, FORMAT_VERSION, ICACHE_SLOTS, MAX_OVERRIDES,
+    call_original, CacheHeader, CodeReader, CompileOptions, CompiledImage, ExecBuffer, ExecContext,
+    ICacheSlot, JitSlab, LazyConfig, LazyStats, LoadedModule, MemoryMode, OverrideFn, PluginState,
+    CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
+    CACHE_FLAG_NO_VERIFY_RET, CACHE_MAGIC, DEFAULT_MAX_INSNS_PER_FN, DEFAULT_MAX_SLABS,
+    DEFAULT_MAX_SPAN_BYTES, DEFAULT_SLAB_BYTES, FORMAT_VERSION, ICACHE_SLOTS, MAX_OVERRIDES,
+    MAX_SLAB_BYTES,
 };

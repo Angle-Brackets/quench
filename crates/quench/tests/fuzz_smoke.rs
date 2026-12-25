@@ -550,6 +550,7 @@ fn clone_image(img: &CompiledImage) -> CompiledImage {
         guest_arch: img.guest_arch,
         host_arch: img.host_arch,
         flags: img.flags,
+        fastmem_mask: img.fastmem_mask,
         program_id: img.program_id,
         text_hash: img.text_hash,
         enter_offset: img.enter_offset,

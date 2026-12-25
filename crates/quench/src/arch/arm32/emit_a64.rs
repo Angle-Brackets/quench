@@ -423,12 +423,12 @@ pub fn compile_program(
         let base_idx = chunk_idx * CHUNK;
         for (i, func) in slice.iter().enumerate() {
             compile_one_function(
-                program,
+                &program.text,
                 &known_targets,
                 &leaf_targets,
                 &pure_return_targets,
                 func,
-                base_idx + i,
+                Some(base_idx + i),
                 options,
                 scratch,
                 &mut out,
@@ -567,7 +567,7 @@ pub fn compile_program(
                 let raw_body = base_word + entry_local;
                 if let Some(ovr_idx) = override_map.get(f_key) {
                     let (ovr_prologue, ovr_body, ovr_relocs) =
-                        emit_override_wrapper(&mut final_buf, ovr_idx, (raw_body * 4) as u32);
+                        emit_override_wrapper(&mut final_buf, ovr_idx, (raw_body * 4) as u32, f_key);
                     prologue_words.insert(f_key, ovr_prologue);
                     body_words.insert(f_key, ovr_body);
                     raw_entries.push(RawEntry {
@@ -691,6 +691,10 @@ pub fn compile_program(
         program_id,
         text_hash,
         flags: options.cache_flags(),
+        fastmem_mask: match options.memory_mode {
+            MemoryMode::Fastmem { mask } => mask,
+            MemoryMode::PageTable => None,
+        },
         enter_offset: (stubs.enter * 4) as u32,
         code: final_buf.into_bytes(),
         entries,
@@ -724,7 +728,7 @@ enum StubId {
     ShiftRorC,
 }
 
-struct RuntimeStubs {
+pub(crate) struct RuntimeStubs {
     enter: usize,
     sync_out: usize,
     sync_in: usize,
@@ -766,6 +770,24 @@ impl RuntimeStubs {
             StubId::ShiftAsrC => self.shift_asr_c,
             StubId::ShiftRorC => self.shift_ror_c,
         }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct A64StubHeader {
+    pub bytes: Vec<u8>,
+    pub enter_offset: u32,
+    pub stubs: RuntimeStubs,
+}
+
+#[allow(dead_code)]
+pub(crate) fn emit_stub_header() -> A64StubHeader {
+    let mut buf = CodeBuf::with_capacity(1024);
+    let stubs = emit_runtime_stubs(&mut buf);
+    A64StubHeader {
+        enter_offset: (stubs.enter * 4) as u32,
+        bytes: buf.into_bytes(),
+        stubs,
     }
 }
 
@@ -1091,6 +1113,7 @@ fn emit_override_wrapper(
     buf: &mut CodeBuf,
     ovr_idx: usize,
     raw_body_byte_offset: u32,
+    f_key: u32,
 ) -> (usize, usize, Vec<Reloc>) {
     let mut relocs = Vec::new();
     let prologue = buf.pos();
@@ -1104,6 +1127,16 @@ fn emit_override_wrapper(
     let s1 = buf.emit(a64::nop());
     relocs.push(Reloc { local_word: s1 as u32, kind: RelocKind::StubBl(StubId::SyncOut) });
 
+    // Record the callee entry (pc, thumb) so hooks always observe the real entry PC and
+    // we can reliably detect whether a hook returned without calling `call_original` or
+    // manually redirecting control flow.
+    let entry_pc = f_key & !1;
+    let entry_thumb = f_key & 1;
+    buf.mov_imm32(16, entry_pc);
+    buf.emit(a64::str32_uoff(16, 19, offsets::CTX_R0 + 15 * 4));
+    buf.mov_imm32(16, entry_thumb);
+    buf.emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
+
     buf.emit(a64::mov64(0, 19));
     buf.emit(a64::ldr64_uoff(1, 19, offsets::RX_BASE));
     buf.mov_imm32(16, raw_body_byte_offset);
@@ -1113,6 +1146,30 @@ fn emit_override_wrapper(
 
     let s2 = buf.emit(a64::nop());
     relocs.push(Reloc { local_word: s2 as u32, kind: RelocKind::StubBl(StubId::SyncIn) });
+
+    // If override left ctx.exit == 0 and did not update (pc, thumb) from entry key,
+    // advance pc/thumb from lr (w14) with interworking.
+    let j_skip_exit = buf.emit(a64::nop()); // cbnz32(28, done)
+    buf.mov_imm32(16, entry_pc);
+    buf.emit(a64::cmp32_reg(15, 16));
+    let j_skip_pc = buf.emit(a64::nop()); // b_cond(cond::NE, done)
+    buf.emit(a64::ldrb_uoff(16, 19, offsets::CTX_THUMB));
+    buf.emit(a64::cmp32_imm(16, entry_thumb as u16));
+    let j_skip_thumb = buf.emit(a64::nop()); // b_cond(cond::NE, done)
+
+    buf.emit(a64::and32_imm(17, 14, 1).unwrap());
+    buf.emit(a64::strb_uoff(17, 19, offsets::CTX_THUMB));
+    buf.emit(a64::and32_imm(15, 14, !3u32).unwrap());
+    buf.emit(a64::cbz32(17, 2));
+    buf.emit(a64::and32_imm(15, 14, !1u32).unwrap());
+    buf.emit(a64::str32_uoff(15, 19, offsets::CTX_R0 + 15 * 4));
+
+    let done = buf.pos();
+    buf.patch(j_skip_exit, a64::cbnz32(28, done as i32 - j_skip_exit as i32));
+    buf.patch(j_skip_pc, a64::b_cond(cond::NE, done as i32 - j_skip_pc as i32));
+    buf.patch(j_skip_thumb, a64::b_cond(cond::NE, done as i32 - j_skip_thumb as i32));
+    // Restore hardware NZCV after the cmp instructions above.
+    buf.emit(a64::msr_nzcv(23));
 
     buf.emit(a64::ldp64_post(29, 30, SP, 16));
     buf.emit(a64::ret());
@@ -2199,20 +2256,20 @@ fn is_pure_return_target(text: &Segment, func: &DedupFunc) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn compile_one_function(
-    program: &Program,
+    text: &Segment,
     known_targets: &AddrBitSet,
     leaf_targets: &AddrBitSet,
     pure_return_targets: &AddrBitSet,
     func: &DedupFunc,
-    func_idx: usize,
+    func_idx: Option<usize>,
     options: CompileOptions,
     scratch: &mut ChunkScratch,
     out: &mut ChunkOut,
 ) {
-    let used_vfp_mask = scan_used_vfp_mask(&program.text, &func.instructions, func.mode);
+    let used_vfp_mask = scan_used_vfp_mask(text, &func.instructions, func.mode);
     // Pass 1: find any instructions handed to `interpret()`, whose successor becomes a resumable label.
     emit_function_pass(
-        program,
+        text,
         known_targets,
         leaf_targets,
         pure_return_targets,
@@ -2241,7 +2298,7 @@ fn compile_one_function(
             // Swap out `resumable` so we can borrow it immutably while mutating `scratch`.
             let resumable = std::mem::take(&mut scratch.resumable);
             emit_function_pass(
-                program,
+                text,
                 known_targets,
                 leaf_targets,
                 pure_return_targets,
@@ -2283,14 +2340,172 @@ fn compile_one_function(
     });
 }
 
+#[allow(dead_code)]
+pub(crate) struct UnpatchedA64Fn {
+    pub code: Vec<u8>,
+    pub align: usize,
+    pub entry_key: u32,
+    pub entry_local: u32,
+    pub labels: Vec<(u32, u32)>,
+    pub spans: Vec<(u32, u32)>,
+    relocs: Vec<Reloc>,
+}
+
+#[allow(dead_code)]
+impl UnpatchedA64Fn {
+    pub(crate) fn patch_for_slab(
+        &mut self,
+        base_offset: usize,
+        stubs: &RuntimeStubs,
+    ) -> Result<(), String> {
+        if !base_offset.is_multiple_of(4) {
+            return Err(format!(
+                "AArch64 lazy base_offset {base_offset} is not 4-byte aligned"
+            ));
+        }
+        if !self.code.len().is_multiple_of(4) {
+            return Err(format!(
+                "AArch64 lazy code length {} is not 4-byte aligned",
+                self.code.len()
+            ));
+        }
+        if !self.entry_local.is_multiple_of(4) {
+            return Err(format!(
+                "AArch64 lazy entry_local {} is not 4-byte aligned",
+                self.entry_local
+            ));
+        }
+        let base_word = base_offset / 4;
+        for rel in &self.relocs {
+            let local_word = rel.local_word as usize;
+            let local_byte = local_word
+                .checked_mul(4)
+                .ok_or_else(|| "AArch64 lazy reloc byte offset overflow".to_owned())?;
+            let end = local_byte
+                .checked_add(4)
+                .ok_or_else(|| "AArch64 lazy reloc end overflow".to_owned())?;
+            if end > self.code.len() {
+                return Err(format!(
+                    "AArch64 lazy reloc at word {local_word} out of bounds for code length {}",
+                    self.code.len()
+                ));
+            }
+            let at_word = base_word
+                .checked_add(local_word)
+                .ok_or_else(|| "AArch64 lazy reloc word offset overflow".to_owned())?;
+            let target_word = match rel.kind {
+                RelocKind::StubB(s) | RelocKind::StubBl(s) => stubs.word_of(s),
+                RelocKind::DirectCall(k) if k == self.entry_key => base_word,
+                RelocKind::DirectCall(_) => stubs.indirect_call,
+                RelocKind::DirectTailJump(k) if k == self.entry_key => base_word
+                    .checked_add((self.entry_local / 4) as usize)
+                    .ok_or_else(|| "AArch64 lazy tail-jump target overflow".to_owned())?,
+                RelocKind::DirectTailJump(_) => stubs.indirect_jump,
+            };
+            let delta = (target_word as i128) - (at_word as i128);
+            if !(-0x0200_0000..0x0200_0000).contains(&delta) {
+                return Err(format!(
+                    "AArch64 lazy branch displacement {delta} words exceeds ±128 MiB"
+                ));
+            }
+            let insn = match rel.kind {
+                RelocKind::StubBl(_) | RelocKind::DirectCall(_) => a64::bl_rel(delta as i32),
+                RelocKind::StubB(_) | RelocKind::DirectTailJump(_) => a64::b_rel(delta as i32),
+            };
+            self.code[local_byte..end].copy_from_slice(&insn.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn compile_single_unpatched(
+    text: &Segment,
+    entry: u32,
+    mode: Mode,
+    mut instructions: Vec<u32>,
+    mut labels: Vec<u32>,
+    options: CompileOptions,
+) -> Option<UnpatchedA64Fn> {
+    if instructions.is_empty() {
+        return None;
+    }
+    let entry = entry & !1;
+    if instructions.windows(2).any(|w| w[0] >= w[1]) {
+        instructions.sort_unstable();
+        instructions.dedup();
+    }
+    labels.sort_unstable();
+    labels.dedup();
+    if let Err(pos) = labels.binary_search(&entry) {
+        labels.insert(pos, entry);
+    }
+
+    let func = DedupFunc { entry, mode, instructions, labels };
+    let self_key = key(entry, mode);
+    let mut known_targets = AddrBitSet::new(text.base, text.bytes.len());
+    known_targets.insert(self_key);
+    known_targets.finalize();
+
+    let mut leaf_targets = AddrBitSet::new(text.base, text.bytes.len());
+    let mut pure_return_targets = AddrBitSet::new(text.base, text.bytes.len());
+    if is_pure_leaf_function(text, &func) {
+        leaf_targets.insert(self_key);
+        if is_pure_return_target(text, &func) {
+            pure_return_targets.insert(self_key);
+        }
+    }
+    leaf_targets.finalize();
+    pure_return_targets.finalize();
+
+    let mut scratch = ChunkScratch::default();
+    let mut out = ChunkOut::with_capacity(1);
+    compile_one_function(
+        text,
+        &known_targets,
+        &leaf_targets,
+        &pure_return_targets,
+        &func,
+        None,
+        options,
+        &mut scratch,
+        &mut out,
+    );
+
+    let meta = out.funcs.pop()?;
+    if out.words.is_empty() {
+        return None;
+    }
+    debug_assert_eq!(meta.word_start, 0);
+    let mut entry_local_word = None;
+    let mut out_labels = Vec::with_capacity(out.label_words.len());
+    for (label_addr, local_word) in out.label_words {
+        if label_addr == entry {
+            entry_local_word = Some(local_word);
+        }
+        out_labels.push((key(label_addr, mode), local_word * 4));
+    }
+    let entry_local = entry_local_word? * 4;
+    let code: Vec<u8> = out.words.into_iter().flat_map(u32::to_le_bytes).collect();
+    Some(UnpatchedA64Fn {
+        code,
+        align: 4,
+        entry_key: self_key,
+        entry_local,
+        labels: out_labels,
+        spans: meta.spans,
+        relocs: out.relocs,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_function_pass(
-    program: &Program,
+    text: &Segment,
     known_targets: &AddrBitSet,
     leaf_targets: &AddrBitSet,
     pure_return_targets: &AddrBitSet,
     func: &DedupFunc,
-    func_idx: usize,
+    func_idx: Option<usize>,
     labels: &[u32],
     used_vfp_mask: u32,
     options: CompileOptions,
@@ -2299,7 +2514,7 @@ fn emit_function_pass(
     scratch.clear_for_pass();
     let entry = func.entry;
     let mut em = FnEmitter {
-        text: &program.text,
+        text,
         known_targets,
         leaf_targets,
         pure_return_targets,
@@ -2365,12 +2580,14 @@ fn emit_function_pass(
             debug_assert!(label_map.last().is_none_or(|&(prev, _)| prev < address));
             label_map.push((address, em.buf.pos() as u32));
             if address == entry {
-                em.buf.emit(a64::ldr64_uoff(16, 19, offsets::STALE_PTR));
-                // M5: Safe ±128 MiB guard (`cbz x16, +2; b stale_stub`).
-                em.buf.emit(a64::cbz64(16, 2));
-                let j_stale = em.buf.emit(a64::nop());
-                let resume_entry = em.buf.pos();
-                em.stale_check = Some((j_stale, resume_entry, entry, func_idx));
+                if let Some(fidx) = func_idx {
+                    em.buf.emit(a64::ldr64_uoff(16, 19, offsets::STALE_PTR));
+                    // M5: Safe ±128 MiB guard (`cbz x16, +2; b stale_stub`).
+                    em.buf.emit(a64::cbz64(16, 2));
+                    let j_stale = em.buf.emit(a64::nop());
+                    let resume_entry = em.buf.pos();
+                    em.stale_check = Some((j_stale, resume_entry, entry, fidx));
+                }
             }
             let mut run_cursor = lbl_cursor;
             let mut run = 1u32;
@@ -2388,7 +2605,7 @@ fn emit_function_pass(
 
         // Block-level contiguous `FPSCR.LEN` run hoist for ARM VFPv2 DP/ext ops with `rd >= bank`.
         if !thumb && em.options.emit_vfp_vectors {
-            let first_op = program.text.read32(address).unwrap_or(0);
+            let first_op = text.read32(address).unwrap_or(0);
             if let Some(first_packed) = FnEmitter::decode_vfp_vector_packed(first_op) {
                 let vec_start = em.cold_vfp_vecs.len();
                 em.cold_vfp_vecs.push(first_packed);
@@ -2405,7 +2622,7 @@ fn emit_function_pass(
                     if probe_lbl < labels.len() && labels[probe_lbl] == next_a {
                         break;
                     }
-                    let next_op = program.text.read32(next_a).unwrap_or(0);
+                    let next_op = text.read32(next_a).unwrap_or(0);
                     let Some(next_packed) = FnEmitter::decode_vfp_vector_packed(next_op) else {
                         break;
                     };
@@ -2420,7 +2637,7 @@ fn emit_function_pass(
                     let cbnz_patch = em.buf.emit(a64::nop());
                     em.suppress_vfp_vector_check = true;
                     for &v_addr in &insns[i..j] {
-                        let v_op = program.text.read32(v_addr).unwrap_or(0);
+                        let v_op = text.read32(v_addr).unwrap_or(0);
                         let cont = em.lower_arm(v_addr, v_op);
                         debug_assert!(cont, "hoisted VFP vector op must continue");
                         match spans.last_mut() {
@@ -2461,13 +2678,13 @@ fn emit_function_pass(
         }
 
         let (continues, size) = if thumb {
-            let op = program.text.read16(address).unwrap_or(0) as u32;
-            let second_opt = address.checked_add(2).and_then(|n| program.text.read16(n));
+            let op = text.read16(address).unwrap_or(0) as u32;
+            let second_opt = address.checked_add(2).and_then(|n| text.read16(n));
             let second = second_opt.unwrap_or(0) as u32;
             let sz = decode_thumb(op as u16, second_opt, address).1;
             (em.lower_thumb(address, op, second), sz)
         } else {
-            let op = program.text.read32(address).unwrap_or(0);
+            let op = text.read32(address).unwrap_or(0);
             (em.lower_arm(address, op), 4)
         };
 
@@ -6087,12 +6304,12 @@ mod size_tests {
         let mut scratch = ChunkScratch::default();
         let mut out = ChunkOut::with_capacity(1);
         compile_one_function(
-            &program,
+            &program.text,
             &known,
             &leaves,
             &pure_returns,
             &func,
-            0,
+            Some(0),
             options,
             &mut scratch,
             &mut out,
