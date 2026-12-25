@@ -947,11 +947,21 @@ mod tests {
     use super::*;
 
     fn find_objdump() -> Option<&'static str> {
-        for candidate in ["/usr/bin/objdump", "objdump", "gobjdump"] {
-            if let Ok(out) = std::process::Command::new(candidate).arg("--version").output() {
-                if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("GNU objdump") {
-                    return Some(candidate);
-                }
+        for candidate in ["x86_64-linux-gnu-objdump", "/usr/bin/objdump", "objdump", "gobjdump"] {
+            let Ok(ver) = std::process::Command::new(candidate).arg("--version").output() else {
+                continue;
+            };
+            if !ver.status.success() || !String::from_utf8_lossy(&ver.stdout).contains("GNU objdump") {
+                continue;
+            }
+            let Ok(info) = std::process::Command::new(candidate).arg("-i").output() else {
+                continue;
+            };
+            let info_text = String::from_utf8_lossy(&info.stdout);
+            if info.status.success()
+                && (info_text.contains("elf64-x86-64") || info_text.contains("pe-x86-64"))
+            {
+                return Some(candidate);
             }
         }
         None

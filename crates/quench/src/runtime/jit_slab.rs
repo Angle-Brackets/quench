@@ -67,7 +67,10 @@ pub struct JitSlab {
     rw_base: *mut u8,
     capacity: usize,
     len: usize,
+    // Used by Linux/Android/Windows incremental slabs and tests; unused on macOS MAP_JIT.
+    #[allow(dead_code)]
     committed: usize,
+    #[allow(dead_code)]
     page_size: usize,
     dual_external: bool,
     sync_fn: Option<Box<dyn Fn(usize, usize) + Send>>,
