@@ -1569,6 +1569,45 @@ impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, F, K> {
         }
 
         let base = self.read_gpr(arena, rn, pc8);
+        let width = if byte { IrWidth::W8 } else { IrWidth::W32 };
+        if !pre && !reg_offset {
+            // Sink post-indexed immediate writeback computation past the memory op so `wb` can
+            // coalesce directly into `rn` without keeping both old and new bases live.
+            let imm = op & 0xFFF;
+            let delta = if up { imm as i32 } else { (imm as i32).wrapping_neg() };
+            if load {
+                let val = self.emit_load(arena, base, 0, width, false);
+                if rn != rd {
+                    let wb = if delta == 0 {
+                        base
+                    } else {
+                        self.alu_imm(arena, AluOp::Add, base, delta, IrWidth::W32, FlagMask::NONE)
+                    };
+                    self.write_gpr(arena, rn, wb);
+                }
+                if rd == 15 {
+                    let pop = rn == 13 && up && imm == 4;
+                    return if pop {
+                        self.emit_return_to_vreg(arena, val)
+                    } else {
+                        self.emit_jump_to_vreg(arena, val)
+                    };
+                }
+                self.write_gpr(arena, rd, val);
+            } else {
+                // ARM STR/STRB reads PC as `a + 12` when Rd == 15.
+                let src = self.read_gpr(arena, rd, a.wrapping_add(12));
+                self.emit_store(arena, base, 0, src, width);
+                let wb = if delta == 0 {
+                    base
+                } else {
+                    self.alu_imm(arena, AluOp::Add, base, delta, IrWidth::W32, FlagMask::NONE)
+                };
+                self.write_gpr(arena, rn, wb);
+            }
+            return true;
+        }
+
         let (eff_base, eff_disp, wb_val) = if reg_offset {
             let off = self.emit_mem_shifted_reg(arena, op, pc8);
             let aop = if up { AluOp::Add } else { AluOp::Sub };
@@ -1589,15 +1628,10 @@ impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, F, K> {
                 } else {
                     self.alu_imm(arena, AluOp::Add, base, delta, IrWidth::W32, FlagMask::NONE)
                 };
-                if pre {
-                    (updated, 0, Some(updated))
-                } else {
-                    (base, 0, Some(updated))
-                }
+                (updated, 0, Some(updated))
             }
         };
 
-        let width = if byte { IrWidth::W8 } else { IrWidth::W32 };
         if load {
             let val = self.emit_load(arena, eff_base, eff_disp, width, false);
             if let Some(wb) = wb_val {
@@ -1641,6 +1675,50 @@ impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, F, K> {
         let is_imm = (op & (1 << 22)) != 0;
         let pc8 = a.wrapping_add(8);
         let base = self.read_gpr(arena, rn, pc8);
+        if !pre && is_imm && !pair {
+            // Sink post-indexed immediate writeback computation past single-register memory ops.
+            let imm = ((op >> 4) & 0xF0) | (op & 0xF);
+            let delta = if up { imm as i32 } else { (imm as i32).wrapping_neg() };
+            let emit_wb = |lifter: &Self, arena: &mut IrArena| {
+                let wb = if delta == 0 {
+                    base
+                } else {
+                    lifter.alu_imm(arena, AluOp::Add, base, delta, IrWidth::W32, FlagMask::NONE)
+                };
+                lifter.write_gpr(arena, rn, wb);
+            };
+            match (kind, load) {
+                (1, true) => {
+                    let val = self.emit_load(arena, base, 0, IrWidth::W16, false);
+                    if rn != rd {
+                        emit_wb(self, arena);
+                    }
+                    self.write_gpr(arena, rd, val);
+                }
+                (1, false) => {
+                    let src = self.read_gpr(arena, rd, pc8);
+                    self.emit_store(arena, base, 0, src, IrWidth::W16);
+                    emit_wb(self, arena);
+                }
+                (2, true) => {
+                    let val = self.emit_load(arena, base, 0, IrWidth::W8, true);
+                    if rn != rd {
+                        emit_wb(self, arena);
+                    }
+                    self.write_gpr(arena, rd, val);
+                }
+                (_, true) => {
+                    let val = self.emit_load(arena, base, 0, IrWidth::W16, true);
+                    if rn != rd {
+                        emit_wb(self, arena);
+                    }
+                    self.write_gpr(arena, rd, val);
+                }
+                _ => unreachable!("pair forms excluded above"),
+            }
+            return true;
+        }
+
         let (eff_base, eff_disp, wb_val) = if is_imm {
             let imm = ((op >> 4) & 0xF0) | (op & 0xF);
             let delta = if up { imm as i32 } else { (imm as i32).wrapping_neg() };

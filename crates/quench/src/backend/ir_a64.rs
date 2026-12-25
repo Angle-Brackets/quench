@@ -1930,8 +1930,23 @@ enum VLoc {
     GuestFpS(u8),
     /// Guest VFP double `d{r}` (`0..16`, backed by `s{2r}`/`s{2r+1}`).
     GuestFpD(u8),
+    /// Block-local temporary host GPR (`w25`, `w26`, or `w27`; ARM32 only when `!is_generic`).
+    TempGpr(u8),
     /// Dedicated 8-byte stack spill slot at `[sp, #(slot * 8)]`.
     Spill(u32),
+}
+
+const TEMP_25: u8 = 1 << 0;
+const TEMP_26: u8 = 1 << 1;
+const TEMP_27: u8 = 1 << 2;
+const TEMP_ALL: u8 = TEMP_25 | TEMP_26 | TEMP_27;
+
+#[derive(Clone, Copy)]
+struct FastmemBurst {
+    start_idx: u32,
+    end_idx: u32,
+    base: VReg,
+    min_disp: i32,
 }
 
 struct FnScratch {
@@ -1965,6 +1980,16 @@ struct FnScratch {
     page_group_ends: Vec<u32>,
     page_group_ok: Vec<bool>,
     page_group_cold_est: Vec<usize>,
+    op_page_group: Vec<u16>,
+    op_in_burst: Vec<u16>,
+    span_clobber_mask: Vec<u8>,
+    dead_gpr_after: Vec<u16>,
+    block_next_gpr_write: Vec<[u32; 15]>,
+    gpr_intervals: [Vec<(u32, u32)>; 16],
+    temp_intervals: [Vec<(u32, u32)>; 3],
+    pending_temps: Vec<(u32, u32, VReg)>,
+    fastmem_bursts: Vec<FastmemBurst>,
+    fastmem_burst_at: Vec<u16>,
     // Guarded `ArmVfpVectorGuard` coalesced spans: `(skip_end_idx, vec_start, vec_len)`.
     vfp_guard_skip: Vec<Option<(usize, u32, u32)>>,
     cold_vfp_vecs: Vec<u32>,
@@ -2001,6 +2026,16 @@ impl FnScratch {
             page_group_ends: Vec::new(),
             page_group_ok: Vec::new(),
             page_group_cold_est: Vec::new(),
+            op_page_group: Vec::new(),
+            op_in_burst: Vec::new(),
+            span_clobber_mask: Vec::new(),
+            dead_gpr_after: Vec::new(),
+            block_next_gpr_write: Vec::new(),
+            gpr_intervals: std::array::from_fn(|_| Vec::new()),
+            temp_intervals: std::array::from_fn(|_| Vec::new()),
+            pending_temps: Vec::new(),
+            fastmem_bursts: Vec::new(),
+            fastmem_burst_at: Vec::new(),
             vfp_guard_skip: Vec::new(),
             cold_vfp_vecs: Vec::new(),
         }
@@ -2022,6 +2057,7 @@ impl FnScratch {
         self.cbz_stubs.clear();
         self.stale_check = None;
         self.free_slots.clear();
+        self.fastmem_bursts.clear();
         self.cold_vfp_vecs.clear();
     }
 }
@@ -2071,10 +2107,131 @@ struct ColdStub {
     branch_patch: Option<(usize, ColdBranchKind)>,
     tbnz_patch: Option<(usize, u8, u8)>,
     resume_word: usize,
+    addr_reg: Option<u8>,
     need_msr_nzcv: bool,
     entry_vmla: Option<(u8, Option<u8>)>,
     resume_vmla: Option<(u8, Option<u8>)>,
     kind: ColdKind,
+}
+
+#[inline]
+fn is_pure_burst_alu(op: IrOp) -> bool {
+    match op {
+        IrOp::Alu { op: aop, width: IrWidth::W32, set_flags: FlagMask::NONE, .. }
+        | IrOp::AluImm { op: aop, width: IrWidth::W32, set_flags: FlagMask::NONE, .. } => {
+            !aop.is_compare() && !aop.reads_carry()
+        }
+        IrOp::ShiftImm { width: IrWidth::W32, set_flags: FlagMask::NONE, .. } => true,
+        _ => false,
+    }
+}
+
+#[inline]
+fn op_observes_guest_state_for_coalesce(op: IrOp, memory_mode: MemoryMode) -> bool {
+    match op {
+        IrOp::CallDirect { .. }
+        | IrOp::CallIndirect { .. }
+        | IrOp::TailJumpDirect { .. }
+        | IrOp::JumpIndirect { .. }
+        | IrOp::Return { .. }
+        | IrOp::Svc { .. }
+        | IrOp::Interpret { .. }
+        | IrOp::BudgetCheck { .. }
+        | IrOp::StaleCheck { .. }
+        | IrOp::ArmMediaParallel { .. }
+        | IrOp::ArmVfpVectorGuard { .. }
+        | IrOp::ArmVfpToInt { .. } => true,
+        IrOp::Load { .. }
+        | IrOp::Store { .. }
+        | IrOp::LoadFp { .. }
+        | IrOp::StoreFp { .. }
+        | IrOp::LoadFusedAlu { .. }
+            if memory_mode == MemoryMode::PageTable =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn op_clobbers_temp_mask(op: IrOp, options: CompileOptions) -> u8 {
+    match op {
+        IrOp::WriteGuestFpscr { .. } | IrOp::FpCmp { .. } | IrOp::Rrx { .. } => TEMP_25,
+        IrOp::ShiftImm { set_flags, .. } if set_flags.contains(FlagMask::C) => TEMP_25,
+        IrOp::FpMla { .. } | IrOp::Shift { .. } | IrOp::MulWide { .. } | IrOp::Div { .. } => {
+            TEMP_25 | TEMP_26
+        }
+        IrOp::LoadFusedAlu { .. } => {
+            if options.memory_mode == MemoryMode::PageTable {
+                TEMP_25 | TEMP_26
+            } else {
+                TEMP_25
+            }
+        }
+        IrOp::Load { width, .. } | IrOp::Store { width, .. } => match options.memory_mode {
+            MemoryMode::Fastmem { mask: None } => 0,
+            MemoryMode::Fastmem { mask: Some(_) } => TEMP_25,
+            MemoryMode::PageTable => {
+                if width == IrWidth::W64 {
+                    TEMP_ALL
+                } else {
+                    TEMP_25 | TEMP_26
+                }
+            }
+        },
+        IrOp::LoadFp { double, .. } => match options.memory_mode {
+            MemoryMode::Fastmem { mask: None } => 0,
+            MemoryMode::Fastmem { mask: Some(_) } => TEMP_25,
+            MemoryMode::PageTable => {
+                if double {
+                    TEMP_ALL
+                } else {
+                    TEMP_25 | TEMP_26
+                }
+            }
+        },
+        IrOp::StoreFp { double, big_endian, .. } => match options.memory_mode {
+            MemoryMode::Fastmem { mask: None } => {
+                if double {
+                    if big_endian {
+                        TEMP_26
+                    } else {
+                        TEMP_25
+                    }
+                } else {
+                    0
+                }
+            }
+            MemoryMode::Fastmem { mask: Some(_) } => {
+                if double && big_endian {
+                    TEMP_25 | TEMP_26
+                } else {
+                    TEMP_25
+                }
+            }
+            MemoryMode::PageTable => {
+                if double {
+                    TEMP_ALL
+                } else {
+                    TEMP_25 | TEMP_26
+                }
+            }
+        },
+        IrOp::ShiftCarry { .. }
+        | IrOp::Saturate { .. }
+        | IrOp::ArmMediaParallel { .. }
+        | IrOp::ArmVfpVectorGuard { .. }
+        | IrOp::ArmVfpToInt { .. }
+        | IrOp::CallDirect { .. }
+        | IrOp::CallIndirect { .. }
+        | IrOp::TailJumpDirect { .. }
+        | IrOp::JumpIndirect { .. }
+        | IrOp::Return { .. }
+        | IrOp::Svc { .. }
+        | IrOp::Interpret { .. } => TEMP_ALL,
+        _ => 0,
+    }
 }
 
 const NO_IDX: u32 = u32::MAX;
@@ -2282,6 +2439,17 @@ fn analyze_and_allocate_vregs(
     sc.vfp_guard_skip.clear();
     sc.vfp_guard_skip.resize(nops, None);
     sc.cold_vfp_vecs.clear();
+    sc.op_page_group.clear();
+    sc.op_page_group.resize(nops, NO_PAGE_GROUP);
+    sc.op_in_burst.clear();
+    sc.op_in_burst.resize(nops, NO_PAGE_GROUP);
+    sc.span_clobber_mask.clear();
+    sc.span_clobber_mask.resize(nops, 0);
+    sc.dead_gpr_after.clear();
+    sc.dead_gpr_after.resize(nops, 0);
+    sc.fastmem_bursts.clear();
+    sc.fastmem_burst_at.clear();
+    sc.fastmem_burst_at.resize(nops, NO_PAGE_GROUP);
 
     // Compute per-page_group last op index and safety.
     let ng = func.page_groups.len();
@@ -2445,6 +2613,9 @@ fn analyze_and_allocate_vregs(
                                 | IrOp::WriteGuestFp { .. } => {
                                     cold_est += 8;
                                 }
+                                jop if is_pure_burst_alu(jop) => {
+                                    cold_est += 6;
+                                }
                                 IrOp::Const { .. } | IrOp::Nop => {}
                                 _ => {
                                     // Non-trivial op between page_group accesses might touch x25/x27 or flags.
@@ -2458,12 +2629,155 @@ fn analyze_and_allocate_vregs(
                         sc.page_group_ok[pg as usize] = false;
                     } else {
                         sc.page_group_cold_est[pg as usize] = cold_est;
+                        for j in idx..=g_end {
+                            sc.op_page_group[j] = pg;
+                            sc.op_in_burst[j] = pg;
+                            sc.span_clobber_mask[j] |= TEMP_ALL;
+                        }
                         idx = g_end + 1;
                         continue;
                     }
                 }
                 idx += 1;
             }
+        }
+    }
+
+    // Discover `Fastmem { mask: None }` bursts (`>= 2` memory accesses sharing one base within 256 B).
+    if options.memory_mode == (MemoryMode::Fastmem { mask: None }) {
+        let mut next_burst_tag = 0u16;
+        let flush_fastmem = |sc: &mut FnScratch,
+                             ops: &[IrOp],
+                             run_start: usize,
+                             last_mem: usize,
+                             mem_count: usize,
+                             base: VReg,
+                             min_disp: i64,
+                             tag_slot: &mut u16| {
+            if mem_count >= 2 && (*tag_slot as usize) < (NO_PAGE_GROUP as usize) {
+                let bid = *tag_slot;
+                *tag_slot += 1;
+                sc.fastmem_bursts.push(FastmemBurst {
+                    start_idx: run_start as u32,
+                    end_idx: last_mem as u32,
+                    base,
+                    min_disp: min_disp as i32,
+                });
+                sc.fastmem_burst_at[run_start] = bid;
+                for (j, &op_j) in ops.iter().enumerate().take(last_mem + 1).skip(run_start) {
+                    sc.op_in_burst[j] = bid;
+                    let mut mask = TEMP_25;
+                    if let IrOp::StoreFp { double: true, disp, .. } = op_j {
+                        let rel = (disp as i64 - min_disp) as u16;
+                        if !rel.is_multiple_of(4) {
+                            mask |= TEMP_26;
+                        }
+                    }
+                    sc.span_clobber_mask[j] |= mask;
+                }
+            }
+        };
+        for b in &func.blocks {
+            let start = b.op_start as usize;
+            let end = start + b.op_len as usize;
+            let mut run_start = 0usize;
+            let mut last_mem = 0usize;
+            let mut mem_count = 0usize;
+            let mut run_base = VReg::NONE;
+            let mut run_min = 0i64;
+            let mut run_max_end = 0i64;
+
+            for idx in start..end {
+                let op = func.ops[idx];
+                let access = match op {
+                    IrOp::Load { base, disp, width, .. } => {
+                        Some((base, disp, width.bytes() as i64))
+                    }
+                    IrOp::Store { base, disp, width, .. } => {
+                        Some((base, disp, width.bytes() as i64))
+                    }
+                    IrOp::LoadFp { base, disp, double, .. } => {
+                        Some((base, disp, if double { 8 } else { 4 }))
+                    }
+                    IrOp::StoreFp { base, disp, double, .. } => {
+                        Some((base, disp, if double { 8 } else { 4 }))
+                    }
+                    _ => None,
+                };
+                if let Some((base, disp, bytes)) = access {
+                    let d_lo = disp as i64;
+                    let d_hi = d_lo + bytes;
+                    if mem_count > 0 && base == run_base && !op.def_vregs().contains(&run_base) {
+                        let new_min = run_min.min(d_lo);
+                        let new_max = run_max_end.max(d_hi);
+                        if (new_min >= 0 || new_max <= 0) && (new_max - new_min) <= 256 {
+                            run_min = new_min;
+                            run_max_end = new_max;
+                            last_mem = idx;
+                            mem_count += 1;
+                            continue;
+                        }
+                    }
+                    flush_fastmem(
+                        sc,
+                        &func.ops,
+                        run_start,
+                        last_mem,
+                        mem_count,
+                        run_base,
+                        run_min,
+                        &mut next_burst_tag,
+                    );
+                    if base.is_some() && !op.def_vregs().contains(&base) && (d_lo >= 0 || d_hi <= 0)
+                    {
+                        run_start = idx;
+                        last_mem = idx;
+                        mem_count = 1;
+                        run_base = base;
+                        run_min = d_lo;
+                        run_max_end = d_hi;
+                    } else {
+                        mem_count = 0;
+                        run_base = VReg::NONE;
+                    }
+                } else if mem_count > 0 {
+                    let allowed = match op {
+                        IrOp::Nop
+                        | IrOp::Const { .. }
+                        | IrOp::Copy { .. }
+                        | IrOp::ReadGuestFp { .. }
+                        | IrOp::WriteGuestFp { .. } => true,
+                        IrOp::ReadGuestGpr { reg, .. } | IrOp::WriteGuestGpr { reg, .. } => {
+                            reg.0 < EXT_GPR_START
+                        }
+                        other => is_pure_burst_alu(other),
+                    };
+                    if !allowed || op.def_vregs().contains(&run_base) {
+                        flush_fastmem(
+                            sc,
+                            &func.ops,
+                            run_start,
+                            last_mem,
+                            mem_count,
+                            run_base,
+                            run_min,
+                            &mut next_burst_tag,
+                        );
+                        mem_count = 0;
+                        run_base = VReg::NONE;
+                    }
+                }
+            }
+            flush_fastmem(
+                sc,
+                &func.ops,
+                run_start,
+                last_mem,
+                mem_count,
+                run_base,
+                run_min,
+                &mut next_burst_tag,
+            );
         }
     }
 
@@ -2499,7 +2813,7 @@ fn analyze_and_allocate_vregs(
                     _ => break,
                 }
             }
-            if j >= end || sc.last_use_idx[t.index()] != j as u32 {
+            if j >= end || sc.last_use_idx[t.index()] != j as u32 || sc.op_in_burst[idx] != sc.op_in_burst[j] {
                 continue;
             }
             if let IrOp::Alu { op: aop, lhs, rhs, width: IrWidth::W32, .. } = func.ops[j] {
@@ -2645,8 +2959,86 @@ fn analyze_and_allocate_vregs(
         }
     }
 
-    // Pass 4: zero-copy `ReadGuestGpr` / `ReadGuestFp` aliasing, `WriteGuestGpr` / `WriteGuestFp`
-    // destination coalescing, and reusable stack spill slots.
+    // Pass 2b: elide redundant `AluImm` computing `base + min_disp` across a validated `PageTable`
+    // `page_group`, reusing `w27` (which `emit_page_group` computes and preserves on both fast and
+    // cold paths).
+    if options.memory_mode == MemoryMode::PageTable && !is_generic {
+        for b in &func.blocks {
+            let start = b.op_start as usize;
+            let end = start + b.op_len as usize;
+            for idx in start..end {
+                if sc.fused_skip[idx] || sc.op_page_group[idx] != NO_PAGE_GROUP {
+                    continue;
+                }
+                let IrOp::AluImm {
+                    dst: d,
+                    op: aop,
+                    lhs,
+                    imm,
+                    width: IrWidth::W32,
+                    set_flags: FlagMask::NONE,
+                } = func.ops[idx]
+                else {
+                    continue;
+                };
+                if d.is_none() || lhs.is_none() || !matches!(sc.vloc[d.index()], VLoc::Unassigned) {
+                    continue;
+                }
+                let delta = match aop {
+                    AluOp::Add => imm,
+                    AluOp::Sub => imm.wrapping_neg(),
+                    _ => continue,
+                };
+                let di = d.index();
+                if sc.use_count[di] != 1 || sc.def_block[di] != sc.last_use_block[di] {
+                    continue;
+                }
+                let lu = sc.last_use_idx[di] as usize;
+                if lu <= idx || lu >= end {
+                    continue;
+                }
+                let mut last_pg = None;
+                let mut j = idx + 1;
+                while j < lu {
+                    let pg = sc.op_page_group[j];
+                    if pg != NO_PAGE_GROUP {
+                        let g_end = sc.page_group_ends[pg as usize] as usize;
+                        if g_end < lu {
+                            last_pg = Some((pg, g_end));
+                        }
+                        j = g_end + 1;
+                        continue;
+                    }
+                    j += 1;
+                }
+                let Some((pg, g_end)) = last_pg else {
+                    continue;
+                };
+                let info = func.page_groups[pg as usize];
+                if info.base != lhs || info.min_disp != delta {
+                    continue;
+                }
+                let tail_ok = ((g_end + 1)..=lu).all(|k| {
+                    ((op_clobbers_temp_mask(func.ops[k], options) | sc.span_clobber_mask[k])
+                        & TEMP_27)
+                        == 0
+                });
+                if !tail_ok {
+                    continue;
+                }
+                sc.fused_skip[idx] = true;
+                sc.vloc[di] = VLoc::TempGpr(27);
+                for k in (g_end + 1)..=lu {
+                    sc.span_clobber_mask[k] |= TEMP_27;
+                }
+            }
+        }
+    }
+
+    // Pass 4: zero-copy `ReadGuestGpr` / `ReadGuestFp` aliasing, multi-use `WriteGuestGpr` /
+    // `WriteGuestFp` destination coalescing, `Return`/`JumpIndirect` -> `w15`, two-phase
+    // descending-`lu` best-fit dead-guest-GPR borrowing + block-local `TempGpr(25|26|27)` temps,
+    // and reusable stack spill slots.
     let mut gpr_live_until = [0u32; 16];
     let mut fp_live_until = [0u32; 32];
     let mut next_spill = 0u32;
@@ -2669,19 +3061,47 @@ fn analyze_and_allocate_vregs(
         gpr_live_until.fill(0);
         fp_live_until.fill(0);
         sc.free_slots.clear();
+        sc.pending_temps.clear();
+        for list in &mut sc.gpr_intervals {
+            list.clear();
+        }
+        for list in &mut sc.temp_intervals {
+            list.clear();
+        }
+        sc.block_next_gpr_write.clear();
+        sc.block_next_gpr_write.resize(end - start, [0u32; 15]);
 
-        for idx in start..end {
-            // Release any block-local spill slots whose last use strictly preceded `idx`.
-            let mut rel = sc.live_release_head[idx];
-            while rel != NO_IDX {
-                let next_rel = sc.live_release_next[rel as usize];
-                if let VLoc::Spill(slot) = sc.vloc[rel as usize] {
-                    sc.free_slots.push(slot);
-                }
-                rel = next_rel;
+        let mut dead_mask = 0u16;
+        let mut next_write = [0u32; 15];
+        for idx in (start..end).rev() {
+            sc.dead_gpr_after[idx] = dead_mask;
+            sc.block_next_gpr_write[idx - start] = next_write;
+            let op = func.ops[idx];
+            if op_observes_guest_state_for_coalesce(op, options.memory_mode)
+                || matches!(op, IrOp::Branch { .. } | IrOp::BranchCond { .. })
+            {
+                dead_mask = 0;
+                continue;
             }
-            sc.live_release_head[idx] = NO_IDX;
+            if sc.fused_skip[idx] {
+                continue;
+            }
+            match op {
+                IrOp::ReadGuestGpr { reg, .. } if reg.0 < 15 => {
+                    dead_mask &= !(1u16 << reg.0);
+                }
+                IrOp::WriteGuestGpr { reg, .. } if reg.0 < 15 => {
+                    dead_mask |= 1u16 << reg.0;
+                    next_write[reg.0 as usize] = idx as u32;
+                }
+                _ => {}
+            }
+        }
 
+        let mut any_spills_needed = false;
+
+        // Phase 1: zero-copy `ReadGuestGpr`/`ReadGuestFp` aliasing and `WriteGuest*`/`Return` coalescing.
+        for idx in start..end {
             if sc.fused_skip[idx] {
                 continue;
             }
@@ -2691,7 +3111,7 @@ fn analyze_and_allocate_vregs(
             }
 
             let defs = op.def_vregs();
-            // Handle `ReadGuestGpr` zero-copy aliasing.
+            // Handle `ReadGuestGpr` zero-copy aliasing; fall through to `pending_temps` if aliasing fails.
             if let IrOp::ReadGuestGpr { dst, reg } = op {
                 if dst.is_some()
                     && !matches!(sc.vloc[dst.index()], VLoc::Spill(_))
@@ -2727,6 +3147,9 @@ fn analyze_and_allocate_vregs(
                         if safe {
                             sc.vloc[dst.index()] = VLoc::GuestGpr(g);
                             gpr_live_until[g as usize] = gpr_live_until[g as usize].max(lu as u32);
+                            if lu > idx {
+                                sc.gpr_intervals[g as usize].push((idx as u32, lu as u32));
+                            }
                             continue;
                         }
                     }
@@ -2773,13 +3196,16 @@ fn analyze_and_allocate_vregs(
                 }
             }
 
-            // Assign destinations for all remaining defs.
+            // Assign coalesced destinations or enqueue remaining GPR temps for Phase 2.
             for d in defs {
                 if d.is_none() {
                     continue;
                 }
                 let di = d.index();
-                if matches!(sc.vloc[di], VLoc::Const { .. } | VLoc::Spill(_)) {
+                if matches!(
+                    sc.vloc[di],
+                    VLoc::Const { .. } | VLoc::Spill(_) | VLoc::TempGpr(_)
+                ) {
                     continue;
                 }
                 if sc.use_count[di] == 0 {
@@ -2787,76 +3213,314 @@ fn analyze_and_allocate_vregs(
                     continue;
                 }
 
-                // Try destination coalescing into a pinned guest GPR (`w0..w14`) when the only
-                // use is a nearby `WriteGuestGpr { reg, src: d }`.
-                if sc.use_count[di] == 1 {
-                    let lu = sc.last_use_idx[di] as usize;
-                    if lu > idx && lu < end {
-                        match func.ops[lu] {
-                            IrOp::WriteGuestGpr { reg, src }
-                                if src == d
-                                    && reg.0 < 15
-                                    && gpr_live_until[reg.0 as usize] <= idx as u32
-                                    && can_coalesce_gpr_dst(op) =>
-                            {
-                                let g = reg.0;
-                                let mut ok = true;
-                                for j in (idx + 1)..lu {
+                let lu = sc.last_use_idx[di] as usize;
+                let short_local = lu > idx && lu < end && (lu - idx) <= 256;
+
+                // 1) Multi-use destination coalescing into a pinned guest GPR (`w0..w14`).
+                if short_local && can_coalesce_gpr_dst(op) {
+                    let mut coalesced = false;
+                    let last_op = func.ops[lu];
+                    let last_ok_base = !matches!(last_op, IrOp::ArmMediaParallel { .. })
+                        && (!op_clobbers_all_guest_gprs(last_op)
+                            || matches!(
+                                last_op,
+                                IrOp::Return { target }
+                                    | IrOp::JumpIndirect { target }
+                                    | IrOp::CallIndirect { target, .. }
+                                    if target == d
+                            ));
+                    if last_ok_base {
+                        for w_idx in (idx + 1)..=lu {
+                            let IrOp::WriteGuestGpr { reg, src } = func.ops[w_idx] else {
+                                continue;
+                            };
+                            if src != d || reg.0 >= 15 {
+                                continue;
+                            }
+                            let g = reg.0;
+                            if gpr_live_until[g as usize] > idx as u32 {
+                                continue;
+                            }
+                            let mut ok = true;
+                            for j in (idx + 1)..w_idx {
+                                let jop = func.ops[j];
+                                if op_clobbers_guest_gpr(jop, g)
+                                    || matches!(jop, IrOp::ReadGuestGpr { reg: r2, .. } if r2.0 == g)
+                                    || op_observes_guest_state_for_coalesce(jop, options.memory_mode)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                for j in w_idx..lu {
                                     let jop = func.ops[j];
                                     if op_clobbers_guest_gpr(jop, g)
-                                        || matches!(jop, IrOp::ReadGuestGpr { reg: r2, .. } if r2.0 == g)
+                                        && !matches!(jop, IrOp::WriteGuestGpr { reg: r2, src } if r2.0 == g && src == d)
                                     {
                                         ok = false;
                                         break;
                                     }
                                 }
-                                if ok {
-                                    sc.vloc[di] = VLoc::GuestGpr(g);
-                                    gpr_live_until[g as usize] =
-                                        gpr_live_until[g as usize].max(lu as u32);
-                                    continue;
-                                }
                             }
-                            IrOp::WriteGuestFp { reg, src, double: false }
-                                if src == d
-                                    && reg < 32
-                                    && fp_live_until[reg as usize] <= idx as u32
-                                    && can_coalesce_fp_s_dst(op) =>
-                            {
-                                let mut ok = true;
-                                for j in (idx + 1)..lu {
-                                    let jop = func.ops[j];
-                                    if op_clobbers_guest_fp(jop, reg, false)
-                                        || matches!(jop, IrOp::ReadGuestFp { reg: r2, double: d2, .. } if fp_regs_overlap(reg, false, r2, d2))
-                                    {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                                if ok {
-                                    sc.vloc[di] = VLoc::GuestFpS(reg);
-                                    fp_live_until[reg as usize] =
-                                        fp_live_until[reg as usize].max(lu as u32);
-                                    continue;
-                                }
+                            if ok {
+                                sc.vloc[di] = VLoc::GuestGpr(g);
+                                gpr_live_until[g as usize] =
+                                    gpr_live_until[g as usize].max(lu as u32);
+                                sc.gpr_intervals[g as usize].push((idx as u32, lu as u32));
+                                coalesced = true;
+                                break;
                             }
-                            _ => {}
                         }
+                    }
+                    if coalesced {
+                        continue;
                     }
                 }
 
-                // Allocate a reusable block-local stack spill slot.
-                let slot = sc.free_slots.pop().unwrap_or_else(|| {
-                    let s = next_spill;
-                    next_spill += 1;
-                    s
-                });
-                sc.vloc[di] = VLoc::Spill(slot);
-                let lu = sc.last_use_idx[di] as usize;
-                let release_at = lu.saturating_add(1);
-                if release_at < end {
-                    sc.live_release_next[di] = sc.live_release_head[release_at];
-                    sc.live_release_head[release_at] = di as u32;
+                // 2) Multi-use destination coalescing into a pinned guest single FP reg (`s0..s31`).
+                if short_local && can_coalesce_fp_s_dst(op) {
+                    let mut coalesced = false;
+                    let last_op = func.ops[lu];
+                    let last_ok = !op_clobbers_all_guest_gprs(last_op)
+                        && !matches!(last_op, IrOp::ArmVfpVectorGuard { .. });
+                    if last_ok {
+                        for w_idx in (idx + 1)..=lu {
+                            let IrOp::WriteGuestFp { reg, src, double: false } = func.ops[w_idx]
+                            else {
+                                continue;
+                            };
+                            if src != d || reg >= 32 || fp_live_until[reg as usize] > idx as u32 {
+                                continue;
+                            }
+                            let mut ok = true;
+                            for j in (idx + 1)..w_idx {
+                                let jop = func.ops[j];
+                                if op_clobbers_guest_fp(jop, reg, false)
+                                    || matches!(jop, IrOp::ReadGuestFp { reg: r2, double: d2, .. } if fp_regs_overlap(reg, false, r2, d2))
+                                    || op_observes_guest_state_for_coalesce(jop, options.memory_mode)
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                for j in w_idx..lu {
+                                    let jop = func.ops[j];
+                                    if op_clobbers_guest_fp(jop, reg, false)
+                                        && !matches!(jop, IrOp::WriteGuestFp { reg: r2, src, double: false } if r2 == reg && src == d)
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                sc.vloc[di] = VLoc::GuestFpS(reg);
+                                fp_live_until[reg as usize] =
+                                    fp_live_until[reg as usize].max(lu as u32);
+                                coalesced = true;
+                                break;
+                            }
+                        }
+                    }
+                    if coalesced {
+                        continue;
+                    }
+                }
+
+                // 3) Single-use `Return`/`JumpIndirect` coalescing directly into `w15`.
+                if sc.use_count[di] == 1
+                    && short_local
+                    && can_coalesce_gpr_dst(op)
+                    && gpr_live_until[15] <= idx as u32
+                    && matches!(
+                        func.ops[lu],
+                        IrOp::Return { target } | IrOp::JumpIndirect { target } if target == d
+                    )
+                {
+                    let mut ok = true;
+                    for j in (idx + 1)..lu {
+                        let jop = func.ops[j];
+                        if op_clobbers_guest_gpr(jop, 15)
+                            || matches!(jop, IrOp::ReadGuestGpr { reg: r2, .. } if r2.0 == 15)
+                            || op_observes_guest_state_for_coalesce(jop, options.memory_mode)
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        sc.vloc[di] = VLoc::GuestGpr(15);
+                        gpr_live_until[15] = gpr_live_until[15].max(lu as u32);
+                        sc.gpr_intervals[15].push((idx as u32, lu as u32));
+                        continue;
+                    }
+                }
+
+                if short_local
+                    && (can_coalesce_gpr_dst(op)
+                        || matches!(op, IrOp::ReadGuestGpr { reg, .. } if reg.0 < 16))
+                {
+                    sc.pending_temps.push((idx as u32, lu as u32, d));
+                } else {
+                    any_spills_needed = true;
+                }
+            }
+        }
+
+        // Phase 2: descending-`lu` best-fit dead-guest-GPR borrowing and `TempGpr` allocation.
+        sc.pending_temps
+            .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for pi in 0..sc.pending_temps.len() {
+            let (idx_u32, lu_u32, d) = sc.pending_temps[pi];
+            let idx = idx_u32 as usize;
+            let lu = lu_u32 as usize;
+            let di = d.index();
+            let op = func.ops[idx];
+
+            // 3.5) Best-fit borrow of a pinned guest GPR (`w0..w14`) that is dead across
+            //      `idx + 1 ..= lu`, picking the earliest-overwritten candidate with `nw >= lu`.
+            if can_coalesce_gpr_dst(op) && sc.dead_gpr_after[idx] != 0 {
+                let last_op = func.ops[lu];
+                let last_ok_base = !matches!(last_op, IrOp::ArmMediaParallel { .. })
+                    && (!op_clobbers_all_guest_gprs(last_op)
+                        || matches!(
+                            last_op,
+                            IrOp::Return { target }
+                                | IrOp::JumpIndirect { target }
+                                | IrOp::CallIndirect { target, .. }
+                                if target == d
+                        ));
+                if last_ok_base {
+                    let dead = sc.dead_gpr_after[idx];
+                    let next_writes = &sc.block_next_gpr_write[idx - start];
+                    let mut best: Option<(u32, u8)> = None;
+                    for g in 0u8..15 {
+                        if (dead & (1u16 << g)) == 0 {
+                            continue;
+                        }
+                        let nw = next_writes[g as usize];
+                        if nw < lu_u32
+                            || intervals_overlap(&sc.gpr_intervals[g as usize], idx_u32, lu_u32)
+                        {
+                            continue;
+                        }
+                        if best.is_none_or(|(best_nw, _)| nw < best_nw) {
+                            best = Some((nw, g));
+                        }
+                    }
+                    if let Some((_, g)) = best {
+                        sc.vloc[di] = VLoc::GuestGpr(g);
+                        sc.gpr_intervals[g as usize].push((idx_u32, lu_u32));
+                        continue;
+                    }
+                }
+            }
+
+            // 4) Block-local scratch GPR allocation (`w25`, `w26`, `w27`) for ARM32 (`!is_generic`).
+            if !is_generic {
+                let def_clob = op_clobbers_temp_mask(op, options) | sc.span_clobber_mask[idx];
+                let mut picked = None;
+                for (ti, &t_reg) in [25u8, 26, 27].iter().enumerate() {
+                    let bit = 1u8 << ti;
+                    if (def_clob & bit) != 0
+                        || intervals_overlap(&sc.temp_intervals[ti], idx_u32, lu_u32)
+                    {
+                        continue;
+                    }
+                    let mut ok = true;
+                    let mut j = idx + 1;
+                    while j <= lu {
+                        if t_reg == 27 {
+                            let pg = sc.op_page_group[j];
+                            if pg != NO_PAGE_GROUP {
+                                let info = func.page_groups[pg as usize];
+                                let g_end = sc.page_group_ends[pg as usize] as usize;
+                                let min0_ok = info.min_disp == 0;
+                                let bounded_ok = lu <= g_end
+                                    && (j..=g_end).all(|k| {
+                                        let kop = func.ops[k];
+                                        match kop {
+                                            IrOp::Load { .. } | IrOp::LoadFp { .. } => true,
+                                            IrOp::Store { src, .. }
+                                            | IrOp::StoreFp { src, .. } => src != d,
+                                            _ => !kop.use_vregs().contains(&d),
+                                        }
+                                    });
+                                if info.base == d && (min0_ok || bounded_ok) {
+                                    j = g_end + 1;
+                                    continue;
+                                }
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ((op_clobbers_temp_mask(func.ops[j], options)
+                            | sc.span_clobber_mask[j])
+                            & bit)
+                            != 0
+                        {
+                            ok = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if ok {
+                        picked = Some((ti, t_reg));
+                        break;
+                    }
+                }
+                if let Some((ti, t_reg)) = picked {
+                    sc.vloc[di] = VLoc::TempGpr(t_reg);
+                    sc.temp_intervals[ti].push((idx_u32, lu_u32));
+                    continue;
+                }
+            }
+
+            any_spills_needed = true;
+        }
+
+        // Phase 3: reusable block-local stack spill slots (only if anything remained unassigned).
+        if any_spills_needed {
+            for idx in start..end {
+                let mut rel = sc.live_release_head[idx];
+                while rel != NO_IDX {
+                    let next_rel = sc.live_release_next[rel as usize];
+                    if let VLoc::Spill(slot) = sc.vloc[rel as usize] {
+                        sc.free_slots.push(slot);
+                    }
+                    rel = next_rel;
+                }
+                sc.live_release_head[idx] = NO_IDX;
+
+                if sc.fused_skip[idx] {
+                    continue;
+                }
+                let op = func.ops[idx];
+                if matches!(op, IrOp::Nop) {
+                    continue;
+                }
+                for d in op.def_vregs() {
+                    if d.is_none() {
+                        continue;
+                    }
+                    let di = d.index();
+                    if !matches!(sc.vloc[di], VLoc::Unassigned) || sc.use_count[di] == 0 {
+                        continue;
+                    }
+                    let lu = sc.last_use_idx[di] as usize;
+                    let slot = sc.free_slots.pop().unwrap_or_else(|| {
+                        let s = next_spill;
+                        next_spill += 1;
+                        s
+                    });
+                    sc.vloc[di] = VLoc::Spill(slot);
+                    let release_at = lu.saturating_add(1);
+                    if release_at < end {
+                        sc.live_release_next[di] = sc.live_release_head[release_at];
+                        sc.live_release_head[release_at] = di as u32;
+                    }
                 }
             }
         }
@@ -2866,35 +3530,41 @@ fn analyze_and_allocate_vregs(
 }
 
 #[inline]
+fn intervals_overlap(list: &[(u32, u32)], start: u32, end: u32) -> bool {
+    list.iter().any(|&(a, b)| a < end && start < b)
+}
+
+#[inline]
 fn can_coalesce_gpr_dst(op: IrOp) -> bool {
-    matches!(
-        op,
-        IrOp::Copy { .. }
-            | IrOp::Select { .. }
-            | IrOp::Alu { .. }
-            | IrOp::AluImm { .. }
-            | IrOp::Shift { .. }
-            | IrOp::ShiftImm { .. }
-            | IrOp::ShiftCarry { .. }
-            | IrOp::Rrx { .. }
-            | IrOp::Clz { .. }
-            | IrOp::Bswap { .. }
-            | IrOp::Rev16 { .. }
-            | IrOp::RevSh { .. }
-            | IrOp::Extend { .. }
-            | IrOp::BitExtract { .. }
-            | IrOp::BitInsert { .. }
-            | IrOp::Saturate { .. }
-            | IrOp::Pkh { .. }
-            | IrOp::Load { .. }
-            | IrOp::LoadFusedAlu { .. }
-            | IrOp::GprFromFp { double: false, .. }
-            | IrOp::ReadGuestFlags { .. }
-            | IrOp::ReadGuestQ { .. }
-            | IrOp::ReadGuestGe { .. }
-            | IrOp::ReadGuestTls { .. }
-            | IrOp::ReadGuestFpscr { .. }
-    )
+    match op {
+        IrOp::Copy { width, .. }
+        | IrOp::Select { width, .. }
+        | IrOp::Alu { width, .. }
+        | IrOp::AluImm { width, .. }
+        | IrOp::Shift { width, .. }
+        | IrOp::ShiftImm { width, .. }
+        | IrOp::ShiftCarry { width, .. }
+        | IrOp::Rrx { width, .. }
+        | IrOp::Clz { width, .. }
+        | IrOp::Bswap { width, .. }
+        | IrOp::Load { width, .. } => width != IrWidth::W64,
+        IrOp::Extend { to, .. } => to != IrWidth::W64,
+        IrOp::BitExtract { lsb, width, .. } | IrOp::BitInsert { lsb, width, .. } => {
+            (lsb as u16 + width as u16) <= 32
+        }
+        IrOp::Rev16 { .. }
+        | IrOp::RevSh { .. }
+        | IrOp::Saturate { .. }
+        | IrOp::Pkh { .. }
+        | IrOp::LoadFusedAlu { .. }
+        | IrOp::GprFromFp { double: false, .. }
+        | IrOp::ReadGuestFlags { .. }
+        | IrOp::ReadGuestQ { .. }
+        | IrOp::ReadGuestGe { .. }
+        | IrOp::ReadGuestTls { .. }
+        | IrOp::ReadGuestFpscr { .. } => true,
+        _ => false,
+    }
 }
 
 #[inline]
@@ -2945,6 +3615,8 @@ struct IrA64Emitter<'a> {
     cold_words_est: usize,
     /// True iff hardware `NZCV` holds authoritative guest flags; false iff `w23` holds newer flags.
     hw_nzcv_valid: bool,
+    /// True iff `ctx.thumb` may differ from `cur_block`'s `thumb` mode inside this block.
+    thumb_dirty: bool,
     /// Alternating spilled FP scratch registers `(r0, r1, toggle)` saved in `[x19, #SCRATCH_FP]`.
     vmla_scratch: Option<(u8, Option<u8>, bool)>,
 }
@@ -2995,6 +3667,7 @@ fn emit_ir_function(
         oldest_cold_cbz: None,
         cold_words_est: 0,
         hw_nzcv_valid: true,
+        thumb_dirty: false,
         vmla_scratch: None,
     };
 
@@ -3050,6 +3723,7 @@ fn emit_ir_function(
         em.flush_ext_cache_invalidate();
         em.restore_vmla_scratch();
         em.ensure_hw_flags();
+        em.thumb_dirty = false;
         em.sc.block_entry_words[b_idx] = em.sc.buf.pos() as u32;
 
         let start = b.op_start as usize;
@@ -3089,7 +3763,7 @@ fn emit_ir_function(
                     let g_end = em.sc.page_group_ends[pg as usize] as usize;
                     if pending_vfp_guard.is_none() {
                         let pg_est = em.sc.page_group_cold_est[pg as usize];
-                        let pg_hot_est = (g_end - idx + 1) * 4 + 16;
+                        let pg_hot_est = (g_end - idx + 1) * 6 + 16;
                         if em.should_flush_cold_for(pg_est + pg_hot_est) {
                             em.flush_islands(true, true, None);
                         }
@@ -3102,6 +3776,19 @@ fn emit_ir_function(
                         }
                         continue;
                     }
+                }
+            }
+
+            // Coalesced `Fastmem { mask: None }` burst emission.
+            if pending_vfp_guard.is_none() {
+                let bid = em.sc.fastmem_burst_at[idx];
+                if bid != NO_PAGE_GROUP {
+                    let burst = em.sc.fastmem_bursts[bid as usize];
+                    em.flush_ext_cache_invalidate();
+                    em.restore_vmla_scratch();
+                    em.emit_fastmem_burst(burst);
+                    idx = burst.end_idx as usize + 1;
+                    continue;
                 }
             }
 
@@ -3149,6 +3836,7 @@ fn emit_ir_function(
                         branch_patch: Some((cbnz_patch, ColdBranchKind::Cbnz32(16))),
                         tbnz_patch: None,
                         resume_word,
+                        addr_reg: None,
                         need_msr_nzcv: !em.hw_nzcv_valid,
                         entry_vmla,
                         resume_vmla,
@@ -3682,7 +4370,7 @@ impl IrA64Emitter<'_> {
     /// when already resident, otherwise loading into `scratch`).
     fn read_gpr32(&mut self, v: VReg, scratch: u8) -> u8 {
         match self.vloc(v) {
-            VLoc::GuestGpr(g) => g,
+            VLoc::GuestGpr(g) | VLoc::TempGpr(g) => g,
             VLoc::Const { val, .. } => {
                 self.sc.buf.mov_imm32(scratch, val as u32);
                 scratch
@@ -3705,7 +4393,7 @@ impl IrA64Emitter<'_> {
 
     fn read_gpr64(&mut self, v: VReg, scratch: u8) -> u8 {
         match self.vloc(v) {
-            VLoc::GuestGpr(g) => {
+            VLoc::GuestGpr(g) | VLoc::TempGpr(g) => {
                 self.sc.buf.emit(a64::mov32(scratch, g));
                 scratch
             }
@@ -3732,7 +4420,7 @@ impl IrA64Emitter<'_> {
     /// Returns `(dst_reg, needs_spill)` for writing a 32-bit result to `dst`.
     fn dst_gpr32(&self, dst: VReg, scratch: u8) -> (u8, Option<u32>) {
         match self.vloc(dst) {
-            VLoc::GuestGpr(g) => (g, None),
+            VLoc::GuestGpr(g) | VLoc::TempGpr(g) => (g, None),
             VLoc::Spill(slot) => (scratch, Some(slot)),
             _ => (scratch, None),
         }
@@ -3740,7 +4428,7 @@ impl IrA64Emitter<'_> {
 
     fn commit_gpr32(&mut self, src_reg: u8, dst: VReg) {
         match self.vloc(dst) {
-            VLoc::GuestGpr(g) if src_reg != g => {
+            VLoc::GuestGpr(g) | VLoc::TempGpr(g) if src_reg != g => {
                 self.sc.buf.emit(a64::mov32(g, src_reg));
             }
             VLoc::Spill(slot) => self.emit_str_spill32(src_reg, slot),
@@ -3750,7 +4438,7 @@ impl IrA64Emitter<'_> {
 
     fn commit_gpr64(&mut self, src_reg: u8, dst: VReg) {
         match self.vloc(dst) {
-            VLoc::GuestGpr(g) if src_reg != g => {
+            VLoc::GuestGpr(g) | VLoc::TempGpr(g) if src_reg != g => {
                 self.sc.buf.emit(a64::mov32(g, src_reg));
             }
             VLoc::Spill(slot) => self.emit_str_spill64(src_reg, slot),
@@ -3760,7 +4448,7 @@ impl IrA64Emitter<'_> {
 
     fn commit_vloc32(&mut self, src_reg: u8, dst: VLoc) {
         match dst {
-            VLoc::GuestGpr(g) if src_reg != g => {
+            VLoc::GuestGpr(g) | VLoc::TempGpr(g) if src_reg != g => {
                 self.sc.buf.emit(a64::mov32(g, src_reg));
             }
             VLoc::Spill(slot) => self.emit_str_spill32(src_reg, slot),
@@ -3774,7 +4462,7 @@ impl IrA64Emitter<'_> {
 
     fn commit_vloc64(&mut self, src_reg: u8, dst: VLoc) {
         match dst {
-            VLoc::GuestGpr(g) if src_reg != g => {
+            VLoc::GuestGpr(g) | VLoc::TempGpr(g) if src_reg != g => {
                 self.sc.buf.emit(a64::mov32(g, src_reg));
             }
             VLoc::Spill(slot) => self.emit_str_spill64(src_reg, slot),
@@ -3790,7 +4478,7 @@ impl IrA64Emitter<'_> {
                 self.sc.buf.emit(a64::fmov_w_from_s(dst_w, s));
             }
             VLoc::Spill(slot) => self.emit_ldr_spill32(dst_w, slot),
-            VLoc::GuestGpr(g) => {
+            VLoc::GuestGpr(g) | VLoc::TempGpr(g) => {
                 if dst_w != g {
                     self.sc.buf.emit(a64::mov32(dst_w, g));
                 }
@@ -3975,7 +4663,8 @@ impl IrA64Emitter<'_> {
         }
         let vmla_ovh = (stub.entry_vmla.is_some() as usize)
             + (!matches!(stub.kind, ColdKind::BudgetExit { .. }) && stub.resume_vmla.is_some())
-                as usize;
+                as usize
+            + (stub.addr_reg.is_some() as usize);
         let est = match stub.kind {
             ColdKind::PageGroupReplay { gid, .. } => {
                 self.sc.page_group_cold_est[gid as usize] + vmla_ovh
@@ -4054,6 +4743,9 @@ impl IrA64Emitter<'_> {
                 self.emit_restore_vmla_pair(stub.entry_vmla);
                 if stub.need_msr_nzcv {
                     self.sc.buf.emit(a64::msr_nzcv(23));
+                }
+                if let Some(ar) = stub.addr_reg {
+                    self.sc.buf.emit(a64::mov32(16, ar));
                 }
 
                 match stub.kind {
@@ -4200,16 +4892,6 @@ impl IrA64Emitter<'_> {
         self.emit_and32_mask(dst, src, mask, 17);
     }
 
-    fn emit_fastmem_addr(&mut self, mask: Option<u32>) -> u8 {
-        match mask {
-            None => 16,
-            Some(m) => {
-                self.emit_mask_addr(25, 16, m);
-                25
-            }
-        }
-    }
-
     fn emit_cold_read(&mut self, dst: VLoc, width: IrWidth, signed: bool, big_endian: bool) {
         // Input: w16 = guest address. `x27` preserved across `slow_read*`.
         match width {
@@ -4259,7 +4941,7 @@ impl IrA64Emitter<'_> {
 
     fn emit_cold_write(&mut self, src: VLoc, width: IrWidth, big_endian: bool) {
         let load_src32 = |em: &mut Self, dst: u8| match src {
-            VLoc::GuestGpr(g) => {
+            VLoc::GuestGpr(g) | VLoc::TempGpr(g) => {
                 if dst != g {
                     em.sc.buf.emit(a64::mov32(dst, g));
                 }
@@ -4291,15 +4973,17 @@ impl IrA64Emitter<'_> {
                 self.stub_call_raw(StubId::SlowWrite32);
             }
             IrWidth::W64 => {
-                self.sc.buf.emit(a64::mov32(27, 16));
+                // Read `src` before saving `w16` into `w27` so `src == VLoc::TempGpr(27)` reads
+                // the original value rather than the element address.
                 match src {
                     VLoc::Spill(slot) => self.emit_ldr_spill64(25, slot),
                     VLoc::Const { val, .. } => self.sc.buf.mov_imm64(25, val),
-                    VLoc::GuestGpr(g) => {
+                    VLoc::GuestGpr(g) | VLoc::TempGpr(g) => {
                         self.sc.buf.emit(a64::mov32(25, g));
                     }
                     _ => self.sc.buf.mov_imm64(25, 0),
                 }
+                self.sc.buf.emit(a64::mov32(27, 16));
                 if big_endian {
                     self.sc.buf.emit(rev64(25, 25));
                 }
@@ -4422,6 +5106,9 @@ impl IrA64Emitter<'_> {
         // `w27` holds `first_addr = base.wrapping_add(info.min_disp as u32)` throughout,
         // preserved across every `slow_read*` / `slow_write*`.
         for idx in start_idx..=end_idx {
+            if self.sc.fused_skip[idx] {
+                continue;
+            }
             let op = self.func.ops[idx];
             match op {
                 IrOp::Load { dst, disp, width, signed, big_endian, .. } => {
@@ -4604,6 +5291,15 @@ impl IrA64Emitter<'_> {
                         }
                     }
                 }
+                IrOp::Alu { dst, op: aop, lhs, rhs, width, set_flags } => {
+                    self.emit_alu(dst, aop, lhs, rhs, width, set_flags, self.sc.fused_shift[idx]);
+                }
+                IrOp::AluImm { dst, op: aop, lhs, imm, width, set_flags } => {
+                    self.emit_alu_imm(dst, aop, lhs, imm, width, set_flags);
+                }
+                IrOp::ShiftImm { dst, kind, src, amount, width, set_flags } => {
+                    self.emit_shift_imm(dst, kind, src, amount, width, set_flags);
+                }
                 IrOp::Const { .. } | IrOp::Nop => {}
                 _ => unreachable!("validated page_group should not contain {:?}", op),
             }
@@ -4747,6 +5443,19 @@ impl IrA64Emitter<'_> {
         }
     }
 
+    fn emit_fastmem_burst(&mut self, burst: FastmemBurst) {
+        let base_r = self.read_gpr32(burst.base, 16);
+        if burst.min_disp == 0 {
+            self.sc.buf.emit(a64::add64_uxtw(25, 20, base_r, 0));
+        } else {
+            self.sc
+                .buf
+                .add_const32(16, base_r, burst.min_disp as u32, 17);
+            self.sc.buf.emit(a64::add64_uxtw(25, 20, 16, 0));
+        }
+        self.emit_burst_body(burst.start_idx as usize, burst.end_idx as usize, burst.min_disp);
+    }
+
     fn emit_page_group(&mut self, start_idx: usize, end_idx: usize, gid: u16) {
         let info: PageGroupInfo = self.func.page_groups[gid as usize];
         let base_r = self.read_gpr32(info.base, 16);
@@ -4767,14 +5476,39 @@ impl IrA64Emitter<'_> {
         let cbz_patch = self.sc.buf.emit(a64::nop());
         self.sc.buf.emit(a64::add64_uxtw(25, 17, 25, 0));
 
+        self.emit_burst_body(start_idx, end_idx, info.min_disp);
+
+        let resume_word = self.sc.buf.pos();
+        self.push_cold_stub(ColdStub {
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
+            tbnz_patch: Some((tbnz_patch, 17, 12)),
+            resume_word,
+            addr_reg: None,
+            need_msr_nzcv: !self.hw_nzcv_valid,
+            entry_vmla: None,
+            resume_vmla: None,
+            kind: ColdKind::PageGroupReplay {
+                start_idx: start_idx as u32,
+                end_idx: end_idx as u32,
+                gid,
+                end_hw_valid: self.hw_nzcv_valid,
+            },
+        });
+    }
+
+    fn emit_burst_body(&mut self, start_idx: usize, end_idx: usize, min_disp: i32) {
         // Fast path: emit directly from `[x25, #(disp - min_disp)]`, coalescing adjacent aligned
         // 32-bit loads/stores into `ldp`/`stp` when registers don't conflict.
         let mut idx = start_idx;
         while idx <= end_idx {
+            if self.sc.fused_skip[idx] {
+                idx += 1;
+                continue;
+            }
             let op = self.func.ops[idx];
 
-            // Try `ldp` coalescing across two adjacent W32 loads (possibly separated by `WriteGuestGpr`
-            // for the first load's coalesced destination).
+            // Try `ldp` coalescing across two adjacent W32 loads (possibly separated by `Nop`,
+            // `Const`, or a coalesced no-op `WriteGuestGpr` for the first load's destination).
             if let IrOp::Load {
                 dst: d0,
                 disp: disp0,
@@ -4784,15 +5518,24 @@ impl IrA64Emitter<'_> {
                 ..
             } = op
             {
-                let rel0 = (disp0 as i64 - info.min_disp as i64) as u16;
+                let rel0 = (disp0 as i64 - min_disp as i64) as u16;
                 if rel0.is_multiple_of(4) && rel0 <= 252 {
-                    if let VLoc::GuestGpr(r0) = self.vloc(d0) {
+                    let r0_opt = match self.vloc(d0) {
+                        VLoc::GuestGpr(r) | VLoc::TempGpr(r) if r != 25 => Some(r),
+                        _ => None,
+                    };
+                    if let Some(r0) = r0_opt {
                         let mut next_i = idx + 1;
-                        if next_i <= end_idx {
-                            if let IrOp::WriteGuestGpr { reg, src } = self.func.ops[next_i] {
-                                if src == d0 && reg.0 == r0 {
+                        while next_i <= end_idx {
+                            match self.func.ops[next_i] {
+                                IrOp::Nop | IrOp::Const { .. } => next_i += 1,
+                                IrOp::WriteGuestGpr { reg, src }
+                                    if src == d0
+                                        && matches!(self.vloc(d0), VLoc::GuestGpr(g) if g == reg.0) =>
+                                {
                                     next_i += 1;
                                 }
+                                _ => break,
                             }
                         }
                         if next_i <= end_idx {
@@ -4805,15 +5548,21 @@ impl IrA64Emitter<'_> {
                                 ..
                             } = self.func.ops[next_i]
                             {
-                                if disp1 == disp0.wrapping_add(4) {
-                                    if let VLoc::GuestGpr(r1) = self.vloc(d1) {
-                                        if r0 != r1 {
-                                            self.sc
-                                                .buf
-                                                .emit(a64::ldp32_off(r0, r1, 25, rel0 as i16));
-                                            idx = next_i + 1;
-                                            continue;
+                                if disp0.checked_add(4) == Some(disp1) {
+                                    let r1_opt = match self.vloc(d1) {
+                                        VLoc::GuestGpr(r) | VLoc::TempGpr(r)
+                                            if r != 25 && r != r0 =>
+                                        {
+                                            Some(r)
                                         }
+                                        _ => None,
+                                    };
+                                    if let Some(r1) = r1_opt {
+                                        self.sc
+                                            .buf
+                                            .emit(a64::ldp32_off(r0, r1, 25, rel0 as i16));
+                                        idx = next_i + 1;
+                                        continue;
                                     }
                                 }
                             }
@@ -4823,7 +5572,8 @@ impl IrA64Emitter<'_> {
             }
 
             // Try `stp` coalescing across two adjacent W32 stores (skipping intervening pure
-            // `ReadGuestGpr` / `Const` / `Nop` ops, emitting any spilled `ReadGuestGpr`s before `stp`).
+            // `ReadGuestGpr` / `Const` / `Nop` ops, emitting any non-coalesced `ReadGuestGpr`s
+            // before `stp` when they do not clobber `s0`).
             if let IrOp::Store {
                 src: s0,
                 disp: disp0,
@@ -4832,18 +5582,25 @@ impl IrA64Emitter<'_> {
                 ..
             } = op
             {
-                let rel0 = (disp0 as i64 - info.min_disp as i64) as u16;
+                let rel0 = (disp0 as i64 - min_disp as i64) as u16;
                 if rel0.is_multiple_of(4) && rel0 <= 252 {
+                    let s0_loc = self.vloc(s0);
                     let mut next_i = idx + 1;
+                    let mut clobbers_s0 = false;
                     while next_i <= end_idx {
                         match self.func.ops[next_i] {
-                            IrOp::Nop | IrOp::Const { .. } | IrOp::ReadGuestGpr { .. } => {
+                            IrOp::Nop | IrOp::Const { .. } => next_i += 1,
+                            IrOp::ReadGuestGpr { dst, .. } => {
+                                if self.vloc(dst) == s0_loc {
+                                    clobbers_s0 = true;
+                                    break;
+                                }
                                 next_i += 1;
                             }
                             _ => break,
                         }
                     }
-                    if next_i <= end_idx {
+                    if !clobbers_s0 && next_i <= end_idx {
                         if let IrOp::Store {
                             src: s1,
                             disp: disp1,
@@ -4852,7 +5609,7 @@ impl IrA64Emitter<'_> {
                             ..
                         } = self.func.ops[next_i]
                         {
-                            if disp1 == disp0.wrapping_add(4) {
+                            if disp0.checked_add(4) == Some(disp1) {
                                 for k in (idx + 1)..next_i {
                                     if let IrOp::ReadGuestGpr { dst, reg } = self.func.ops[k] {
                                         self.commit_gpr32(reg.0, dst);
@@ -4880,17 +5637,19 @@ impl IrA64Emitter<'_> {
                 ..
             } = op
             {
-                let rel0 = (disp0 as i64 - info.min_disp as i64) as u16;
+                let rel0 = (disp0 as i64 - min_disp as i64) as u16;
                 if rel0.is_multiple_of(4) && rel0 <= 252 {
                     if let VLoc::GuestFpS(s0) = self.vloc(d0) {
                         let mut next_i = idx + 1;
-                        if next_i <= end_idx {
-                            if let IrOp::WriteGuestFp { reg, src, double: false } =
-                                self.func.ops[next_i]
-                            {
-                                if src == d0 && reg == s0 {
+                        while next_i <= end_idx {
+                            match self.func.ops[next_i] {
+                                IrOp::Nop | IrOp::Const { .. } => next_i += 1,
+                                IrOp::WriteGuestFp { reg, src, double: false }
+                                    if src == d0 && reg == s0 =>
+                                {
                                     next_i += 1;
                                 }
+                                _ => break,
                             }
                         }
                         if next_i <= end_idx {
@@ -4902,7 +5661,7 @@ impl IrA64Emitter<'_> {
                                 ..
                             } = self.func.ops[next_i]
                             {
-                                if disp1 == disp0.wrapping_add(4) {
+                                if disp0.checked_add(4) == Some(disp1) {
                                     if let VLoc::GuestFpS(s1) = self.vloc(d1) {
                                         if s0 != s1 {
                                             self.sc
@@ -4927,18 +5686,25 @@ impl IrA64Emitter<'_> {
                 ..
             } = op
             {
-                let rel0 = (disp0 as i64 - info.min_disp as i64) as u16;
+                let rel0 = (disp0 as i64 - min_disp as i64) as u16;
                 if rel0.is_multiple_of(4) && rel0 <= 252 {
+                    let s0_loc = self.vloc(s0);
                     let mut next_i = idx + 1;
+                    let mut clobbers_s0 = false;
                     while next_i <= end_idx {
                         match self.func.ops[next_i] {
-                            IrOp::Nop | IrOp::Const { .. } | IrOp::ReadGuestFp { .. } => {
+                            IrOp::Nop | IrOp::Const { .. } => next_i += 1,
+                            IrOp::ReadGuestFp { dst, .. } => {
+                                if self.vloc(dst) == s0_loc {
+                                    clobbers_s0 = true;
+                                    break;
+                                }
                                 next_i += 1;
                             }
                             _ => break,
                         }
                     }
-                    if next_i <= end_idx {
+                    if !clobbers_s0 && next_i <= end_idx {
                         if let IrOp::StoreFp {
                             src: s1,
                             disp: disp1,
@@ -4947,8 +5713,8 @@ impl IrA64Emitter<'_> {
                             ..
                         } = self.func.ops[next_i]
                         {
-                            if disp1 == disp0.wrapping_add(4) {
-                                let r0 = match self.vloc(s0) {
+                            if disp0.checked_add(4) == Some(disp1) {
+                                let r0 = match s0_loc {
                                     VLoc::GuestFpS(s) => Some(s),
                                     _ => None,
                                 };
@@ -4987,22 +5753,22 @@ impl IrA64Emitter<'_> {
                 }
             }
 
-            // Single element within the coalesced page group.
+            // Single element within the coalesced burst / page group.
             match op {
                 IrOp::Load { dst, disp, width, signed, big_endian, .. } => {
-                    let rel = (disp as i64 - info.min_disp as i64) as u16;
+                    let rel = (disp as i64 - min_disp as i64) as u16;
                     self.emit_page_group_load_single(dst, rel, width, signed, big_endian);
                 }
                 IrOp::Store { src, disp, width, big_endian, .. } => {
-                    let rel = (disp as i64 - info.min_disp as i64) as u16;
+                    let rel = (disp as i64 - min_disp as i64) as u16;
                     self.emit_page_group_store_single(src, rel, width, big_endian);
                 }
                 IrOp::LoadFp { dst, disp, double, big_endian, .. } => {
-                    let rel = (disp as i64 - info.min_disp as i64) as u16;
+                    let rel = (disp as i64 - min_disp as i64) as u16;
                     self.emit_page_group_load_fp(dst, rel, double, big_endian);
                 }
                 IrOp::StoreFp { src, disp, double, big_endian, .. } => {
-                    let rel = (disp as i64 - info.min_disp as i64) as u16;
+                    let rel = (disp as i64 - min_disp as i64) as u16;
                     self.emit_page_group_store_fp(src, rel, double, big_endian);
                 }
                 IrOp::ReadGuestGpr { dst, reg } => {
@@ -5078,27 +5844,20 @@ impl IrA64Emitter<'_> {
                         }
                     }
                 }
+                IrOp::Alu { dst, op: aop, lhs, rhs, width, set_flags } => {
+                    self.emit_alu(dst, aop, lhs, rhs, width, set_flags, self.sc.fused_shift[idx]);
+                }
+                IrOp::AluImm { dst, op: aop, lhs, imm, width, set_flags } => {
+                    self.emit_alu_imm(dst, aop, lhs, imm, width, set_flags);
+                }
+                IrOp::ShiftImm { dst, kind, src, amount, width, set_flags } => {
+                    self.emit_shift_imm(dst, kind, src, amount, width, set_flags);
+                }
                 IrOp::Const { .. } | IrOp::Nop => {}
-                _ => unreachable!("validated page_group should not contain {:?}", op),
+                _ => unreachable!("validated burst/page_group should not contain {:?}", op),
             }
             idx += 1;
         }
-
-        let resume_word = self.sc.buf.pos();
-        self.push_cold_stub(ColdStub {
-            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
-            tbnz_patch: Some((tbnz_patch, 17, 12)),
-            resume_word,
-            need_msr_nzcv: !self.hw_nzcv_valid,
-            entry_vmla: None,
-            resume_vmla: None,
-            kind: ColdKind::PageGroupReplay {
-                start_idx: start_idx as u32,
-                end_idx: end_idx as u32,
-                gid,
-                end_hw_valid: self.hw_nzcv_valid,
-            },
-        });
     }
 
     fn emit_page_group_load_fp(&mut self, dst: VReg, rel_off: u16, double: bool, big_endian: bool) {
@@ -5241,10 +6000,21 @@ impl IrA64Emitter<'_> {
         big_endian: bool,
     ) {
         let base_r = self.read_gpr32(base, 16);
-        self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+        let addr_r = if disp == 0 {
+            base_r
+        } else {
+            self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+            16
+        };
 
         if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
-            let idx_reg = self.emit_fastmem_addr(mask);
+            let idx_reg = match mask {
+                None => addr_r,
+                Some(m) => {
+                    self.emit_mask_addr(25, addr_r, m);
+                    25
+                }
+            };
             match width {
                 IrWidth::W8 => {
                     let (d, spill) = self.dst_gpr32(dst, 16);
@@ -5298,11 +6068,19 @@ impl IrA64Emitter<'_> {
         }
 
         // `PageTable` single access.
+        let (pt_addr, cold_addr_reg) = if addr_r < 16 || addr_r == 27 {
+            (addr_r, Some(addr_r))
+        } else {
+            if addr_r != 16 {
+                self.sc.buf.emit(a64::mov32(16, addr_r));
+            }
+            (16, None)
+        };
         let bytes = width.bytes() as u16;
-        self.sc.buf.emit(a64::lsr32_imm(17, 16, 12));
+        self.sc.buf.emit(a64::lsr32_imm(17, pt_addr, 12));
         self.sc
             .buf
-            .emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
+            .emit(a64::and32_imm(25, pt_addr, 0xFFF).unwrap());
         self.sc.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
         let tbnz_patch = if bytes > 1 {
             self.sc
@@ -5370,6 +6148,7 @@ impl IrA64Emitter<'_> {
             branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch,
             resume_word,
+            addr_reg: cold_addr_reg,
             need_msr_nzcv: !self.hw_nzcv_valid,
             entry_vmla: vmla,
             resume_vmla: vmla,
@@ -5391,10 +6170,21 @@ impl IrA64Emitter<'_> {
         big_endian: bool,
     ) {
         let base_r = self.read_gpr32(base, 16);
-        self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+        let addr_r = if disp == 0 {
+            base_r
+        } else {
+            self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+            16
+        };
 
         if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
-            let idx_reg = self.emit_fastmem_addr(mask);
+            let idx_reg = match mask {
+                None => addr_r,
+                Some(m) => {
+                    self.emit_mask_addr(25, addr_r, m);
+                    25
+                }
+            };
             if width == IrWidth::W64 {
                 let sr = self.read_gpr64(src, 17);
                 if big_endian {
@@ -5422,10 +6212,18 @@ impl IrA64Emitter<'_> {
         }
 
         // `PageTable` single write.
+        let (pt_addr, cold_addr_reg) = if addr_r < 16 || addr_r == 27 {
+            (addr_r, Some(addr_r))
+        } else {
+            if addr_r != 16 {
+                self.sc.buf.emit(a64::mov32(16, addr_r));
+            }
+            (16, None)
+        };
         let bytes = width.bytes() as u16;
         self.sc
             .buf
-            .emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
+            .emit(a64::and32_imm(25, pt_addr, 0xFFF).unwrap());
         let tbnz_patch = if bytes > 1 {
             self.sc
                 .buf
@@ -5434,7 +6232,7 @@ impl IrA64Emitter<'_> {
         } else {
             None
         };
-        self.sc.buf.emit(a64::lsr32_imm(17, 16, 12));
+        self.sc.buf.emit(a64::lsr32_imm(17, pt_addr, 12));
         self.sc.buf.emit(a64::ldr64_reg_lsl3(17, 21, 17));
         let cbz_patch = self.sc.buf.emit(a64::nop());
 
@@ -5468,6 +6266,7 @@ impl IrA64Emitter<'_> {
             branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch,
             resume_word,
+            addr_reg: cold_addr_reg,
             need_msr_nzcv: !self.hw_nzcv_valid,
             entry_vmla: vmla,
             resume_vmla: vmla,
@@ -5477,10 +6276,21 @@ impl IrA64Emitter<'_> {
 
     fn emit_load_fp_single(&mut self, dst: VReg, base: VReg, disp: i32, double: bool, big_endian: bool) {
         let base_r = self.read_gpr32(base, 16);
-        self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+        let addr_r = if disp == 0 {
+            base_r
+        } else {
+            self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+            16
+        };
 
         if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
-            let idx_reg = self.emit_fastmem_addr(mask);
+            let idx_reg = match mask {
+                None => addr_r,
+                Some(m) => {
+                    self.emit_mask_addr(25, addr_r, m);
+                    25
+                }
+            };
             if !double {
                 match self.vloc(dst) {
                     VLoc::GuestFpS(sd) if !big_endian => {
@@ -5525,11 +6335,19 @@ impl IrA64Emitter<'_> {
         } else if let VLoc::GuestFpS(sd) = self.vloc(dst) {
             self.restore_vmla_if_uses_s(sd);
         }
+        let (pt_addr, cold_addr_reg) = if addr_r < 16 || addr_r == 27 {
+            (addr_r, Some(addr_r))
+        } else {
+            if addr_r != 16 {
+                self.sc.buf.emit(a64::mov32(16, addr_r));
+            }
+            (16, None)
+        };
         let bytes = if double { 8u16 } else { 4u16 };
-        self.sc.buf.emit(a64::lsr32_imm(17, 16, 12));
+        self.sc.buf.emit(a64::lsr32_imm(17, pt_addr, 12));
         self.sc
             .buf
-            .emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
+            .emit(a64::and32_imm(25, pt_addr, 0xFFF).unwrap());
         self.sc.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
         self.sc
             .buf
@@ -5572,6 +6390,7 @@ impl IrA64Emitter<'_> {
             branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch: Some((tbnz_patch, 26, 12)),
             resume_word,
+            addr_reg: cold_addr_reg,
             need_msr_nzcv: !self.hw_nzcv_valid,
             entry_vmla: vmla,
             resume_vmla: vmla,
@@ -5581,10 +6400,21 @@ impl IrA64Emitter<'_> {
 
     fn emit_store_fp_single(&mut self, base: VReg, disp: i32, src: VReg, double: bool, big_endian: bool) {
         let base_r = self.read_gpr32(base, 16);
-        self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+        let addr_r = if disp == 0 {
+            base_r
+        } else {
+            self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+            16
+        };
 
         if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
-            let idx_reg = self.emit_fastmem_addr(mask);
+            let idx_reg = match mask {
+                None => addr_r,
+                Some(m) => {
+                    self.emit_mask_addr(25, addr_r, m);
+                    25
+                }
+            };
             if !double {
                 match self.vloc(src) {
                     VLoc::GuestFpS(sn) if !big_endian => {
@@ -5634,15 +6464,23 @@ impl IrA64Emitter<'_> {
         } else if let VLoc::GuestFpS(sn) = self.vloc(src) {
             self.restore_vmla_if_uses_s(sn);
         }
+        let (pt_addr, cold_addr_reg) = if addr_r < 16 || addr_r == 27 {
+            (addr_r, Some(addr_r))
+        } else {
+            if addr_r != 16 {
+                self.sc.buf.emit(a64::mov32(16, addr_r));
+            }
+            (16, None)
+        };
         let bytes = if double { 8u16 } else { 4u16 };
         self.sc
             .buf
-            .emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
+            .emit(a64::and32_imm(25, pt_addr, 0xFFF).unwrap());
         self.sc
             .buf
             .emit(a64::add32_imm(17, 25, bytes - 1, false));
         let tbnz_patch = self.sc.buf.emit(a64::nop());
-        self.sc.buf.emit(a64::lsr32_imm(17, 16, 12));
+        self.sc.buf.emit(a64::lsr32_imm(17, pt_addr, 12));
         self.sc.buf.emit(a64::ldr64_reg_lsl3(17, 21, 17));
         let cbz_patch = self.sc.buf.emit(a64::nop());
 
@@ -5683,6 +6521,7 @@ impl IrA64Emitter<'_> {
             branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch: Some((tbnz_patch, 17, 12)),
             resume_word,
+            addr_reg: cold_addr_reg,
             need_msr_nzcv: !self.hw_nzcv_valid,
             entry_vmla: vmla,
             resume_vmla: vmla,
@@ -5799,6 +6638,7 @@ impl IrA64Emitter<'_> {
             branch_patch: Some((cbnz_patch, ColdBranchKind::Cbnz32(16))),
             tbnz_patch: None,
             resume_word,
+            addr_reg: None,
             need_msr_nzcv: !self.hw_nzcv_valid,
             entry_vmla: vmla,
             resume_vmla: vmla,
@@ -5814,6 +6654,7 @@ impl IrA64Emitter<'_> {
         self.sc.buf.mov_imm32(26, opcode);
         self.stub_call_raw(StubId::Interpret);
         self.hw_nzcv_valid = true;
+        self.thumb_dirty = true;
         self.emit_check_unwind();
     }
 
@@ -6052,6 +6893,7 @@ impl IrA64Emitter<'_> {
                         .buf
                         .emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
                 }
+                self.thumb_dirty = true;
                 true
             }
 
@@ -7151,6 +7993,7 @@ impl IrA64Emitter<'_> {
                     branch_patch: None,
                     tbnz_patch: Some((tbnz_patch, 22, 63)),
                     resume_word,
+                    addr_reg: None,
                     need_msr_nzcv: !self.hw_nzcv_valid,
                     entry_vmla: None,
                     resume_vmla: None,
@@ -7234,6 +8077,17 @@ impl IrA64Emitter<'_> {
                         trampolined: false,
                     });
                     false
+                } else if target_block == cur_block + 1 && fallthrough_block != cur_block + 1 {
+                    let p = self.sc.buf.emit(a64::nop());
+                    self.record_far_cond(p);
+                    self.local_cond_untrampolined += 1;
+                    self.sc.local_patches.push(LocalBlockPatch {
+                        at_word: p,
+                        target_block: fallthrough_block,
+                        cond: Some(cond::invert(cond.to_u8())),
+                        trampolined: false,
+                    });
+                    true
                 } else {
                     let p = self.sc.buf.emit(a64::nop());
                     self.record_far_cond(p);
@@ -7447,18 +8301,63 @@ impl IrA64Emitter<'_> {
                     self.flush_ext_cache_invalidate();
                     self.restore_vmla_scratch();
                     self.ensure_hw_flags();
-                    self.sc.buf.emit(a64::and32_imm(17, 16, 1).unwrap());
-                    self.sc
-                        .buf
-                        .emit(a64::strb_uoff(17, 19, offsets::CTX_THUMB));
-                    self.sc
-                        .buf
-                        .emit(a64::and32_imm(15, 16, !3u32).unwrap());
-                    self.sc.buf.emit(a64::cbz32(17, 2));
-                    self.sc
-                        .buf
-                        .emit(a64::and32_imm(15, 16, !1u32).unwrap());
-                    self.emit_epilogue_jump();
+                    if !self.thumb_dirty {
+                        if !cur_thumb {
+                            let tbz_pos = self.sc.buf.emit(a64::nop());
+                            self.sc.buf.mov_imm32(17, 1);
+                            self.sc
+                                .buf
+                                .emit(a64::strb_uoff(17, 19, offsets::CTX_THUMB));
+                            self.sc
+                                .buf
+                                .emit(a64::and32_imm(15, 16, !1u32).unwrap());
+                            self.emit_epilogue_jump();
+                            let fast_pos = self.sc.buf.pos();
+                            self.sc.buf.patch(
+                                tbz_pos,
+                                a64::tbz(16, 0, fast_pos as i32 - tbz_pos as i32),
+                            );
+                            self.sc
+                                .buf
+                                .emit(a64::and32_imm(15, 16, !3u32).unwrap());
+                        } else {
+                            let tbnz_pos = self.sc.buf.emit(a64::nop());
+                            self.sc
+                                .buf
+                                .emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+                            self.sc
+                                .buf
+                                .emit(a64::and32_imm(15, 16, !3u32).unwrap());
+                            self.emit_epilogue_jump();
+                            let fast_pos = self.sc.buf.pos();
+                            self.sc.buf.patch(
+                                tbnz_pos,
+                                a64::tbnz(16, 0, fast_pos as i32 - tbnz_pos as i32),
+                            );
+                            self.sc
+                                .buf
+                                .emit(a64::and32_imm(15, 16, !1u32).unwrap());
+                        }
+                        if self.extra_frame == 0 {
+                            self.sc.buf.emit(a64::ldp64_post(29, 30, SP, 16));
+                            self.sc.buf.emit(a64::ret());
+                        } else {
+                            self.emit_epilogue_jump();
+                        }
+                    } else {
+                        self.sc.buf.emit(a64::and32_imm(17, 16, 1).unwrap());
+                        self.sc
+                            .buf
+                            .emit(a64::strb_uoff(17, 19, offsets::CTX_THUMB));
+                        self.sc
+                            .buf
+                            .emit(a64::and32_imm(15, 16, !3u32).unwrap());
+                        self.sc.buf.emit(a64::cbz32(17, 2));
+                        self.sc
+                            .buf
+                            .emit(a64::and32_imm(15, 16, !1u32).unwrap());
+                        self.emit_epilogue_jump();
+                    }
                 }
                 false
             }
@@ -8926,20 +9825,33 @@ impl IrA64Emitter<'_> {
         let want_nz = set_flags.contains(FlagMask::N) || set_flags.contains(FlagMask::Z);
         // Load guest W32 value at `[base + disp]` into `w25` without clobbering `acc` (`w16`/`w17`).
         let base_r = self.read_gpr32(base, 16);
-        self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+        let addr_r = if disp == 0 {
+            base_r
+        } else {
+            self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+            16
+        };
         match self.options.memory_mode {
             MemoryMode::Fastmem { mask: None } => {
-                self.sc.buf.emit(a64::ldr32_reg_uxtw(25, 20, 16));
+                self.sc.buf.emit(a64::ldr32_reg_uxtw(25, 20, addr_r));
             }
             MemoryMode::Fastmem { mask: Some(m) } => {
-                self.emit_mask_addr(25, 16, m);
+                self.emit_mask_addr(25, addr_r, m);
                 self.sc.buf.emit(a64::ldr32_reg_uxtw(25, 20, 25));
             }
             MemoryMode::PageTable => {
-                self.sc.buf.emit(a64::lsr32_imm(17, 16, 12));
+                let (pt_addr, cold_addr_reg) = if addr_r < 16 || addr_r == 27 {
+                    (addr_r, Some(addr_r))
+                } else {
+                    if addr_r != 16 {
+                        self.sc.buf.emit(a64::mov32(16, addr_r));
+                    }
+                    (16, None)
+                };
+                self.sc.buf.emit(a64::lsr32_imm(17, pt_addr, 12));
                 self.sc
                     .buf
-                    .emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
+                    .emit(a64::and32_imm(25, pt_addr, 0xFFF).unwrap());
                 self.sc.buf.emit(a64::ldr64_reg_lsl3(17, 20, 17));
                 self.sc.buf.emit(a64::add32_imm(26, 25, 3, false));
                 let tbnz_patch = self.sc.buf.emit(a64::nop());
@@ -8951,6 +9863,7 @@ impl IrA64Emitter<'_> {
                     branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
                     tbnz_patch: Some((tbnz_patch, 26, 12)),
                     resume_word,
+                    addr_reg: cold_addr_reg,
                     need_msr_nzcv: !self.hw_nzcv_valid,
                     entry_vmla: vmla,
                     resume_vmla: vmla,
@@ -9429,5 +10342,1078 @@ mod tests {
             .windows(3)
             .any(|w| w[0] == guard_cbz && w[1] == mov_sp_x29 && (w[2] & 0xFC00_0000) == 0x1400_0000);
         assert!(found, "expected cbz w16, +3; mov sp, x29; b IndirectJump in post-call guard");
+    }
+
+    fn compile_arm32_kernel(words: &[u32], entry_off: u32, options: CompileOptions) -> (Vec<u32>, usize, u32) {
+        let base = 0x0010_0000u32;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let entry = base + entry_off;
+        let prog = Program::new(
+            Segment::new(base, bytes),
+            vec![(entry, crate::binary::SeedSource::Entry)],
+        );
+        let img = compile_program(0, prog.text.hash(), &prog, &[], options, |_, _| {});
+        let all = code_words(&img);
+        let body_word = (img
+            .entries
+            .iter()
+            .find(|&&(k, _)| k == entry)
+            .expect("entry missing")
+            .1
+            / 4) as usize;
+        // Disallow any `sub sp, sp, #imm` (`(w & 0xFF80_03FF) == 0xD100_03FF`) or `mov sp, x29` (`add sp, x29, #0`) inside the body.
+        let _ = all.len();
+        // Return `(all_words, body_start, entry)`.
+        (all, body_word, entry)
+    }
+
+    #[test]
+    fn bench_kernels_ir_a64_zero_spill_and_burst_invariants() {
+        let dp_imm = |cond: u32, op: u32, s: bool, rd: u32, rn: u32, imm8: u32| -> u32 {
+            (cond << 28) | (1 << 25) | (op << 21) | ((s as u32) << 20) | (rn << 16) | (rd << 12) | imm8
+        };
+        let dp_reg = |cond: u32, op: u32, s: bool, rd: u32, rn: u32, rm: u32, st: u32, imm5: u32| -> u32 {
+            (cond << 28)
+                | (op << 21)
+                | ((s as u32) << 20)
+                | (rn << 16)
+                | (rd << 12)
+                | ((imm5 & 31) << 7)
+                | ((st & 3) << 5)
+                | rm
+        };
+        let br = |cond: u32, link: bool, from: usize, to: usize| -> u32 {
+            let diff = ((to as i32) - (from as i32) - 2) & 0x00FF_FFFF;
+            (cond << 28) | (0b101 << 25) | ((link as u32) << 24) | (diff as u32)
+        };
+        let ldr_imm = |rd: u32, rn: u32, off: u32| -> u32 { 0xE590_0000 | (rn << 16) | (rd << 12) | off };
+        let str_imm = |rd: u32, rn: u32, off: u32| -> u32 { 0xE580_0000 | (rn << 16) | (rd << 12) | off };
+        let vfp_dp = |base: u32, sd: u32, sn: u32, sm: u32| -> u32 {
+            0xE000_0A00
+                | base
+                | ((sd & 1) << 22)
+                | ((sn >> 1) << 16)
+                | ((sd >> 1) << 12)
+                | ((sn & 1) << 7)
+                | ((sm & 1) << 5)
+                | (sm >> 1)
+        };
+        let vldr_s = |sd: u32, rn: u32, off: u32| -> u32 {
+            0xED90_0A00 | ((sd & 1) << 22) | (rn << 16) | ((sd >> 1) << 12) | (off / 4)
+        };
+        let vmov_r_s = |rt: u32, sn: u32| -> u32 {
+            0xEE10_0A10 | ((sn >> 1) << 16) | (rt << 12) | ((sn & 1) << 7)
+        };
+        let is_sp_load_or_store = |w: u32| {
+            // `ldr/str w*, [sp, #uimm]` or `ldr/str x*, [sp, #uimm]`
+            let op = w & 0xFFC0_03E0;
+            op == 0xB940_03E0 || op == 0xB900_03E0 || op == 0xF940_03E0 || op == 0xF900_03E0
+        };
+        let is_ldp_w = |w: u32| (w & 0xFFC0_0000) == 0x2940_0000;
+        let is_stp_w = |w: u32| (w & 0xFFC0_0000) == 0x2900_0000;
+        let is_extra_frame_sub = |w: u32| (w & 0xFF80_03FF) == 0xD100_03FF;
+        let mov_sp_x29 = a64::mov_sp(SP, 29);
+
+        // 1. ALU mix
+        let mut alu = vec![
+            ldr_imm(2, 15, 12 * 4 - 8), // ldr r2, [pc, #lit]
+            dp_reg(0xE, 0xD, false, 3, 0, 1, 0, 0),
+            dp_imm(0xE, 0xA, true, 0, 0, 0),
+            0, // beq done (idx 3)
+            dp_reg(0xE, 0x1, false, 3, 3, 3, 1, 13), // eor r3, r3, r3, lsr #13
+            0xE001_0293, // mul r1, r3, r2
+            dp_reg(0xE, 0x1, false, 3, 0, 1, 0, 5), // eor r3, r0, r1, lsl #5
+            dp_reg(0xE, 0x4, false, 3, 1, 3, 0, 0), // add r3, r1, r3
+            dp_imm(0xE, 0x2, true, 0, 0, 1), // subs r0, r0, #1
+            br(0x1, false, 9, 4),
+            dp_reg(0xE, 0xD, false, 0, 0, 3, 0, 0),
+            0xE12F_FF1E,
+            0x0100_0193,
+        ];
+        alu[3] = br(0x0, false, 3, 10);
+
+        // 2. fib(28)
+        let fib = vec![
+            dp_imm(0xE, 0xA, true, 0, 0, 1),
+            0xD12F_FF1E, // bxle lr
+            0xE92D_4070, // push {r4-r6, lr}
+            dp_reg(0xE, 0xD, false, 4, 0, 0, 0, 0),
+            dp_imm(0xE, 0x2, false, 0, 4, 1),
+            br(0xE, true, 5, 0),
+            dp_reg(0xE, 0xD, false, 5, 0, 0, 0, 0),
+            dp_imm(0xE, 0x2, false, 0, 4, 2),
+            br(0xE, true, 8, 0),
+            dp_reg(0xE, 0x4, false, 0, 5, 0, 0, 0),
+            0xE8BD_8070, // pop {r4-r6, pc}
+        ];
+
+        // 3. mem_stride
+        let mut mem_stride = vec![
+            0xE92D_4070,
+            dp_imm(0xE, 0xD, false, 3, 0, 0),
+            dp_imm(0xE, 0xA, true, 0, 1, 0),
+            0, // beq done (idx 3)
+            dp_imm(0xE, 0xA, true, 0, 2, 0),
+            0, // beq done (idx 5)
+            dp_reg(0xE, 0xD, false, 4, 0, 0, 0, 0),
+            dp_reg(0xE, 0xD, false, 5, 0, 1, 0, 0),
+            0xE494_6004, // ldr r6, [r4], #4
+            dp_reg(0xE, 0x4, false, 3, 3, 6, 0, 0),
+            dp_imm(0xE, 0x2, true, 5, 5, 1),
+            br(0x1, false, 11, 8),
+            dp_imm(0xE, 0x2, false, 2, 2, 1),
+            br(0xE, false, 13, 4),
+            dp_reg(0xE, 0xD, false, 0, 0, 3, 0, 0),
+            0xE8BD_8070,
+        ];
+        mem_stride[3] = br(0x0, false, 3, 14);
+        mem_stride[5] = br(0x0, false, 5, 14);
+
+        // 4. matvec
+        let mut mv = vec![
+            0xEC90_0A10, // vldmia r0, {s0-s15}
+            0xEC91_8A04, // vldmia r1, {s16-s19}
+            vldr_s(20, 1, 16),
+            vldr_s(21, 1, 20),
+            vldr_s(22, 1, 24),
+            vldr_s(23, 1, 28),
+            dp_imm(0xE, 0xA, true, 0, 2, 0),
+            0, // beq done (idx 7)
+        ];
+        let mv_loop = mv.len();
+        for row in 0u32..4 {
+            let dst = 24 + row;
+            let m = row * 4;
+            mv.push(vfp_dp(0x0E20_0000, dst, m, 16));
+            mv.push(vfp_dp(0x0E00_0000, dst, m + 1, 17));
+            mv.push(vfp_dp(0x0E00_0000, dst, m + 2, 18));
+            mv.push(vfp_dp(0x0E00_0000, dst, m + 3, 19));
+        }
+        for row in 0u32..4 {
+            mv.push(vfp_dp(0x0E30_0000, 20 + row, 20 + row, 24 + row));
+        }
+        for row in 0u32..4 {
+            let sd = 16 + row;
+            let sm = 24 + row;
+            mv.push(0xEEB0_0A40 | ((sd & 1) << 22) | ((sd >> 1) << 12) | ((sm & 1) << 5) | (sm >> 1));
+        }
+        mv.push(dp_imm(0xE, 0x2, true, 2, 2, 1));
+        let bne_idx = mv.len();
+        mv.push(br(0x1, false, bne_idx, mv_loop));
+        let mv_done = mv.len();
+        mv.push(vmov_r_s(0, 20));
+        mv.push(vmov_r_s(1, 21));
+        mv.push(dp_reg(0xE, 0x1, false, 0, 0, 1, 0, 0));
+        mv.push(vmov_r_s(1, 22));
+        mv.push(dp_reg(0xE, 0x1, false, 0, 0, 1, 0, 0));
+        mv.push(vmov_r_s(1, 23));
+        mv.push(dp_reg(0xE, 0x1, false, 0, 0, 1, 0, 0));
+        mv.push(0xE12F_FF1E);
+        mv[7] = br(0x0, false, 7, mv_done);
+
+        // 5. upper_reg_loop
+        let upper_save = (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
+        let mut upper = vec![
+            0xE92D_4000 | upper_save,
+            0, // ldr r7, [pc, #lit_prime] (idx 1)
+            0, // ldr r10, [pc, #lit_mix] (idx 2)
+            dp_reg(0xE, 0xD, false, 5, 0, 0, 0, 0),
+            dp_reg(0xE, 0xD, false, 6, 0, 1, 0, 0),
+            dp_reg(0xE, 0xD, false, 8, 0, 1, 0, 0),
+            dp_imm(0xE, 0xA, true, 0, 5, 0),
+            0, // beq done (idx 7)
+            dp_reg(0xE, 0x1, false, 6, 6, 6, 1, 13),
+            0xE009_0796, // mul r9, r6, r7
+            dp_reg(0xE, 0x1, false, 11, 5, 9, 0, 5),
+            dp_reg(0xE, 0x4, false, 6, 9, 11, 0, 0),
+            dp_reg(0xE, 0x1, false, 8, 8, 6, 0, 7),
+            dp_reg(0xE, 0x4, false, 8, 8, 10, 0, 0),
+            dp_reg(0xE, 0x1, false, 6, 6, 8, 1, 11),
+            dp_imm(0xE, 0x2, true, 5, 5, 1),
+            br(0x1, false, 16, 8),
+            dp_reg(0xE, 0x1, false, 0, 6, 8, 0, 0),
+            0xE8BD_8000 | upper_save,
+            0x0100_0193,
+            0x9E37_79B9,
+        ];
+        upper[1] = ldr_imm(7, 15, (19 - 1 - 2) * 4);
+        upper[2] = ldr_imm(10, 15, (20 - 2 - 2) * 4);
+        upper[7] = br(0x0, false, 7, 17);
+
+        // 6. struct_pagetable_burst
+        let ssave = (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+        let mut sburst = vec![
+            0xE92D_4000 | ssave,
+            dp_imm(0xE, 0xD, false, 11, 0, 0),
+            dp_imm(0xE, 0xA, true, 0, 1, 0),
+            0, // idx 3
+            dp_imm(0xE, 0xA, true, 0, 2, 0),
+            0, // idx 5
+            dp_reg(0xE, 0xD, false, 4, 0, 0, 0, 0), // outer (idx 6)
+            dp_reg(0xE, 0xD, false, 10, 0, 1, 0, 0),
+            ldr_imm(5, 4, 0), // inner (idx 8)
+            ldr_imm(6, 4, 4),
+            ldr_imm(7, 4, 8),
+            ldr_imm(8, 4, 12),
+            ldr_imm(9, 4, 16),
+            ldr_imm(12, 4, 20),
+            ldr_imm(3, 4, 24),
+            dp_reg(0xE, 0x4, false, 5, 5, 6, 0, 0),
+            dp_reg(0xE, 0x1, false, 6, 6, 7, 0, 0),
+            dp_reg(0xE, 0x4, false, 7, 7, 8, 0, 0),
+            dp_reg(0xE, 0x1, false, 8, 8, 9, 0, 0),
+            dp_reg(0xE, 0x4, false, 9, 9, 12, 0, 0),
+            dp_reg(0xE, 0x1, false, 12, 12, 3, 0, 0),
+            dp_reg(0xE, 0x4, false, 3, 3, 5, 0, 0),
+            dp_reg(0xE, 0x4, false, 11, 11, 3, 0, 0),
+            ldr_imm(3, 4, 28),
+            dp_reg(0xE, 0x1, false, 5, 5, 2, 0, 0),
+            dp_reg(0xE, 0x4, false, 6, 6, 3, 0, 0),
+            dp_reg(0xE, 0x4, false, 7, 7, 2, 0, 0),
+            dp_reg(0xE, 0x1, false, 8, 8, 3, 0, 0),
+            str_imm(5, 4, 32),
+            str_imm(6, 4, 36),
+            str_imm(7, 4, 40),
+            str_imm(8, 4, 44),
+            str_imm(9, 4, 48),
+            str_imm(12, 4, 52),
+            dp_reg(0xE, 0x1, false, 5, 3, 2, 0, 0),
+            dp_reg(0xE, 0x4, false, 12, 12, 3, 0, 0),
+            str_imm(5, 4, 56),
+            str_imm(12, 4, 60),
+            dp_reg(0xE, 0x1, false, 11, 11, 12, 0, 0),
+            dp_imm(0xE, 0x4, false, 4, 4, 64),
+            dp_imm(0xE, 0x2, true, 10, 10, 1),
+            br(0x1, false, 41, 8),
+            dp_imm(0xE, 0x2, true, 2, 2, 1),
+            br(0x1, false, 43, 6),
+            dp_reg(0xE, 0xD, false, 0, 0, 11, 0, 0),
+            0xE8BD_8000 | ssave,
+        ];
+        sburst[3] = br(0x0, false, 3, 44);
+        sburst[5] = br(0x0, false, 5, 44);
+
+        let default_opts = CompileOptions {
+            target: HostArch::AArch64,
+            pipeline: crate::runtime::CompilePipeline::Ir,
+            ..CompileOptions::default()
+        };
+        let mut turbo_opts = CompileOptions::turbo_fastmem(None)
+            .with_pipeline(crate::runtime::CompilePipeline::Ir);
+        turbo_opts.target = HostArch::AArch64;
+
+        let is_eor32_shifted = |w: u32, shift: u32, amount: u32| {
+            (w & 0xFF20_0000) == 0x4A00_0000
+                && ((w >> 22) & 3) == shift
+                && ((w >> 10) & 0x3F) == amount
+        };
+        let is_ldr32_uxtw_base_idx = |w: u32, xn: u32, wm: u32| {
+            (w & 0xFFE0_FC00) == 0xB860_4800
+                && ((w >> 5) & 31) == xn
+                && ((w >> 16) & 31) == wm
+        };
+
+        for (mode_name, opts) in [("default", default_opts), ("turbo", turbo_opts)] {
+            for (k_name, words) in [
+                ("alu_mix", &alu[..]),
+                ("fib", &fib[..]),
+                ("mem_stride", &mem_stride[..]),
+                ("matvec", &mv[..]),
+                ("upper_reg_loop", &upper[..]),
+                ("struct_pagetable_burst", &sburst[..]),
+            ] {
+                let (all, body_start, _) = compile_arm32_kernel(words, 0, opts);
+                let body = &all[body_start..];
+                let has_sub = body.iter().any(|&w| is_extra_frame_sub(w));
+                let has_mov_sp = body.contains(&mov_sp_x29);
+                let has_spill = body.iter().any(|&w| is_sp_load_or_store(w));
+                let has_ldp = body.iter().any(|&w| is_ldp_w(w));
+                let has_stp = body.iter().any(|&w| is_stp_w(w));
+
+                assert!(
+                    !has_sub && !has_mov_sp && !has_spill,
+                    "{k_name} ({mode_name}) unexpectedly used extra frame/spills: sub={has_sub} mov_sp={has_mov_sp} spill={has_spill}"
+                );
+                match k_name {
+                    "alu_mix" => {
+                        assert!(
+                            body.iter().any(|&w| is_eor32_shifted(w, 1, 13)),
+                            "alu_mix ({mode_name}) missing shifted eor lsr #13"
+                        );
+                        assert!(
+                            body.iter().any(|&w| is_eor32_shifted(w, 0, 5)),
+                            "alu_mix ({mode_name}) missing shifted eor lsl #5"
+                        );
+                    }
+                    "upper_reg_loop" => {
+                        for (sh, amt, label) in [
+                            (1, 13, "lsr #13"),
+                            (0, 5, "lsl #5"),
+                            (0, 7, "lsl #7"),
+                            (1, 11, "lsr #11"),
+                        ] {
+                            assert!(
+                                body.iter().any(|&w| is_eor32_shifted(w, sh, amt)),
+                                "upper_reg_loop ({mode_name}) missing shifted eor {label}"
+                            );
+                        }
+                    }
+                    "mem_stride" if mode_name == "turbo" => {
+                        assert!(
+                            body.iter().any(|&w| is_ldr32_uxtw_base_idx(w, 20, 4)),
+                            "mem_stride (turbo) missing ldr w*, [x20, w4, uxtw]"
+                        );
+                        assert!(
+                            body.contains(&a64::add32_imm(4, 4, 4, false)),
+                            "mem_stride (turbo) missing post-index sunk add w4, w4, #4"
+                        );
+                    }
+                    "fib" | "struct_pagetable_burst" => {
+                        assert!(
+                            has_ldp && has_stp,
+                            "{k_name} ({mode_name}) missing burst ldp/stp: ldp={has_ldp} stp={has_stp}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_use_coalesce_blocked_across_pagetable_mmio_and_w64() {
+        // 1) PageTable Store sits between Alu def and WriteGuestGpr(5, d):
+        //    MMIO callback must observe old ctx.r[5], so d must NOT coalesce into w5.
+        let mut f = IrFunction::new();
+        f.entry_guest_pc = 0x0010_0000;
+        let b0 = f.begin_block(0x0010_0000, false);
+        let r0 = f.alloc_vreg();
+        let r1 = f.alloc_vreg();
+        let d = f.alloc_vreg();
+        let sum = f.alloc_vreg();
+        let lr = f.alloc_vreg();
+        f.push_op(IrOp::ReadGuestGpr { dst: r0, reg: GuestReg(0) });
+        f.push_op(IrOp::ReadGuestGpr { dst: r1, reg: GuestReg(1) });
+        f.push_op(IrOp::Alu {
+            dst: d,
+            op: AluOp::Add,
+            lhs: r0,
+            rhs: r1,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        f.push_op(IrOp::Store {
+            base: r0,
+            disp: 0,
+            src: r1,
+            width: IrWidth::W32,
+            big_endian: false,
+            page_group: NO_PAGE_GROUP,
+        });
+        f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(5), src: d });
+        f.push_op(IrOp::Alu {
+            dst: sum,
+            op: AluOp::Add,
+            lhs: d,
+            rhs: r0,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: sum });
+        f.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        f.push_op(IrOp::Return { target: lr });
+        f.end_block(b0);
+
+        let mut sc = FnScratch::new();
+        let spills = analyze_and_allocate_vregs(
+            &f,
+            CompileOptions {
+                target: HostArch::AArch64,
+                memory_mode: MemoryMode::PageTable,
+                ..CompileOptions::default()
+            },
+            false,
+            &mut sc,
+        );
+        assert_ne!(
+            sc.vloc[d.index()],
+            VLoc::GuestGpr(5),
+            "must not coalesce into w5 across PageTable Store (MMIO sees old ctx.r[5])"
+        );
+        assert_eq!(
+            sc.vloc[d.index()],
+            VLoc::TempGpr(27),
+            "expected d to stay live in w27 (preserved across PageTable Store), spills={spills}"
+        );
+
+        // 2) W64 def must never coalesce into 32-bit GuestGpr or TempGpr.
+        let mut f64 = IrFunction::new();
+        f64.entry_guest_pc = 0x0010_0000;
+        let b0 = f64.begin_block(0x0010_0000, false);
+        let a = f64.alloc_vreg();
+        let b = f64.alloc_vreg();
+        let wide = f64.alloc_vreg();
+        let lo = f64.alloc_vreg();
+        let lr = f64.alloc_vreg();
+        f64.push_op(IrOp::ReadGuestGpr { dst: a, reg: GuestReg(0) });
+        f64.push_op(IrOp::ReadGuestGpr { dst: b, reg: GuestReg(1) });
+        f64.push_op(IrOp::Alu {
+            dst: wide,
+            op: AluOp::Add,
+            lhs: a,
+            rhs: b,
+            width: IrWidth::W64,
+            set_flags: FlagMask::NONE,
+        });
+        f64.push_op(IrOp::WriteGuestGpr { reg: GuestReg(4), src: wide });
+        f64.push_op(IrOp::Extend {
+            dst: lo,
+            src: wide,
+            from: IrWidth::W32,
+            to: IrWidth::W32,
+            signed: false,
+        });
+        f64.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: lo });
+        f64.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        f64.push_op(IrOp::Return { target: lr });
+        f64.end_block(b0);
+
+        let mut sc64 = FnScratch::new();
+        let spills64 = analyze_and_allocate_vregs(
+            &f64,
+            CompileOptions {
+                target: HostArch::AArch64,
+                memory_mode: MemoryMode::Fastmem { mask: None },
+                ..CompileOptions::default()
+            },
+            false,
+            &mut sc64,
+        );
+        assert!(
+            matches!(sc64.vloc[wide.index()], VLoc::Spill(_)),
+            "W64 def must spill, got {:?}",
+            sc64.vloc[wide.index()]
+        );
+        assert!(spills64 >= 1);
+    }
+
+    #[test]
+    fn page_group_with_intervening_alu_emits_valid_cold_replay() {
+        let mut f = IrFunction::new();
+        f.entry_guest_pc = 0x0010_0000;
+        let b0 = f.begin_block(0x0010_0000, false);
+        let base = f.alloc_vreg();
+        let v0 = f.alloc_vreg();
+        let v1 = f.alloc_vreg();
+        let sh = f.alloc_vreg();
+        let mix = f.alloc_vreg();
+        let lr = f.alloc_vreg();
+        f.push_op(IrOp::ReadGuestGpr { dst: base, reg: GuestReg(4) });
+        f.push_op(IrOp::Load {
+            dst: v0,
+            base,
+            disp: 0,
+            width: IrWidth::W32,
+            signed: false,
+            big_endian: false,
+            page_group: 0,
+        });
+        f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(5), src: v0 });
+        f.push_op(IrOp::ShiftImm {
+            dst: sh,
+            kind: ShiftKind::Lsl,
+            src: v0,
+            amount: 3,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        f.push_op(IrOp::Load {
+            dst: v1,
+            base,
+            disp: 4,
+            width: IrWidth::W32,
+            signed: false,
+            big_endian: false,
+            page_group: 0,
+        });
+        f.push_op(IrOp::Alu {
+            dst: mix,
+            op: AluOp::Add,
+            lhs: v1,
+            rhs: sh,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: mix });
+        f.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        f.push_op(IrOp::Return { target: lr });
+        f.end_block(b0);
+        f.page_groups.push(PageGroupInfo {
+            base,
+            min_disp: 0,
+            span: 8,
+            is_write: false,
+            count: 2,
+        });
+
+        let img = compile_ir_function_a64(
+            &f,
+            CompileOptions {
+                target: HostArch::AArch64,
+                memory_mode: MemoryMode::PageTable,
+                ..CompileOptions::default()
+            },
+            RegCacheConfig::aarch64_arm32(),
+        );
+        let objdump = "/usr/bin/aarch64-linux-gnu-objdump";
+        if std::path::Path::new(objdump).exists() {
+            let bin = std::env::temp_dir().join(format!("quench-pg-alu-{}.bin", std::process::id()));
+            let body_bytes = &img.code[img.entries[0].1 as usize..];
+            std::fs::write(&bin, body_bytes).unwrap();
+            let out = std::process::Command::new(objdump)
+                .args(["-D", "-b", "binary", "-m", "aarch64", bin.to_str().unwrap()])
+                .output()
+                .unwrap();
+            std::fs::remove_file(&bin).ok();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(!text.contains(".inst"), "invalid instruction in page_group replay:\n{text}");
+            assert!(
+                text.matches("lsl").count() >= 2,
+                "expected shift in both hot path and cold replay:\n{text}"
+            );
+            assert!(
+                text.matches("bl\t").count() >= 2,
+                "expected two SlowRead32 calls in cold replay:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn temp_gpr_respects_clobber_masks_across_ops_and_page_group() {
+        let opts_pt = CompileOptions {
+            target: HostArch::AArch64,
+            memory_mode: MemoryMode::PageTable,
+            ..CompileOptions::default()
+        };
+        let opts_fm = CompileOptions {
+            target: HostArch::AArch64,
+            memory_mode: MemoryMode::Fastmem { mask: None },
+            ..CompileOptions::default()
+        };
+        let check_no_temp_clobber = |op_mid: IrOp, opts: CompileOptions, forbidden_temps: &[u8]| {
+            let mut f = IrFunction::new();
+            f.entry_guest_pc = 0x0010_0000;
+            let b0 = f.begin_block(0x0010_0000, false);
+            let r0 = f.alloc_vreg();
+            let r1 = f.alloc_vreg();
+            let r2 = f.alloc_vreg();
+            let t = f.alloc_vreg();
+            let sum = f.alloc_vreg();
+            let sum2 = f.alloc_vreg();
+            let lr = f.alloc_vreg();
+            f.push_op(IrOp::ReadGuestGpr { dst: r0, reg: GuestReg(0) });
+            f.push_op(IrOp::ReadGuestGpr { dst: r1, reg: GuestReg(1) });
+            f.push_op(IrOp::AluImm {
+                dst: t,
+                op: AluOp::Add,
+                lhs: r0,
+                imm: 7,
+                width: IrWidth::W32,
+                set_flags: FlagMask::NONE,
+            });
+            // Clobber r0 and read r2 before overwriting r2 so `t` cannot alias r0 or borrow w2,
+            // forcing TempGpr or Spill.
+            f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: r1 });
+            f.push_op(op_mid);
+            f.push_op(IrOp::ReadGuestGpr { dst: r2, reg: GuestReg(2) });
+            f.push_op(IrOp::Alu {
+                dst: sum,
+                op: AluOp::Add,
+                lhs: t,
+                rhs: r1,
+                width: IrWidth::W32,
+                set_flags: FlagMask::NONE,
+            });
+            f.push_op(IrOp::Alu {
+                dst: sum2,
+                op: AluOp::Xor,
+                lhs: sum,
+                rhs: r2,
+                width: IrWidth::W32,
+                set_flags: FlagMask::NONE,
+            });
+            f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(2), src: sum2 });
+            f.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+            f.push_op(IrOp::Return { target: lr });
+            f.end_block(b0);
+
+            let mut sc = FnScratch::new();
+            let _ = analyze_and_allocate_vregs(&f, opts, false, &mut sc);
+            if let VLoc::TempGpr(reg) = sc.vloc[t.index()] {
+                assert!(
+                    !forbidden_temps.contains(&reg),
+                    "TempGpr({reg}) unlawfully lived across {op_mid:?}"
+                );
+            }
+        };
+
+        let dummy_v = VReg(0);
+        let dummy_f = VReg(1);
+        check_no_temp_clobber(
+            IrOp::Shift { dst: VReg::NONE, kind: ShiftKind::Lsl, src: dummy_v, amount: dummy_f, width: IrWidth::W32, set_flags: FlagMask::NONE },
+            opts_fm,
+            &[25, 26],
+        );
+        check_no_temp_clobber(
+            IrOp::MulWide { dst_lo: VReg::NONE, dst_hi: VReg::NONE, lhs: dummy_v, rhs: dummy_f, acc_lo: VReg::NONE, acc_hi: VReg::NONE, signed: false, set_flags: FlagMask::NONE },
+            opts_fm,
+            &[25, 26],
+        );
+        check_no_temp_clobber(
+            IrOp::LoadFusedAlu { dst: VReg::NONE, op: FusedAluOp::Add, acc: dummy_v, base: dummy_f, disp: 0, width: IrWidth::W32, set_flags: FlagMask::NONE },
+            opts_fm,
+            &[25],
+        );
+        check_no_temp_clobber(
+            IrOp::LoadFusedAlu { dst: VReg::NONE, op: FusedAluOp::Add, acc: dummy_v, base: dummy_f, disp: 0, width: IrWidth::W32, set_flags: FlagMask::NONE },
+            opts_pt,
+            &[25, 26],
+        );
+        check_no_temp_clobber(
+            IrOp::FpCmp { lhs: dummy_v, rhs: VReg::NONE, double: false, quiet: true },
+            opts_fm,
+            &[25],
+        );
+        check_no_temp_clobber(
+            IrOp::WriteGuestFpscr { src: dummy_v },
+            opts_fm,
+            &[25],
+        );
+
+        // Inside a validated PageTable page_group where `t` is NOT `info.base`: all three temps are forbidden.
+        let mut fg = IrFunction::new();
+        fg.entry_guest_pc = 0x0010_0000;
+        let b0 = fg.begin_block(0x0010_0000, false);
+        let r0 = fg.alloc_vreg();
+        let r1 = fg.alloc_vreg();
+        let t = fg.alloc_vreg();
+        let l0 = fg.alloc_vreg();
+        let l1 = fg.alloc_vreg();
+        let sum = fg.alloc_vreg();
+        let lr = fg.alloc_vreg();
+        fg.push_op(IrOp::ReadGuestGpr { dst: r0, reg: GuestReg(0) });
+        fg.push_op(IrOp::ReadGuestGpr { dst: r1, reg: GuestReg(1) });
+        fg.push_op(IrOp::AluImm {
+            dst: t,
+            op: AluOp::Add,
+            lhs: r0,
+            imm: 9,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        fg.push_op(IrOp::Load { dst: l0, base: r1, disp: 0, width: IrWidth::W32, signed: false, big_endian: false, page_group: 0 });
+        fg.push_op(IrOp::Load { dst: l1, base: r1, disp: 4, width: IrWidth::W32, signed: false, big_endian: false, page_group: 0 });
+        fg.push_op(IrOp::Alu { dst: sum, op: AluOp::Add, lhs: t, rhs: l1, width: IrWidth::W32, set_flags: FlagMask::NONE });
+        fg.push_op(IrOp::WriteGuestGpr { reg: GuestReg(2), src: sum });
+        fg.push_op(IrOp::WriteGuestGpr { reg: GuestReg(3), src: l0 });
+        fg.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        fg.push_op(IrOp::Return { target: lr });
+        fg.end_block(b0);
+        fg.page_groups.push(PageGroupInfo { base: r1, min_disp: 0, span: 8, is_write: false, count: 2 });
+        let mut scg = FnScratch::new();
+        let _ = analyze_and_allocate_vregs(&fg, opts_pt, false, &mut scg);
+        assert!(
+            !matches!(scg.vloc[t.index()], VLoc::TempGpr(_)),
+            "unrelated value must not live in TempGpr across PageTable page_group, got {:?}",
+            scg.vloc[t.index()]
+        );
+    }
+
+    #[test]
+    fn page_group_elides_push_sp_update_via_w27() {
+        let opts_pt = CompileOptions {
+            target: HostArch::AArch64,
+            memory_mode: MemoryMode::PageTable,
+            ..CompileOptions::default()
+        };
+        let mut f = IrFunction::new();
+        f.entry_guest_pc = 0x0010_0000;
+        let b0 = f.begin_block(0x0010_0000, false);
+        let old_sp = f.alloc_vreg();
+        let new_sp = f.alloc_vreg();
+        let r4 = f.alloc_vreg();
+        let r5 = f.alloc_vreg();
+        let lr = f.alloc_vreg();
+        f.push_op(IrOp::ReadGuestGpr { dst: old_sp, reg: GuestReg(13) });
+        f.push_op(IrOp::ReadGuestGpr { dst: r4, reg: GuestReg(4) });
+        f.push_op(IrOp::ReadGuestGpr { dst: r5, reg: GuestReg(5) });
+        let sub_idx = f.ops.len();
+        f.push_op(IrOp::AluImm {
+            dst: new_sp,
+            op: AluOp::Sub,
+            lhs: old_sp,
+            imm: 16,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        f.push_op(IrOp::Store {
+            base: old_sp,
+            disp: -16,
+            src: r4,
+            width: IrWidth::W32,
+            big_endian: false,
+            page_group: 0,
+        });
+        f.push_op(IrOp::Store {
+            base: old_sp,
+            disp: -12,
+            src: r5,
+            width: IrWidth::W32,
+            big_endian: false,
+            page_group: 0,
+        });
+        f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(13), src: new_sp });
+        f.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        f.push_op(IrOp::Return { target: lr });
+        f.end_block(b0);
+        f.page_groups.push(PageGroupInfo {
+            base: old_sp,
+            min_disp: -16,
+            span: 8,
+            is_write: true,
+            count: 2,
+        });
+
+        let mut sc = FnScratch::new();
+        let spills = analyze_and_allocate_vregs(&f, opts_pt, false, &mut sc);
+        assert_eq!(spills, 0, "expected zero spills across push page_group");
+        assert!(sc.fused_skip[sub_idx], "expected AluImm(Sub, old_sp, 16) to be skipped");
+        assert_eq!(
+            sc.vloc[new_sp.index()],
+            VLoc::TempGpr(27),
+            "expected new_sp to reuse w27 from page_group"
+        );
+    }
+
+    #[test]
+    fn dead_gpr_borrow_never_clobbers_live_or_mmio_observed_gpr() {
+        let opts_fm = CompileOptions {
+            target: HostArch::AArch64,
+            memory_mode: MemoryMode::Fastmem { mask: None },
+            ..CompileOptions::default()
+        };
+        let opts_pt = CompileOptions {
+            target: HostArch::AArch64,
+            memory_mode: MemoryMode::PageTable,
+            ..CompileOptions::default()
+        };
+
+        // Helper builds: r0 = r0; r1 = r1; t = r0 + 7; r0 = r1; [mid]; sum = t + r1; r2 = sum; ret lr.
+        let run_case = |opts: CompileOptions, mid: Option<IrOp>, read_r2_before_write: bool| {
+            let mut f = IrFunction::new();
+            f.entry_guest_pc = 0x0010_0000;
+            let b0 = f.begin_block(0x0010_0000, false);
+            let r0 = f.alloc_vreg();
+            let r1 = f.alloc_vreg();
+            let t = f.alloc_vreg();
+            let sum = f.alloc_vreg();
+            let lr = f.alloc_vreg();
+            f.push_op(IrOp::ReadGuestGpr { dst: r0, reg: GuestReg(0) });
+            f.push_op(IrOp::ReadGuestGpr { dst: r1, reg: GuestReg(1) });
+            f.push_op(IrOp::AluImm {
+                dst: t,
+                op: AluOp::Add,
+                lhs: r0,
+                imm: 7,
+                width: IrWidth::W32,
+                set_flags: FlagMask::NONE,
+            });
+            f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: r1 });
+            if let Some(m) = mid {
+                f.push_op(m);
+            }
+            if read_r2_before_write {
+                let r2 = f.alloc_vreg();
+                let sum2 = f.alloc_vreg();
+                f.push_op(IrOp::ReadGuestGpr { dst: r2, reg: GuestReg(2) });
+                f.push_op(IrOp::Alu {
+                    dst: sum,
+                    op: AluOp::Add,
+                    lhs: t,
+                    rhs: r1,
+                    width: IrWidth::W32,
+                    set_flags: FlagMask::NONE,
+                });
+                f.push_op(IrOp::Alu {
+                    dst: sum2,
+                    op: AluOp::Xor,
+                    lhs: sum,
+                    rhs: r2,
+                    width: IrWidth::W32,
+                    set_flags: FlagMask::NONE,
+                });
+                f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(2), src: sum2 });
+            } else {
+                f.push_op(IrOp::Alu {
+                    dst: sum,
+                    op: AluOp::Add,
+                    lhs: t,
+                    rhs: r1,
+                    width: IrWidth::W32,
+                    set_flags: FlagMask::NONE,
+                });
+                f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(2), src: sum });
+            }
+            f.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+            f.push_op(IrOp::Return { target: lr });
+            f.end_block(b0);
+
+            let mut sc = FnScratch::new();
+            let _ = analyze_and_allocate_vregs(&f, opts, false, &mut sc);
+            sc.vloc[t.index()]
+        };
+
+        // (a) In Fastmem, r2 is overwritten before any read, so `t` borrows w2.
+        assert_eq!(run_case(opts_fm, None, false), VLoc::GuestGpr(2));
+
+        // (b) In PageTable, a Load/Store between def and WriteGuestGpr(2) may observe ctx.r[2].
+        let pt_load = IrOp::Load {
+            dst: VReg::NONE,
+            base: VReg(1),
+            disp: 0,
+            width: IrWidth::W32,
+            signed: false,
+            big_endian: false,
+            page_group: NO_PAGE_GROUP,
+        };
+        let pt_store = IrOp::Store {
+            base: VReg(1),
+            disp: 0,
+            src: VReg(1),
+            width: IrWidth::W32,
+            big_endian: false,
+            page_group: NO_PAGE_GROUP,
+        };
+        assert_ne!(run_case(opts_pt, Some(pt_load), false), VLoc::GuestGpr(2));
+        assert_ne!(run_case(opts_pt, Some(pt_store), false), VLoc::GuestGpr(2));
+
+        // (c) Reading r2 before WriteGuestGpr(2) makes r2 live, so `t` must NOT borrow w2.
+        assert_ne!(run_case(opts_fm, None, true), VLoc::GuestGpr(2));
+
+        // (d) BranchCond before WriteGuestGpr(2) resets dead_mask, so `t` must NOT borrow w2;
+        //     and an active ReadGuestGpr(2) interval overlapping `t` also blocks borrowing w2.
+        let mut fb = IrFunction::new();
+        fb.entry_guest_pc = 0x0010_0000;
+        let b0 = fb.begin_block(0x0010_0000, false);
+        let r0 = fb.alloc_vreg();
+        let r1 = fb.alloc_vreg();
+        let t = fb.alloc_vreg();
+        let sum = fb.alloc_vreg();
+        let lr = fb.alloc_vreg();
+        fb.push_op(IrOp::ReadGuestGpr { dst: r0, reg: GuestReg(0) });
+        fb.push_op(IrOp::ReadGuestGpr { dst: r1, reg: GuestReg(1) });
+        fb.push_op(IrOp::AluImm {
+            dst: t,
+            op: AluOp::Add,
+            lhs: r0,
+            imm: 7,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        fb.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: r1 });
+        fb.push_op(IrOp::BranchCond { cond: IrCond::Eq, target_block: 1, fallthrough_block: 1 });
+        fb.push_op(IrOp::Alu {
+            dst: sum,
+            op: AluOp::Add,
+            lhs: t,
+            rhs: r1,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        fb.push_op(IrOp::WriteGuestGpr { reg: GuestReg(2), src: sum });
+        fb.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        fb.push_op(IrOp::Return { target: lr });
+        fb.end_block(b0);
+        let b1 = fb.begin_block(0x0010_0020, false);
+        let lr1 = fb.alloc_vreg();
+        fb.push_op(IrOp::ReadGuestGpr { dst: lr1, reg: GuestReg(14) });
+        fb.push_op(IrOp::Return { target: lr1 });
+        fb.end_block(b1);
+        let mut scb = FnScratch::new();
+        let _ = analyze_and_allocate_vregs(&fb, opts_fm, false, &mut scb);
+        assert_ne!(scb.vloc[t.index()], VLoc::GuestGpr(2));
+
+        // Active ReadGuestGpr(2) interval overlapping `t` while `r2` is written later in the block.
+        let mut fo = IrFunction::new();
+        fo.entry_guest_pc = 0x0010_0000;
+        let ob0 = fo.begin_block(0x0010_0000, false);
+        let r0 = fo.alloc_vreg();
+        let r1 = fo.alloc_vreg();
+        let r2 = fo.alloc_vreg();
+        let t = fo.alloc_vreg();
+        let sum = fo.alloc_vreg();
+        let lr = fo.alloc_vreg();
+        fo.push_op(IrOp::ReadGuestGpr { dst: r0, reg: GuestReg(0) });
+        fo.push_op(IrOp::ReadGuestGpr { dst: r1, reg: GuestReg(1) });
+        fo.push_op(IrOp::ReadGuestGpr { dst: r2, reg: GuestReg(2) });
+        fo.push_op(IrOp::AluImm {
+            dst: t,
+            op: AluOp::Add,
+            lhs: r0,
+            imm: 7,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        fo.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: r1 });
+        fo.push_op(IrOp::Alu {
+            dst: sum,
+            op: AluOp::Add,
+            lhs: t,
+            rhs: r2,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        fo.push_op(IrOp::WriteGuestGpr { reg: GuestReg(2), src: sum });
+        fo.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        fo.push_op(IrOp::Return { target: lr });
+        fo.end_block(ob0);
+        let mut sco = FnScratch::new();
+        let _ = analyze_and_allocate_vregs(&fo, opts_fm, false, &mut sco);
+        assert_ne!(sco.vloc[t.index()], VLoc::GuestGpr(2));
+    }
+
+    #[test]
+    fn temp_gpr_27_page_group_store_src_eq_base_and_cold_w64() {
+        let opts_pt = CompileOptions {
+            target: HostArch::AArch64,
+            memory_mode: MemoryMode::PageTable,
+            ..CompileOptions::default()
+        };
+
+        // 1) `min_disp = -16` overwrites w27 with `d - 16` at page_group entry, so a Store with
+        //    `src == d` inside the group must NOT allocate `d` to `TempGpr(27)`.
+        let mut f = IrFunction::new();
+        f.entry_guest_pc = 0x0010_0000;
+        let b0 = f.begin_block(0x0010_0000, false);
+        let r0 = f.alloc_vreg();
+        let r1 = f.alloc_vreg();
+        let r4 = f.alloc_vreg();
+        let d = f.alloc_vreg();
+        let lr = f.alloc_vreg();
+        f.push_op(IrOp::ReadGuestGpr { dst: r0, reg: GuestReg(0) });
+        f.push_op(IrOp::ReadGuestGpr { dst: r1, reg: GuestReg(1) });
+        f.push_op(IrOp::ReadGuestGpr { dst: r4, reg: GuestReg(4) });
+        f.push_op(IrOp::AluImm {
+            dst: d,
+            op: AluOp::Add,
+            lhs: r0,
+            imm: 16,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: r1 });
+        f.push_op(IrOp::Store {
+            base: d,
+            disp: -16,
+            src: d,
+            width: IrWidth::W32,
+            big_endian: false,
+            page_group: 0,
+        });
+        f.push_op(IrOp::Store {
+            base: d,
+            disp: -12,
+            src: r4,
+            width: IrWidth::W32,
+            big_endian: false,
+            page_group: 0,
+        });
+        f.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        f.push_op(IrOp::Return { target: lr });
+        f.end_block(b0);
+        f.page_groups.push(PageGroupInfo {
+            base: d,
+            min_disp: -16,
+            span: 8,
+            is_write: true,
+            count: 2,
+        });
+        let mut sc = FnScratch::new();
+        let _ = analyze_and_allocate_vregs(&f, opts_pt, false, &mut sc);
+        assert_ne!(
+            sc.vloc[d.index()],
+            VLoc::TempGpr(27),
+            "Store with src == info.base in min_disp != 0 page_group must not use TempGpr(27)"
+        );
+
+        // 2) `emit_cold_write` for `W64` inside a `min_disp = 0` page_group must read `TempGpr(27)`
+        //    into `w25` BEFORE overwriting `w27` with the element address `w16`.
+        let mut f64w = IrFunction::new();
+        f64w.entry_guest_pc = 0x0010_0000;
+        let wb0 = f64w.begin_block(0x0010_0000, false);
+        let r0 = f64w.alloc_vreg();
+        let r1 = f64w.alloc_vreg();
+        let r4 = f64w.alloc_vreg();
+        let d = f64w.alloc_vreg();
+        let lr = f64w.alloc_vreg();
+        f64w.push_op(IrOp::ReadGuestGpr { dst: r0, reg: GuestReg(0) });
+        f64w.push_op(IrOp::ReadGuestGpr { dst: r1, reg: GuestReg(1) });
+        f64w.push_op(IrOp::ReadGuestGpr { dst: r4, reg: GuestReg(4) });
+        f64w.push_op(IrOp::AluImm {
+            dst: d,
+            op: AluOp::Add,
+            lhs: r0,
+            imm: 16,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        f64w.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: r1 });
+        f64w.push_op(IrOp::Store {
+            base: d,
+            disp: 0,
+            src: r4,
+            width: IrWidth::W32,
+            big_endian: false,
+            page_group: 0,
+        });
+        f64w.push_op(IrOp::Store {
+            base: d,
+            disp: 8,
+            src: d,
+            width: IrWidth::W64,
+            big_endian: false,
+            page_group: 0,
+        });
+        f64w.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        f64w.push_op(IrOp::Return { target: lr });
+        f64w.end_block(wb0);
+        f64w.page_groups.push(PageGroupInfo {
+            base: d,
+            min_disp: 0,
+            span: 16,
+            is_write: true,
+            count: 2,
+        });
+        let empty = AddrBitSet::empty();
+        let mut scw = FnScratch::new();
+        emit_ir_function(&f64w, opts_pt, &empty, &empty, &empty, false, false, None, &mut scw);
+        assert_eq!(
+            scw.vloc[d.index()],
+            VLoc::TempGpr(27),
+            "expected d to allocate to TempGpr(27) in min_disp=0 page_group"
+        );
+        let words = &scw.buf.words[scw.body_entry_word as usize..];
+        let read_pos = words
+            .iter()
+            .position(|&w| w == a64::mov32(25, 27))
+            .expect("expected mov w25, w27 in cold W64 replay");
+        let clob_pos = words
+            .iter()
+            .position(|&w| w == a64::mov32(27, 16))
+            .expect("expected mov w27, w16 in cold W64 replay");
+        assert!(
+            read_pos < clob_pos,
+            "emit_cold_write(W64) clobbered w27 before reading TempGpr(27)"
+        );
     }
 }
