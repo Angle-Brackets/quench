@@ -235,46 +235,59 @@ Measured on **AMD Ryzen 5 5600X** (`x86_64` Linux), `cargo run --release -p quen
   - `ALU mix` (`0.172 ms`), `upper_reg_loop` (`0.280 ms`), `mem_stride` Default (`1.450` vs `1.455 ms`), `matvec` Default (**`0.070 ms`, 110% of `gcc -O2`** — matching Direct via hoisted `ArmVfpVectorGuard`, `vfp_ptr_reg`, 12-slot locking, and in-place FP lowering), and `matvec` Turbo (`0.071 ms`, 108% of `gcc -O2`) match Direct.
   - On `fib(28)`, interprocedural `callee_kills_flags`, delayed `STM` writeback, direct `WriteGuestGpr` stores, and 64-bit `LDM`/`STM` pair coalescing brought IR within **8.4% of Direct in Default** (`3.128` vs `2.885 ms`) and **5.7% in Turbo** (`1.548` vs `1.465 ms`, **4.5× faster** than recomp-to-C `-O2`).
   - On `mem_stride` Turbo, IR measured `0.808 ms` (88% of `gcc -O2`, vs Direct `0.853 ms` in the same run; both bounce within ~`0.71–0.85 ms` across runs).
-  - The Stage 2 IR `aarch64` backend is cross-checked (`cargo clippy --target aarch64-unknown-linux-gnu --workspace --all-targets -- -D warnings`) and statically audited via `aarch64-linux-gnu-objdump` (`crates/quench/tests/audit_a64.rs`). Native AArch64 runtime benchmarks below reflect Stage 1 `direct` from CI run `51775258034` (`9c5ebdd`) until the Stage 2 CI run completes.
+  - On GitHub Actions CI `ubuntu-latest` (`x86_64`, run `51817323190`, `4405994`), IR matched or slightly edged Direct on `ALU mix` (`0.195 ms`), `matvec` (`0.077 ms`), `mem_stride` (`1.475`/`0.811 ms` vs `1.684`/`0.817 ms`), `upper_reg_loop` (`1.01×`/`1.01×`), and `struct_pagetable_burst` Turbo (`0.255` vs `0.265 ms`, `1.04×`), while trailing slightly on `fib(28)` (`2.274`/`1.461 ms` vs `2.182`/`1.395 ms`) and `struct_pagetable_burst` Default (`0.551` vs `0.459 ms`).
 
-### Native AArch64 Benchmarks (GitHub Actions CI — Stage 1 `direct`)
+### Native AArch64 Benchmarks (GitHub Actions CI — Stage 2 Direct vs IR)
 
-Verified in CI run `51775258034` (`9c5ebdd`; all 4 jobs passing: `macos-26-arm64`, `ubuntu-24.04-arm`, `ubuntu-26.04`, `windows-latest`). All checksums matched across every compiler and mode (`0x928596D1`, `0x0004D973`, `0x61090000`, `0x81000536`).
+Verified in CI run `51817323190` (`4405994`; **4/4 jobs passing**: `macos-latest`, `ubuntu-24.04-arm`, `ubuntu-latest`, `windows-latest`). All 6 checksums matched identically across Direct, IR, and C baselines (`0x928596D1`, `0x0004D973`, `0x61090000`, `0x81000536`, `0xA2E40CD5`, `0x41300000`).
 
-#### macOS Apple Silicon (`macos-26-arm64`, `MAP_JIT`)
+#### macOS Apple Silicon (`macos-latest`, `MAP_JIT`)
 
-- **Compile throughput:** 2 MiB in **99.36 ms** (`215.57 MB/s` host, `20.43 MiB`, `10.21x`); 4 MiB in **166.87 ms** (`257.61 MB/s` host, `40.99 MiB`, `10.25x`).
-- **200-fn `--compare-cc`:** Quench **0.41 ms** (`493,320` funcs/s, `100.7 KiB`) vs `gcc -O0` `183.47 ms` (`452.5x`), `gcc -O2` `350.39 ms` (`864.3x`), `clang -O2` `341.23 ms`.
+- **Compile throughput:** 2 MiB — `direct` **47.18 ms** (`44.45 MB/s` guest, `454.02 MB/s` host, `20.43 MiB`, `10.21x`), `ir` **78.63 ms** (`26.67 MB/s` guest, `328.16 MB/s` host, `24.61 MiB`, `12.30x`). 4 MiB — `direct` **106.27 ms** (`39.47 MB/s` guest, `404.49 MB/s` host, `40.99 MiB`, `10.25x`), `ir` **164.16 ms** (`25.55 MB/s` guest, `315.27 MB/s` host, `49.36 MiB`, `12.34x`).
+- **200-fn `--compare-cc`:** `direct` **0.58 ms** (`346,320` funcs/s, `100.7 KiB`, `299.1x` `-O0`, `587.9x` `-O2`), `ir` **1.20 ms** (`166,027` funcs/s, `132.1 KiB`, `143.4x` `-O0`, `281.8x` `-O2`) vs `gcc -O0` `172.74 ms`, `gcc -O2` `339.50 ms`, `clang -O2` `299.11 ms`.
 
-| Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Quench (Default) | Quench (Turbo) |
-|--------|-----------------:|-----------------:|------------------:|-----------------:|---------------:|
-| ALU mix (100k) | 0.272 ms (100%) | 0.268 ms (101%) | 0.286 ms (95%) | **0.268 ms (101%)** | 0.306 ms (89%)* |
-| Recursive `fib(28)` | 0.907 ms (100%) | 0.849 ms (107%) | 3.674 ms (25%) | **2.783 ms (33%)** | **0.969 ms (94%)** |
-| Mem stride sum (64K x200) | 0.119 ms (100%)† | 0.118 ms (100%) | 1.894 ms (6%) | **3.048 ms (4%)** | **0.959 ms (12%)** |
-| VFPv2 4x4 matvec (25k) | 0.137 ms (100%) | 0.135 ms (101%) | 0.135 ms (101%) | **0.133 ms (103%)** | **0.129 ms (107%)** |
+| Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) |
+|--------|-----------------:|-----------------:|------------------:|-----------------:|---------------:|-------------:|-----------:|
+| ALU mix (100k) | 0.257 ms (100%) | 0.257 ms (100%) | 0.257 ms (100%) | **0.228 ms (112%)** | **0.228 ms (112%)** | 0.479 ms (54%) | 0.472 ms (54%) |
+| Recursive `fib(28)` | 0.860 ms (100%) | 0.836 ms (103%) | 3.088 ms (28%) | **2.437 ms (35%)** | **0.957 ms (90%)** | 2.731 ms (31%) | 2.166 ms (40%) |
+| Mem stride sum (64K x200) | 0.118 ms (100%)† | 0.118 ms (100%) | 1.895 ms (6%) | **2.686 ms (4%)** | **0.937 ms (13%)** | 4.292 ms (3%) | 4.495 ms (3%) |
+| VFPv2 4x4 matvec (25k) | 0.128 ms (100%) | 0.126 ms (101%) | 0.126 ms (101%) | **0.119 ms (107%)** | **0.119 ms (107%)** | **0.124 ms (103%)** | **0.129 ms (99%)** |
 
-- **Vs Recomp-to-C `-O2`:** `Quench (Turbo)` is **3.8× faster** on `fib(28)`, **2.0× faster** on `mem_stride`, and matches/slightly edges `matvec` (`0.129` vs `0.135 ms`).
-- **Lazy 200-fn latency (`bench --lazy`):** **2.62 µs** min / **4.38 µs** p50 / **7.92 µs** p95 / **13.67 µs** p99 / `5525.25 µs` max (single shared-VM preemption spike; `82.9 KiB`, 1 slab, 0 rejected misses). Warm Lazy vs AOT: ALU `95%`/`97%`, `fib` `125%`/`115%`, `mem_stride` `93%`/`99%`, `matvec` `109%`/`92%`.
+| Targeted Kernel | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) | IR vs Direct (Def) | IR vs Direct (Turbo) |
+|-----------------|-----------------:|---------------:|-------------:|-----------:|-------------------:|---------------------:|
+| `upper_reg_loop` (100k, `r5..r11`) | 0.371 ms | 0.371 ms | 0.952 ms | 0.907 ms | 0.39x | 0.41x |
+| `struct_pagetable_burst` (64K x 8r/8w) | 0.384 ms | 0.115 ms | 0.649 ms | 0.515 ms | 0.59x | 0.22x |
 
-*\*Shared-runner jitter on `ALU mix`: in the separate `bench --lazy` warm pass on the same runner, AOT measured `0.245 ms` (Default) / `0.246 ms` (Turbo) and Lazy measured `0.259 ms` / `0.253 ms`.*
-*†`gcc -O2` auto-vectorized integer summation on `macos-26-arm64` (`0.119 ms` vs `-O3` `0.118 ms`).*
+- **Lazy 200-fn latency (`bench --lazy --pipeline both`):**
+  - `direct`: **2.33 µs** min / **3.33 µs** p50 / **7.04 µs** p95 / **9.67 µs** p99 / `219.50 µs` max (`82.9 KiB`, 1 slab, 0 rejected). Warm Lazy vs AOT: `100%`/`100%` ALU, `108%`/`99%` `fib(28)`, `100%`/`101%` `mem_stride`, `100%`/`100%` `matvec`.
+  - `ir`: **4.71 µs** min / **6.67 µs** p50 / **11.29 µs** p95 / **22.62 µs** p99 / `132.58 µs` max (`102.0 KiB`, 1 slab, 0 rejected). Warm Lazy vs AOT: `100%`/`100%` ALU, `114%`/`100%` `fib(28)`, `100%`/`100%` `mem_stride`, `100%`/`100%` `matvec`.
+
+*†`gcc -O2` auto-vectorized integer summation on `macos-latest` (`0.118 ms` vs `-O3` `0.118 ms`).*
 
 #### Linux aarch64 (`ubuntu-24.04-arm`, `mprotect(RX)` + `dc cvau`/`ic ivau`)
 
-- **Compile throughput:** 2 MiB in **115.24 ms** (`185.86 MB/s` host, `20.43 MiB`, `10.21x`); 4 MiB in **252.54 ms** (`170.21 MB/s` host, `40.99 MiB`, `10.25x`).
-- **200-fn `--compare-cc`:** Quench **0.46 ms** (`435,421` funcs/s, `100.7 KiB`) vs `gcc -O0` `250.98 ms` (`546.4x`), `gcc -O2` `1,255.93 ms` (`2,734.3x`), `clang -O2` `2,137.84 ms`.
+- **Compile throughput:** 2 MiB — `direct` **113.86 ms** (`18.42 MB/s` guest, `188.11 MB/s` host, `20.43 MiB`, `10.21x`), `ir` **191.61 ms** (`10.95 MB/s` guest, `134.66 MB/s` host, `24.61 MiB`, `12.30x`). 4 MiB — `direct` **242.88 ms** (`17.27 MB/s` guest, `176.98 MB/s` host, `40.99 MiB`, `10.25x`), `ir` **396.06 ms** (`10.59 MB/s` guest, `130.67 MB/s` host, `49.36 MiB`, `12.34x`).
+- **200-fn `--compare-cc`:** `direct` **0.48 ms** (`413,212` funcs/s, `100.7 KiB`, `3,107.1x` `-O0`, `2,640.3x` `-O2`), `ir` **1.49 ms** (`134,166` funcs/s, `132.1 KiB`, `1,008.9x` `-O0`, `857.3x` `-O2`) vs `gcc -O0` `1,503.90 ms`, `gcc -O2` `1,277.94 ms`, `clang -O2` `2,570.79 ms`.
 
-| Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Quench (Default) | Quench (Turbo) |
-|--------|-----------------:|-----------------:|------------------:|-----------------:|---------------:|
-| ALU mix (100k) | 0.147 ms (100%) | 0.147 ms (100%) | 0.147 ms (100%) | **0.147 ms (100%)** | **0.147 ms (100%)** |
-| Recursive `fib(28)` | 0.729 ms (100%) | 0.725 ms (101%) | 6.872 ms (11%) | **2.778 ms (26%)** | **1.342 ms (54%)** |
-| Mem stride sum (64K x200) | 1.174 ms (100%)‡ | 0.484 ms (243%) | 2.761 ms (43%) | **2.898 ms (41%)** | **1.207 ms (97%)** |
-| VFPv2 4x4 matvec (25k) | 0.125 ms (100%) | 0.125 ms (100%) | 0.177 ms (71%) | **0.152 ms (82%)** | **0.153 ms (82%)** |
+| Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) |
+|--------|-----------------:|-----------------:|------------------:|-----------------:|---------------:|-------------:|-----------:|
+| ALU mix (100k) | 0.147 ms (100%) | 0.149 ms (98%) | 0.172 ms (86%) | **0.147 ms (100%)** | **0.147 ms (100%)** | 0.599 ms (25%) | 0.597 ms (25%) |
+| Recursive `fib(28)` | 0.699 ms (100%) | 0.795 ms (88%) | 6.951 ms (10%) | **2.752 ms (25%)** | **1.341 ms (52%)** | 3.541 ms (20%) | 2.949 ms (24%) |
+| Mem stride sum (64K x200) | 1.175 ms (100%)‡ | 0.482 ms (244%) | 2.761 ms (43%) | **2.900 ms (41%)** | **1.207 ms (97%)** | 5.900 ms (20%) | 5.843 ms (20%) |
+| VFPv2 4x4 matvec (25k) | 0.125 ms (100%) | 0.125 ms (100%) | 0.177 ms (71%) | **0.152 ms (82%)** | **0.156 ms (80%)** | **0.152 ms (82%)** | **0.147 ms (85%)** |
 
-- **Vs Recomp-to-C `-O2`:** ALU is a tie (`0.147 ms`); `Quench (Turbo)` is **5.1× faster** on `fib(28)`, **2.3× faster** on `mem_stride`, and **1.16× faster** on `matvec`.
-- **Lazy 200-fn latency (`bench --lazy`):** **8.00 µs** min / **10.46 µs** p50 / **13.40 µs** p95 / **20.94 µs** p99 / **45.51 µs** max (`82.9 KiB`, 1 slab, 0 rejected misses). Warm Lazy vs AOT: `100%` across ALU, `fib(28)` Turbo, `mem_stride`, and `matvec` (`106%` on `fib(28)` Default).
+| Targeted Kernel | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) | IR vs Direct (Def) | IR vs Direct (Turbo) |
+|-----------------|-----------------:|---------------:|-------------:|-----------:|-------------------:|---------------------:|
+| `upper_reg_loop` (100k, `r5..r11`) | 0.235 ms | 0.235 ms | 1.124 ms | 1.124 ms | 0.21x | 0.21x |
+| `struct_pagetable_burst` (64K x 8r/8w) | 0.581 ms | 0.193 ms | 1.145 ms | 0.571 ms | 0.51x | 0.34x |
 
-*‡On `ubuntu-24.04-arm`, `gcc -O2` remained scalar (`1.174 ms`), while `gcc -O3` auto-vectorized to `0.484 ms`.*
+- **Lazy 200-fn latency (`bench --lazy --pipeline both`):**
+  - `direct`: **7.96 µs** min / **10.50 µs** p50 / **13.58 µs** p95 / **21.03 µs** p99 / `48.11 µs` max (`82.9 KiB`, 1 slab, 0 rejected). Warm Lazy vs AOT: `100%`/`100%` ALU, `105%`/`100%` `fib(28)`, `100%`/`100%` `mem_stride`, `100%`/`100%` `matvec`.
+  - `ir`: **11.61 µs** min / **15.38 µs** p50 / **21.82 µs** p95 / **31.26 µs** p99 / `67.24 µs` max (`102.0 KiB`, 1 slab, 0 rejected). Warm Lazy vs AOT: `101%`/`100%` ALU, `102%`/`100%` `fib(28)`, `100%`/`100%` `mem_stride`, `100%`/`98%` `matvec`.
+
+*‡On `ubuntu-24.04-arm`, `gcc -O2` remained scalar (`1.175 ms`), while `gcc -O3` auto-vectorized to `0.482 ms`.*
+
+- **Honest Stage 2 `ir_a64` status:** All native AArch64 correctness tests, lazy fallback tests, and checksums pass across both Apple Silicon and Linux ARM64, and `matvec` already matches or slightly beats `direct`. However, `ir_a64` has **not** yet received the backend peephole/fusion pass that brought `ir_x64` to parity — it currently trails `direct` by **2×–4.8×** on integer loops (`ALU mix`, `upper_reg_loop`, `mem_stride`, `struct_pagetable_burst`) and **1.6×–2.2×** on `fib(28)` Turbo. The Stage 1 `direct` emitters (`emit_x64` / `emit_a64`) remain intact until `ir_a64` reaches parity.
 
 *Note: All CI timings reflect shared GitHub-hosted VMs and can vary run-to-run.*
 
