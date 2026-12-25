@@ -9,6 +9,7 @@
 pub mod arch;
 pub mod backend;
 pub mod binary;
+pub mod ir;
 pub mod runtime;
 
 pub use arch::arm32::abi::{
@@ -25,8 +26,8 @@ pub use binary::{
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 pub use runtime::FastmemArena;
 pub use runtime::{
-    call_original, CacheHeader, CodeReader, CompileOptions, CompiledImage, ExecBuffer, ExecContext,
-    ICacheSlot, JitSlab, LazyConfig, LazyStats, LoadedModule, MemoryMode, OverrideFn, PluginState,
+    call_original, CacheHeader, CodeReader, CompileOptions, CompilePipeline, CompiledImage,
+    ExecBuffer, ExecContext, ICacheSlot, JitSlab, LazyConfig, LazyStats, LoadedModule, MemoryMode, OverrideFn, PluginState,
     CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
     CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET, CACHE_MAGIC, DEFAULT_MAX_INSNS_PER_FN,
     DEFAULT_MAX_SLABS, DEFAULT_MAX_SPAN_BYTES, DEFAULT_SLAB_BYTES, FORMAT_VERSION, ICACHE_SLOTS,

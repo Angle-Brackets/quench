@@ -219,6 +219,7 @@ pub mod offsets {
     pub const FN_VFP_TO_INT: u16 = 272;
     pub const OVERRIDES_BASE: u16 = 280;
     pub const STALE_PTR: u16 = 824;
+    pub const IR_SPILL: u16 = 832;
 }
 
 #[cfg(target_pointer_width = "64")]

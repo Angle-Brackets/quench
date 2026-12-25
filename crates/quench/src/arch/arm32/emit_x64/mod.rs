@@ -44,7 +44,7 @@ pub(crate) const RECOMP_DEPTH_LIMIT: u16 = 2048;
 // Zero-Dependency Compile-Time Maps & BitSets
 // ---------------------------------------------------------------------------
 
-struct FxU32Map {
+pub(crate) struct FxU32Map {
     keys: Vec<u32>,
     vals: Vec<u32>,
     mask: usize,
@@ -53,9 +53,9 @@ struct FxU32Map {
 }
 
 impl FxU32Map {
-    const EMPTY: u32 = u32::MAX;
+    pub(crate) const EMPTY: u32 = u32::MAX;
 
-    fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         let slots = cap.saturating_mul(2).max(16).next_power_of_two();
         Self {
             keys: vec![Self::EMPTY; slots],
@@ -93,7 +93,7 @@ impl FxU32Map {
     }
 
     #[inline]
-    fn get(&self, k: u32) -> Option<u32> {
+    pub(crate) fn get(&self, k: u32) -> Option<u32> {
         if k == Self::EMPTY {
             return self.max_key_val;
         }
@@ -111,12 +111,12 @@ impl FxU32Map {
     }
 
     #[inline]
-    fn contains(&self, k: u32) -> bool {
+    pub(crate) fn contains(&self, k: u32) -> bool {
         self.get(k).is_some()
     }
 
     #[inline]
-    fn insert(&mut self, k: u32, v: u32) {
+    pub(crate) fn insert(&mut self, k: u32, v: u32) {
         if k == Self::EMPTY {
             self.max_key_val = Some(v);
             return;
@@ -142,7 +142,7 @@ impl FxU32Map {
     }
 
     #[inline]
-    fn insert_if_vacant(&mut self, k: u32, v: u32) {
+    pub(crate) fn insert_if_vacant(&mut self, k: u32, v: u32) {
         if k == Self::EMPTY {
             if self.max_key_val.is_none() {
                 self.max_key_val = Some(v);
@@ -177,7 +177,7 @@ pub(crate) struct AddrBitSet {
 }
 
 impl AddrBitSet {
-    fn for_segment(text: &Segment) -> Self {
+    pub(crate) fn for_segment(text: &Segment) -> Self {
         let bit_len = text.bytes.len().saturating_add(2);
         Self {
             base: text.base,
@@ -188,7 +188,7 @@ impl AddrBitSet {
     }
 
     #[inline(always)]
-    fn insert(&mut self, addr: u32) {
+    pub(crate) fn insert(&mut self, addr: u32) {
         if addr >= self.base {
             let off = (addr - self.base) as usize;
             if off < self.bit_len {
@@ -202,7 +202,7 @@ impl AddrBitSet {
     }
 
     #[inline(always)]
-    fn contains(&self, addr: u32) -> bool {
+    pub(crate) fn contains(&self, addr: u32) -> bool {
         if addr >= self.base {
             let off = (addr - self.base) as usize;
             if off < self.bit_len {
@@ -283,30 +283,30 @@ pub(crate) enum StubId {
 }
 
 pub(crate) struct RuntimeStubs {
-    enter: usize,
-    sync_out: usize,
-    sync_in: usize,
-    slow_read8: usize,
-    slow_read16: usize,
-    slow_read32: usize,
-    slow_write8: usize,
-    slow_write16: usize,
-    slow_write32: usize,
-    indirect_call: usize,
-    indirect_jump: usize,
-    interpret: usize,
-    media_parallel: usize,
-    vfp_vector: usize,
-    vfp_to_int: usize,
-    shift_lsl_c: usize,
-    shift_lsr_c: usize,
-    shift_asr_c: usize,
-    shift_ror_c: usize,
-    stale_check: usize,
+    pub(crate) enter: usize,
+    pub(crate) sync_out: usize,
+    pub(crate) sync_in: usize,
+    pub(crate) slow_read8: usize,
+    pub(crate) slow_read16: usize,
+    pub(crate) slow_read32: usize,
+    pub(crate) slow_write8: usize,
+    pub(crate) slow_write16: usize,
+    pub(crate) slow_write32: usize,
+    pub(crate) indirect_call: usize,
+    pub(crate) indirect_jump: usize,
+    pub(crate) interpret: usize,
+    pub(crate) media_parallel: usize,
+    pub(crate) vfp_vector: usize,
+    pub(crate) vfp_to_int: usize,
+    pub(crate) shift_lsl_c: usize,
+    pub(crate) shift_lsr_c: usize,
+    pub(crate) shift_asr_c: usize,
+    pub(crate) shift_ror_c: usize,
+    pub(crate) stale_check: usize,
 }
 
 impl RuntimeStubs {
-    fn byte_of(&self, id: StubId) -> usize {
+    pub(crate) fn byte_of(&self, id: StubId) -> usize {
         match id {
             StubId::SyncOut => self.sync_out,
             StubId::SyncIn => self.sync_in,
@@ -1032,39 +1032,12 @@ pub fn compile_program(
         }
     }
 
-    for (disp_pos, kind) in all_relocs {
-        let target_byte = match kind {
-            RelocKind::StubJmp(s) | RelocKind::StubCall(s) => stubs.byte_of(s),
-            RelocKind::DirectCall(t_key) => prologue_bytes
-                .get(t_key)
-                .map(|v| v as usize)
-                .unwrap_or(stubs.indirect_call),
-            RelocKind::DirectTailJump(t_key) => body_bytes
-                .get(t_key)
-                .map(|v| v as usize)
-                .unwrap_or(stubs.indirect_jump),
-        };
-        final_buf.patch_rel32(disp_pos, target_byte);
-    }
+    patch_relocs(&mut final_buf, &stubs, &prologue_bytes, &body_bytes, all_relocs);
 
     progress(96, 100);
 
-    // Highest priority (override > entry > non-entry) wins deterministically for each key.
-    entries_raw.sort_unstable_by_key(|&(k, prio, _, owner)| (k, prio, owner));
-    let mut entries = Vec::with_capacity(entries_raw.len());
-    let mut entry_owners = Vec::with_capacity(entries_raw.len());
-    for (k, _prio, byte_off, owner) in entries_raw {
-        if let Some((prev_k, prev_off)) = entries.last_mut() {
-            if *prev_k == k {
-                *prev_off = byte_off;
-                *entry_owners.last_mut().unwrap() = owner;
-                continue;
-            }
-        }
-        entries.push((k, byte_off));
-        entry_owners.push(owner);
-    }
-    let origins = build_origins(&program.text, &functions_spans, &entry_owners);
+    let (entries, origins) =
+        finalize_entries_and_origins(&program.text, entries_raw, &functions_spans);
 
     progress(100, 100);
 
@@ -1177,10 +1150,65 @@ pub(crate) fn emit_stub_header(options: CompileOptions) -> X64StubHeader {
     }
 }
 
-fn emit_runtime_stubs(buf: &mut X64Buf, emit_budget_checks: bool) -> RuntimeStubs {
+pub(crate) fn patch_relocs(
+    buf: &mut X64Buf,
+    stubs: &RuntimeStubs,
+    prologue_bytes: &FxU32Map,
+    body_bytes: &FxU32Map,
+    relocs: impl IntoIterator<Item = (usize, RelocKind)>,
+) {
+    for (disp_pos, kind) in relocs {
+        let target_byte = match kind {
+            RelocKind::StubJmp(s) | RelocKind::StubCall(s) => stubs.byte_of(s),
+            RelocKind::DirectCall(t_key) => prologue_bytes
+                .get(t_key)
+                .map(|v| v as usize)
+                .unwrap_or(stubs.indirect_call),
+            RelocKind::DirectTailJump(t_key) => body_bytes
+                .get(t_key)
+                .map(|v| v as usize)
+                .unwrap_or(stubs.indirect_jump),
+        };
+        buf.patch_rel32(disp_pos, target_byte);
+    }
+}
+
+pub(crate) fn finalize_entries_and_origins(
+    text: &Segment,
+    mut entries_raw: Vec<(u32, u8, u32, u32)>,
+    functions_spans: &[(u32, Vec<(u32, u32)>)],
+) -> (Vec<(u32, u32)>, crate::binary::OriginData) {
+    // Highest priority (override > entry > non-entry) wins deterministically for each key.
+    entries_raw.sort_unstable_by_key(|&(k, prio, _, owner)| (k, prio, owner));
+    let mut entries = Vec::with_capacity(entries_raw.len());
+    let mut entry_owners = Vec::with_capacity(entries_raw.len());
+    for (k, _prio, byte_off, owner) in entries_raw {
+        if let Some((prev_k, prev_off)) = entries.last_mut() {
+            if *prev_k == k {
+                *prev_off = byte_off;
+                *entry_owners.last_mut().unwrap() = owner;
+                continue;
+            }
+        }
+        entries.push((k, byte_off));
+        entry_owners.push(owner);
+    }
+    let origins = build_origins(text, functions_spans, &entry_owners);
+    (entries, origins)
+}
+
+pub(crate) fn emit_runtime_stubs(buf: &mut X64Buf, emit_budget_checks: bool) -> RuntimeStubs {
+    emit_runtime_stubs_with_pins(buf, emit_budget_checks, true)
+}
+
+pub(crate) fn emit_runtime_stubs_with_pins(
+    buf: &mut X64Buf,
+    emit_budget_checks: bool,
+    sync_arm32_pins: bool,
+) -> RuntimeStubs {
     let r14_off = if emit_budget_checks { offsets::CTX_BUDGET } else { offsets::CTX_DEPTH };
-    // 1. sync_out: flushes r15d (NZCV), r14d (budget or depth), and pinned GPRs
-    //    (r0=edi, r1=esi, r2=ebp, r3=r13d, r4=r9d, r13=r8d).
+    // 1. sync_out: flushes r15d (NZCV), r14d (budget or depth), and (when
+    //    `sync_arm32_pins`) pinned GPRs (r0=edi, r1=esi, r2=ebp, r3=r13d, r4=r9d, r13=r8d).
     //    Uses ONLY RAX so RCX, RDX, RSI, RDI, RBP, R13, R8, R9, R10, R11 are preserved.
     let sync_out = buf.pos();
     for (shift, off) in [
@@ -1197,16 +1225,18 @@ fn emit_runtime_stubs(buf: &mut X64Buf, emit_budget_checks: bool) -> RuntimeStub
         buf.str_r8_mem(RAX, RBX, off as i32);
     }
     buf.str_r32_mem(R14, RBX, r14_off as i32);
-    buf.str_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
-    buf.str_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
-    buf.str_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
-    buf.str_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
-    buf.str_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
-    buf.str_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
+    if sync_arm32_pins {
+        buf.str_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
+        buf.str_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
+        buf.str_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
+        buf.str_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
+        buf.str_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
+        buf.str_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
+    }
     buf.ret();
 
     // 2. sync_in: reloads r15d (NZCV), r14d (budget or depth), r12 (read_pages / fastmem base),
-    //    and pinned GPRs (r0, r1, r2, r3, r4, r13).
+    //    and (when `sync_arm32_pins`) pinned GPRs (r0, r1, r2, r3, r4, r13).
     //    Uses ONLY RAX so caller-held scratch registers remain intact.
     let sync_in = buf.pos();
     for (i, (shift, off)) in [
@@ -1229,12 +1259,14 @@ fn emit_runtime_stubs(buf: &mut X64Buf, emit_budget_checks: bool) -> RuntimeStub
     }
     buf.ldr_r32_mem(R14, RBX, r14_off as i32);
     buf.ldr_r64_mem(R12, RBX, offsets::CTX_READ_PAGES as i32);
-    buf.ldr_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
-    buf.ldr_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
-    buf.ldr_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
-    buf.ldr_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
-    buf.ldr_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
-    buf.ldr_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
+    if sync_arm32_pins {
+        buf.ldr_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
+        buf.ldr_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
+        buf.ldr_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
+        buf.ldr_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
+        buf.ldr_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
+        buf.ldr_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
+    }
     buf.ret();
 
     // invoke_r11 helper: establishes matching 8-byte frame (RSP % 16 == 0) before jumping into target body.
@@ -1544,7 +1576,7 @@ fn emit_runtime_stubs(buf: &mut X64Buf, emit_budget_checks: bool) -> RuntimeStub
     }
 }
 
-fn emit_override_wrapper(
+pub(crate) fn emit_override_wrapper(
     buf: &mut X64Buf,
     ovr_idx: usize,
     raw_body_byte_offset: u32,
@@ -2410,7 +2442,7 @@ pub(crate) struct UnpatchedX64Fn {
     pub entry_local: u32,
     pub labels: Vec<(u32, u32)>,
     pub spans: Vec<(u32, u32)>,
-    relocs: Vec<(u32, RelocKind)>,
+    pub(crate) relocs: Vec<(u32, RelocKind)>,
 }
 
 #[allow(dead_code)]

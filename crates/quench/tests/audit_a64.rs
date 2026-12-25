@@ -337,3 +337,148 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
         }
     }
 }
+
+#[test]
+fn audit_ir_a64_default_and_turbo_and_objdump() {
+    let mut b = Builder::new(BASE);
+
+    let arm_entry = b.addr();
+    b.arm(0xE92D_4070); // push {r4, r5, r6, lr}
+    let j_loop = b.arm(0xE590_4000); // ldr r4, [r0]
+    b.arm(0xE580_4004); // str r4, [r0, #4]
+    // 8-word read/write page_group bursts + negative offsets.
+    for i in 0..8u32 {
+        b.arm(0xE590_0000 | ((4 + (i & 3)) << 12) | (i * 4));
+    }
+    for i in 0..8u32 {
+        b.arm(0xE581_0000 | ((4 + (i & 3)) << 12) | (i * 4));
+    }
+    b.arm(0xE510_4008); // ldr r4, [r0, #-8]
+    b.arm(0xE501_4004); // str r4, [r1, #-4]
+    b.arm(0xE12F_FF31); // blx r1
+    let j_bl_ovr = b.arm(0);
+    let j_blx_t = b.arm(0);
+    b.arm(0xE252_2001); // subs r2, r2, #1
+    b.arm(b_cond(1, b.addr(), j_loop)); // bne loop
+    b.arm(0xE8BD_8070); // pop {r4, r5, r6, pc}
+
+    let upper_loop = b.addr();
+    b.arm(0xE3A0_5010); // mov r5, #16
+    let uhdr = b.arm(0xE496_7004); // ldr r7, [r6], #4
+    b.arm(0xE088_8087); // add r8, r8, r7, lsl #1
+    b.arm(0xE029_91E8); // eor r9, r9, r8, ror #3
+    b.arm(0xE08A_A2A9); // add r10, r10, r9, lsr #5
+    b.arm(0xE08B_B00A); // add r11, r11, r10
+    b.arm(0xE255_5001); // subs r5, r5, #1
+    b.arm(b_cond(1, b.addr(), uhdr)); // bne uhdr
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let vfp_fn = b.addr();
+    b.arm(0xEE30_2A01); // vadd.f32 s4, s0, s1
+    b.arm(0xEE22_2A03); // vmul.f32 s4, s4, s3
+    b.arm(0xEE00_2A01); // vmla.f32 s4, s0, s1
+    b.arm(0xEE00_2A41); // vmls.f32 s4, s0, s1
+    b.arm(0xEE10_2A01); // vnmls.f32 s4, s0, s1
+    b.arm(0xEE10_2A41); // vnmla.f32 s4, s0, s1
+    b.arm(0xEE80_2A01); // vdiv.f32 s4, s0, s1
+    b.arm(0xE100_4051); // qadd r4, r1, r0
+    b.arm(0xE784_F110); // usad8 r4, r0, r1
+    b.arm(0xE104_0182); // smlabb r4, r2, r1, r0
+    b.arm(0xE3B0_5000); // movs r5, #0
+    b.arm(0xE023_36A3); // eor r3, r3, r3, lsr #13
+    b.arm(0xE1A0_6314); // lsl r6, r4, r3
+    b.arm(0xE494_6004); // ldr r6, [r4], #4
+    b.arm(0xEEB1_2AC2); // vsqrt.f32 s4, s2
+    b.arm(0xEEB4_2A40); // vcmp.f32 s4, s0
+    b.arm(0xEEF1_FA10); // vmrs apsr_nzcv, fpscr
+    b.arm(0xEEBD_3A42); // vcvt.s32.f32 s6, s4
+    b.arm(0xEE13_0A10); // vmov r0, s6
+    b.arm(0xEF00_002A); // svc #0x2A
+    b.arm(0xE7F0_00F0); // udf
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let arm_ovr = b.addr();
+    b.arm(0xE280_0007); // add r0, r0, #7
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let thumb_fn = b.addr();
+    b.thumb(0xB510); // push {r4, lr}
+    b.thumb(0x3005); // adds r0, #5
+    b.thumb(0x4798); // blx r3
+    b.thumb(0xBD10); // pop {r4, pc}
+    b.align4();
+
+    let thumb_ovr = b.addr();
+    b.thumb(0x3009); // adds r0, #9
+    b.thumb(0x4770); // bx lr
+    b.align4();
+
+    b.patch_arm(j_bl_ovr, bl_cond(AL, j_bl_ovr, arm_ovr));
+    b.patch_arm(j_blx_t, blx_thumb(j_blx_t, thumb_fn));
+
+    let program = Program {
+        text: Segment::new(BASE, b.bytes),
+        seeds: vec![
+            (arm_entry, SeedSource::Entry),
+            (upper_loop, SeedSource::Entry),
+            (vfp_fn, SeedSource::Pointer),
+            (arm_ovr, SeedSource::Override),
+            (thumb_fn | 1, SeedSource::Call),
+            (thumb_ovr | 1, SeedSource::Override),
+        ],
+        slots: None,
+    };
+    let overrides = [arm_ovr, thumb_ovr | 1];
+    let objdump = find_a64_objdump();
+    if objdump.is_none() {
+        eprintln!("note: aarch64 objdump not found; running IR structural audit only");
+    }
+
+    let configs = [
+        (
+            "ir_default",
+            CompileOptions {
+                target: HostArch::AArch64,
+                threads: Some(1),
+                ..CompileOptions::ir_default()
+            },
+        ),
+        (
+            "ir_fastmem_unmasked",
+            CompileOptions {
+                target: HostArch::AArch64,
+                threads: Some(1),
+                memory_mode: MemoryMode::Fastmem { mask: None },
+                ..CompileOptions::ir_default()
+            },
+        ),
+        (
+            "ir_fastmem_masked",
+            CompileOptions {
+                target: HostArch::AArch64,
+                threads: Some(1),
+                memory_mode: MemoryMode::Fastmem {
+                    mask: Some(0x00FF_FFFF),
+                },
+                ..CompileOptions::ir_default()
+            },
+        ),
+        (
+            "ir_turbo_no_stale",
+            CompileOptions {
+                target: HostArch::AArch64,
+                threads: Some(1),
+                ..CompileOptions::ir_turbo_fastmem(None)
+            },
+        ),
+    ];
+
+    for (label, opts) in configs {
+        let image = compile_program(0xCAFE_2002, 0x1234_5678, &program, &overrides, opts, |_, _| {});
+        assert_eq!(image.flags, opts.cache_flags(), "{label} flags");
+        verify_a64_structure(&image);
+        if let Some(ref bin) = objdump {
+            verify_a64_objdump(label, &image, bin);
+        }
+    }
+}

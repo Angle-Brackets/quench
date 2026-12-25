@@ -3,6 +3,8 @@
 use std::fmt;
 
 pub mod a64;
+pub mod ir_a64;
+pub mod ir_x64;
 pub mod x64;
 
 /// Native host ISA targeted by Quench's emitters and cache files.

@@ -621,6 +621,26 @@ impl X64Buf {
         self.alu_imm32(true, op, dst, imm);
     }
 
+    pub fn alu_r32_mem(&mut self, op: AluOp, dst: u8, base: u8, disp: i32) {
+        let opcode = ((op as u8) << 3) | 0x03;
+        self.emit_mem(None, false, opcode, None, dst, base, disp, false);
+    }
+
+    pub fn alu_r32_sib(&mut self, op: AluOp, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        let opcode = ((op as u8) << 3) | 0x03;
+        self.emit_sib(None, false, opcode, None, dst, base, idx, scale, disp, false);
+    }
+
+    pub fn alu_r64_mem(&mut self, op: AluOp, dst: u8, base: u8, disp: i32) {
+        let opcode = ((op as u8) << 3) | 0x03;
+        self.emit_mem(None, true, opcode, None, dst, base, disp, false);
+    }
+
+    pub fn alu_r64_sib(&mut self, op: AluOp, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        let opcode = ((op as u8) << 3) | 0x03;
+        self.emit_sib(None, true, opcode, None, dst, base, idx, scale, disp, false);
+    }
+
     pub fn alu_mem32_r32(&mut self, op: AluOp, base: u8, disp: i32, src: u8) {
         let opcode = ((op as u8) << 3) | 0x01;
         self.emit_mem(None, false, opcode, None, src, base, disp, false);
@@ -693,6 +713,18 @@ impl X64Buf {
         self.emit_rr(None, true, 0xF7, None, 5, src, false);
     }
 
+    pub fn cdq(&mut self) {
+        self.bytes.push(0x99);
+    }
+
+    pub fn div_r32(&mut self, src: u8) {
+        self.emit_rr(None, false, 0xF7, None, 6, src, false);
+    }
+
+    pub fn idiv_r32(&mut self, src: u8) {
+        self.emit_rr(None, false, 0xF7, None, 7, src, false);
+    }
+
     pub fn shift_r32_imm(&mut self, op: ShiftOp, dst: u8, imm: u8) {
         self.shift_imm(false, op, dst, imm);
     }
@@ -711,6 +743,12 @@ impl X64Buf {
 
     pub fn bswap_r32(&mut self, r: u8) {
         self.emit_rex(false, 0, 0, r, false);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xC8 | (r & 7));
+    }
+
+    pub fn bswap_r64(&mut self, r: u8) {
+        self.emit_rex(true, 0, 0, r, false);
         self.emit_u8(0x0F);
         self.emit_u8(0xC8 | (r & 7));
     }
@@ -1254,6 +1292,11 @@ mod tests {
         c.emit("imul   r8d", |b| b.imul_rax_r32(R8));
         c.emit("mul    rcx", |b| b.mul_rax_r64(RCX));
         c.emit("imul   r12", |b| b.imul_rax_r64(R12));
+        c.emit("cdq", |b| b.cdq());
+        c.emit("div    ecx", |b| b.div_r32(RCX));
+        c.emit("div    r11d", |b| b.div_r32(R11));
+        c.emit("idiv   esi", |b| b.idiv_r32(RSI));
+        c.emit("idiv   r15d", |b| b.idiv_r32(R15));
 
         c.emit("rol    eax,1", |b| b.shift_r32_imm(ShiftOp::Rol, RAX, 1));
         c.emit("ror    r8d,0x5", |b| b.shift_r32_imm(ShiftOp::Ror, R8, 5));
@@ -1275,6 +1318,8 @@ mod tests {
 
         c.emit("bswap  eax", |b| b.bswap_r32(RAX));
         c.emit("bswap  r15d", |b| b.bswap_r32(R15));
+        c.emit("bswap  rax", |b| b.bswap_r64(RAX));
+        c.emit("bswap  r15", |b| b.bswap_r64(R15));
         c.emit("bsr    eax,ecx", |b| b.bsr_r32(RAX, RCX));
         c.emit("bsr    r8d,r15d", |b| b.bsr_r32(R8, R15));
         c.emit("bt     eax,0x1f", |b| b.bt_r32_imm8(RAX, 31));
@@ -1321,6 +1366,34 @@ mod tests {
         c.emit("mulsd  xmm2,QWORD PTR [r12-0x8]", |b| b.mulsd_mem(XMM2, R12, -8));
         c.emit("divsd  xmm11,QWORD PTR [r13+0x0]", |b| b.divsd_mem(XMM11, R13, 0));
         c.emit("sqrtsd xmm4,xmm12", |b| b.sqrtsd(XMM4, XMM12));
+
+        // 32-bit and 64-bit register-from-memory ALU
+        c.emit("add    eax,DWORD PTR [rsp]", |b| b.alu_r32_mem(AluOp::Add, RAX, RSP, 0));
+        c.emit("or     r8d,DWORD PTR [rbp+0x0]", |b| b.alu_r32_mem(AluOp::Or, R8, RBP, 0));
+        c.emit("adc    ecx,DWORD PTR [r12]", |b| b.alu_r32_mem(AluOp::Adc, RCX, R12, 0));
+        c.emit("sbb    r9d,DWORD PTR [r13+0x0]", |b| b.alu_r32_mem(AluOp::Sbb, R9, R13, 0));
+        c.emit("and    edi,DWORD PTR [rbx+0x10]", |b| b.alu_r32_mem(AluOp::And, RDI, RBX, 0x10));
+        c.emit("sub    r10d,DWORD PTR [r12+0x100]", |b| b.alu_r32_mem(AluOp::Sub, R10, R12, 0x100));
+        c.emit("xor    esi,DWORD PTR [r13-0x8]", |b| b.alu_r32_mem(AluOp::Xor, RSI, R13, -8));
+        c.emit("cmp    r15d,DWORD PTR [r12-0x80]", |b| b.alu_r32_mem(AluOp::Cmp, R15, R12, -0x80));
+
+        c.emit("add    eax,DWORD PTR [r12+rax*1]", |b| b.alu_r32_sib(AluOp::Add, RAX, R12, RAX, 1, 0));
+        c.emit("or     r8d,DWORD PTR [r12+r15*1]", |b| b.alu_r32_sib(AluOp::Or, R8, R12, R15, 1, 0));
+        c.emit("and    r9d,DWORD PTR [r13+r12*2+0x0]", |b| b.alu_r32_sib(AluOp::And, R9, R13, R12, 2, 0));
+        c.emit("sub    r10d,DWORD PTR [rbp+r14*4+0x0]", |b| b.alu_r32_sib(AluOp::Sub, R10, RBP, R14, 4, 0));
+        c.emit("xor    r11d,DWORD PTR [rsp+rcx*8+0x100]", |b| b.alu_r32_sib(AluOp::Xor, R11, RSP, RCX, 8, 0x100));
+        c.emit("cmp    r14d,DWORD PTR [r12+rdi*1]", |b| b.alu_r32_sib(AluOp::Cmp, R14, R12, RDI, 1, 0));
+        c.emit("cmp    r15d,DWORD PTR [r13+r10*1+0x0]", |b| b.alu_r32_sib(AluOp::Cmp, R15, R13, R10, 1, 0));
+
+        c.emit("add    rax,QWORD PTR [r12]", |b| b.alu_r64_mem(AluOp::Add, RAX, R12, 0));
+        c.emit("or     r8,QWORD PTR [r13+0x0]", |b| b.alu_r64_mem(AluOp::Or, R8, R13, 0));
+        c.emit("sub    r14,QWORD PTR [rbp+0x0]", |b| b.alu_r64_mem(AluOp::Sub, R14, RBP, 0));
+        c.emit("cmp    r15,QWORD PTR [rsp+0x100]", |b| b.alu_r64_mem(AluOp::Cmp, R15, RSP, 0x100));
+
+        c.emit("add    rax,QWORD PTR [r12+rax*8]", |b| b.alu_r64_sib(AluOp::Add, RAX, R12, RAX, 8, 0));
+        c.emit("and    r10,QWORD PTR [r13+r12*4+0x0]", |b| b.alu_r64_sib(AluOp::And, R10, R13, R12, 4, 0));
+        c.emit("sub    r11,QWORD PTR [r12+r15*1+0x20]", |b| b.alu_r64_sib(AluOp::Sub, R11, R12, R15, 1, 0x20));
+        c.emit("cmp    r8,QWORD PTR [rbp+rdi*2+0x0]", |b| b.alu_r64_sib(AluOp::Cmp, R8, RBP, RDI, 2, 0));
 
         // 32-bit memory-destination ALU RMW
         c.emit("add    DWORD PTR [rax],ecx", |b| b.alu_mem32_r32(AluOp::Add, RAX, 0, RCX));
@@ -1557,6 +1630,51 @@ mod tests {
         t.bytes.clear();
         t.alu_mem32_r32(AluOp::Add, R13, 0, R12);
         assert_eq!(t.bytes(), &[0x45, 0x01, 0x65, 0x00]);
+
+        // Exact encoding of alu_r32_mem / alu_r32_sib / alu_r64_mem / alu_r64_sib
+        // (including opcodes 0x03/0x0B/0x13/0x1B/0x23/0x2B/0x33/0x3B and R12/R13 traps).
+        for (op, expected_opcode) in [
+            (AluOp::Add, 0x03u8),
+            (AluOp::Or, 0x0B),
+            (AluOp::Adc, 0x13),
+            (AluOp::Sbb, 0x1B),
+            (AluOp::And, 0x23),
+            (AluOp::Sub, 0x2B),
+            (AluOp::Xor, 0x33),
+            (AluOp::Cmp, 0x3B),
+        ] {
+            t.bytes.clear();
+            t.alu_r32_mem(op, RAX, RBX, 0);
+            assert_eq!(t.bytes(), &[expected_opcode, 0x03]);
+
+            t.bytes.clear();
+            t.alu_r32_sib(op, R8, R12, RDI, 1, 0);
+            assert_eq!(t.bytes(), &[0x45, expected_opcode, 0x04, 0x3C]);
+
+            t.bytes.clear();
+            t.alu_r64_mem(op, R15, R13, 0);
+            assert_eq!(t.bytes(), &[0x4D, expected_opcode, 0x7D, 0x00]);
+
+            t.bytes.clear();
+            t.alu_r64_sib(op, R9, R13, R12, 1, 0);
+            assert_eq!(t.bytes(), &[0x4F, expected_opcode, 0x4C, 0x25, 0x00]);
+        }
+
+        t.bytes.clear();
+        t.bswap_r64(RAX);
+        assert_eq!(t.bytes(), &[0x48, 0x0F, 0xC8]);
+        t.bytes.clear();
+        t.bswap_r64(R15);
+        assert_eq!(t.bytes(), &[0x49, 0x0F, 0xCF]);
+        t.bytes.clear();
+        t.cdq();
+        assert_eq!(t.bytes(), &[0x99]);
+        t.bytes.clear();
+        t.div_r32(RCX);
+        assert_eq!(t.bytes(), &[0xF7, 0xF1]);
+        t.bytes.clear();
+        t.idiv_r32(R15);
+        assert_eq!(t.bytes(), &[0x41, 0xF7, 0xFF]);
 
         t.bytes.clear();
         t.addss_mem(XMM8, R12, 0);

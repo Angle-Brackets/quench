@@ -70,11 +70,23 @@ pub enum MemoryMode {
     Fastmem { mask: Option<u32> },
 }
 
+/// Code generation pipeline used by Quench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompilePipeline {
+    /// Stage 1 direct guest-to-host emitters (`emit_x64` / `emit_a64`).
+    #[default]
+    Direct,
+    /// Stage 2 flat basic-block micro-IR with optimizer and hot-register cache.
+    Ir,
+}
+
 /// Compilation knobs controlling target backend, optimizations, and threading.
 #[derive(Debug, Clone, Copy)]
 pub struct CompileOptions {
     /// Target host backend (`HostArch::native()` by default).
     pub target: HostArch,
+    /// Code generation pipeline (`CompilePipeline::Direct` by default).
+    pub pipeline: CompilePipeline,
     /// Fold PC-relative loads from immutable `.text` literal pools into immediate moves.
     pub fold_text_literals: bool,
     /// Emit `FPSCR.LEN != 0` short-vector checks on ARM VFPv2 arithmetic.
@@ -95,6 +107,7 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             target: HostArch::native().unwrap_or(HostArch::X86_64),
+            pipeline: CompilePipeline::Direct,
             fold_text_literals: true,
             emit_vfp_vectors: true,
             threads: None,
@@ -142,6 +155,7 @@ impl CompileOptions {
     pub fn turbo_fastmem(mask: Option<u32>) -> Self {
         Self {
             target: HostArch::native().unwrap_or(HostArch::X86_64),
+            pipeline: CompilePipeline::Direct,
             fold_text_literals: true,
             emit_vfp_vectors: false,
             threads: None,
@@ -150,6 +164,22 @@ impl CompileOptions {
             verify_return_pc: false,
             emit_stale_checks: false,
         }
+    }
+
+    /// Returns a copy of these options using the selected [`CompilePipeline`].
+    pub const fn with_pipeline(mut self, pipeline: CompilePipeline) -> Self {
+        self.pipeline = pipeline;
+        self
+    }
+
+    /// Default options configured to compile through [`CompilePipeline::Ir`].
+    pub fn ir_default() -> Self {
+        Self::default().with_pipeline(CompilePipeline::Ir)
+    }
+
+    /// Turbo fastmem options configured to compile through [`CompilePipeline::Ir`].
+    pub fn ir_turbo_fastmem(mask: Option<u32>) -> Self {
+        Self::turbo_fastmem(mask).with_pipeline(CompilePipeline::Ir)
     }
 }
 
@@ -199,6 +229,7 @@ pub struct ExecContext {
     pub overrides: [usize; MAX_OVERRIDES], // 280..792
     pub plugin_state: PluginState,         // 792..824
     pub stale_ptr: *const u8,              // 824..832
+    pub ir_spill: [u64; 8],                // 832..896
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -224,6 +255,7 @@ const _: () = {
     assert!(offset_of!(ExecContext, fn_vfp_to_int) == offsets::FN_VFP_TO_INT as usize);
     assert!(offset_of!(ExecContext, overrides) == offsets::OVERRIDES_BASE as usize);
     assert!(offset_of!(ExecContext, stale_ptr) == offsets::STALE_PTR as usize);
+    assert!(offset_of!(ExecContext, ir_spill) == offsets::IR_SPILL as usize);
 };
 
 /// Invokes the original compiled guest function body from inside a native Rust
@@ -414,6 +446,11 @@ impl LoadedModule {
         let fastmem_mask = match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
             MemoryMode::PageTable => None,
+        };
+        let config = if config.pipeline == CompilePipeline::Direct {
+            config.with_pipeline(options.pipeline)
+        } else {
+            config
         };
         Self::new(
             GuestArch::Arm32,
@@ -1005,6 +1042,7 @@ impl LoadedModule {
             } else {
                 std::ptr::null()
             },
+            ir_spill: [0; 8],
         };
 
         let enter_fn: OverrideFn = unsafe { std::mem::transmute(enter_ptr) };

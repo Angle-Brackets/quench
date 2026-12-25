@@ -9,14 +9,14 @@ use std::time::Instant;
 use crate::arch::arm32::abi::Arm32Context;
 use crate::arch::arm32::discover::{explore_single, Mode};
 use crate::arch::arm32::{emit_a64, emit_x64};
-use crate::backend::HostArch;
+use crate::backend::{ir_a64, ir_x64, HostArch};
 use crate::runtime::cache::{
     CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET,
 };
 use crate::runtime::jit_slab::{DEFAULT_SLAB_BYTES, MAX_SLAB_BYTES};
 #[cfg(not(target_os = "horizon"))]
 use crate::runtime::jit_slab::JitSlab;
-use crate::runtime::{CompileOptions, MemoryMode};
+use crate::runtime::{CompileOptions, CompilePipeline, MemoryMode};
 
 /// Default maximum guest instructions explored per lazily compiled function.
 pub const DEFAULT_MAX_INSNS_PER_FN: usize = 4096;
@@ -131,6 +131,8 @@ pub struct LazyConfig {
     pub record_hints: bool,
     /// Fastmem address mask when loading a masked-fastmem v1 cache from disk without an in-memory mask.
     pub fastmem_mask: Option<u32>,
+    /// Code generation pipeline used for lazily compiled functions (default: [`CompilePipeline::Direct`]).
+    pub pipeline: CompilePipeline,
     /// Fault-free guest instruction source (default: [`CodeReader::PageTable`]).
     pub reader: CodeReader,
 }
@@ -147,6 +149,7 @@ impl Default for LazyConfig {
             emit_vfp_vectors: true,
             record_hints: true,
             fastmem_mask: None,
+            pipeline: CompilePipeline::Direct,
             reader: CodeReader::PageTable,
         }
     }
@@ -198,6 +201,11 @@ impl LazyConfig {
         self
     }
 
+    pub fn with_pipeline(mut self, pipeline: CompilePipeline) -> Self {
+        self.pipeline = pipeline;
+        self
+    }
+
     pub fn with_reader(mut self, reader: CodeReader) -> Self {
         self.reader = reader;
         self
@@ -226,6 +234,7 @@ struct LazyConfigParams {
     emit_vfp_vectors: bool,
     record_hints: bool,
     fastmem_mask: Option<u32>,
+    pipeline: CompilePipeline,
 }
 
 impl Default for LazyConfigParams {
@@ -239,6 +248,7 @@ impl Default for LazyConfigParams {
             emit_vfp_vectors: true,
             record_hints: true,
             fastmem_mask: None,
+            pipeline: CompilePipeline::Direct,
         }
     }
 }
@@ -506,6 +516,7 @@ impl LazyRuntime {
                 emit_vfp_vectors: config.emit_vfp_vectors,
                 record_hints: config.record_hints,
                 fastmem_mask: config.fastmem_mask,
+                pipeline: config.pipeline,
             },
             code_ranges: config.code_ranges,
             reader: config.reader,
@@ -555,6 +566,7 @@ impl LazyRuntime {
         };
         Some(CompileOptions {
             target: host_arch,
+            pipeline: self.params.pipeline,
             fold_text_literals: self.params.fold_literals,
             emit_vfp_vectors: self.params.emit_vfp_vectors,
             threads: Some(1),
@@ -655,29 +667,43 @@ impl LazyRuntime {
             options.fold_text_literals = false;
         }
 
-        let mut labels: Vec<u32> = explored.func.labels.into_iter().collect();
-        if !labels.contains(&addr) {
-            labels.push(addr);
-        }
-        let unpatched = match host_arch {
-            HostArch::X86_64 => emit_x64::compile_single_unpatched(
-                &explored.segment,
-                addr,
-                mode,
-                explored.func.instructions,
-                labels,
-                options,
-            )
-            .map(UnpatchedLazyFn::X64),
-            HostArch::AArch64 => emit_a64::compile_single_unpatched(
-                &explored.segment,
-                addr,
-                mode,
-                explored.func.instructions,
-                labels,
-                options,
-            )
-            .map(UnpatchedLazyFn::A64),
+        let unpatched = match (options.pipeline, host_arch) {
+            (CompilePipeline::Direct, HostArch::X86_64) => {
+                let mut labels: Vec<u32> = explored.func.labels.into_iter().collect();
+                if !labels.contains(&addr) {
+                    labels.push(addr);
+                }
+                emit_x64::compile_single_unpatched(
+                    &explored.segment,
+                    addr,
+                    mode,
+                    explored.func.instructions,
+                    labels,
+                    options,
+                )
+                .map(UnpatchedLazyFn::X64)
+            }
+            (CompilePipeline::Direct, HostArch::AArch64) => {
+                let mut labels: Vec<u32> = explored.func.labels.into_iter().collect();
+                if !labels.contains(&addr) {
+                    labels.push(addr);
+                }
+                emit_a64::compile_single_unpatched(
+                    &explored.segment,
+                    addr,
+                    mode,
+                    explored.func.instructions,
+                    labels,
+                    options,
+                )
+                .map(UnpatchedLazyFn::A64)
+            }
+            (CompilePipeline::Ir, HostArch::X86_64) => Some(UnpatchedLazyFn::X64(
+                ir_x64::compile_single_unpatched(addr, &explored.func, &explored.segment, options),
+            )),
+            (CompilePipeline::Ir, HostArch::AArch64) => Some(UnpatchedLazyFn::A64(
+                ir_a64::compile_single_unpatched(addr, &explored.func, &explored.segment, options),
+            )),
         };
         let Some(mut unpatched) = unpatched else {
             unsafe {

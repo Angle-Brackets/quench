@@ -36,7 +36,7 @@ const RECOMP_DEPTH_LIMIT: u16 = 2048;
 const _: () = assert!(RECOMP_DEPTH_LIMIT == (1 << 11));
 const MAX_BITSET_SPAN: usize = 64 * 1024 * 1024; // 8 MiB bitset cap
 
-struct AddrBitSet {
+pub(crate) struct AddrBitSet {
     base: u32,
     span: u32,
     bits: Vec<u64>,
@@ -46,7 +46,7 @@ struct AddrBitSet {
 
 impl AddrBitSet {
     #[allow(dead_code)]
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             base: 0,
             span: 0,
@@ -56,7 +56,7 @@ impl AddrBitSet {
         }
     }
 
-    fn new(base: u32, text_len: usize) -> Self {
+    pub(crate) fn new(base: u32, text_len: usize) -> Self {
         let span = text_len.saturating_add(4).min(MAX_BITSET_SPAN);
         let words = span.div_ceil(64);
         Self {
@@ -69,7 +69,7 @@ impl AddrBitSet {
     }
 
     #[inline]
-    fn insert(&mut self, k: u32) {
+    pub(crate) fn insert(&mut self, k: u32) {
         let off = k.wrapping_sub(self.base);
         if off < self.span {
             let idx = off as usize;
@@ -80,7 +80,7 @@ impl AddrBitSet {
         }
     }
 
-    fn finalize(&mut self) {
+    pub(crate) fn finalize(&mut self) {
         if !self.overflow.is_empty() && !self.overflow_sorted {
             self.overflow.sort_unstable();
             self.overflow.dedup();
@@ -89,7 +89,7 @@ impl AddrBitSet {
     }
 
     #[inline]
-    fn contains(&self, k: u32) -> bool {
+    pub(crate) fn contains(&self, k: u32) -> bool {
         let off = k.wrapping_sub(self.base);
         if off < self.span {
             let idx = off as usize;
@@ -106,7 +106,7 @@ impl AddrBitSet {
     }
 }
 
-struct FxU32Map<V: Copy + Default> {
+pub(crate) struct FxU32Map<V: Copy + Default> {
     keys: Vec<u32>,
     vals: Vec<V>,
     used: Vec<bool>,
@@ -115,7 +115,7 @@ struct FxU32Map<V: Copy + Default> {
 }
 
 impl<V: Copy + Default> FxU32Map<V> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             keys: Vec::new(),
             vals: Vec::new(),
@@ -125,7 +125,7 @@ impl<V: Copy + Default> FxU32Map<V> {
         }
     }
 
-    fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         if cap == 0 {
             return Self::new();
         }
@@ -169,7 +169,7 @@ impl<V: Copy + Default> FxU32Map<V> {
     }
 
     #[inline]
-    fn get(&self, key: u32) -> Option<V> {
+    pub(crate) fn get(&self, key: u32) -> Option<V> {
         if self.keys.is_empty() {
             return None;
         }
@@ -185,12 +185,12 @@ impl<V: Copy + Default> FxU32Map<V> {
     }
 
     #[inline]
-    fn contains_key(&self, key: u32) -> bool {
+    pub(crate) fn contains_key(&self, key: u32) -> bool {
         self.get(key).is_some()
     }
 
     #[inline]
-    fn insert(&mut self, key: u32, val: V) -> Option<V> {
+    pub(crate) fn insert(&mut self, key: u32, val: V) -> Option<V> {
         if self.keys.is_empty() || (self.len + 1) * 4 >= self.keys.len() * 3 {
             self.grow();
         }
@@ -212,7 +212,7 @@ impl<V: Copy + Default> FxU32Map<V> {
     }
 
     #[inline]
-    fn insert_if_absent(&mut self, key: u32, val: V) {
+    pub(crate) fn insert_if_absent(&mut self, key: u32, val: V) {
         if self.keys.is_empty() || (self.len + 1) * 4 >= self.keys.len() * 3 {
             self.grow();
         }
@@ -238,11 +238,11 @@ struct DedupFunc {
     labels: Vec<u32>,
 }
 
-struct RawEntry {
-    key: u32,
-    byte_off: u32,
-    owner: u32,
-    prio: u8,
+pub(crate) struct RawEntry {
+    pub key: u32,
+    pub byte_off: u32,
+    pub owner: u32,
+    pub prio: u8,
 }
 
 /// Compiles a guest binary image described by `layout` and `raw` into a position-independent AArch64 [`CompiledImage`].
@@ -608,12 +608,7 @@ pub fn compile_program(
                 if !prologue_words.contains_key(target_key) && !call_veneers.contains_key(target_key) {
                     if let Some(body_bytes) = lookup_entry(target_key) {
                         let target_body_word = (body_bytes / 4) as usize;
-                        let veneer_word = final_buf.pos();
-                        final_buf.emit(a64::stp64_pre(29, 30, SP, -16));
-                        final_buf.emit(a64::mov_sp(29, SP));
-                        let b_pos = final_buf.pos();
-                        let delta = target_body_word as i32 - b_pos as i32;
-                        final_buf.emit(a64::b_rel(delta));
+                        let veneer_word = emit_call_veneer(&mut final_buf, target_body_word);
                         call_veneers.insert(target_key, veneer_word);
                     }
                 }
@@ -624,21 +619,12 @@ pub fn compile_program(
     // Link all override wrapper relocations!
     for rel in override_relocs {
         let at_word = rel.local_word as usize;
-        let target_word = match rel.kind {
-            RelocKind::StubB(s) | RelocKind::StubBl(s) => stubs.word_of(s),
+        let (target_word, is_call) = match rel.kind {
+            RelocKind::StubBl(s) => (stubs.word_of(s), true),
+            RelocKind::StubB(s) => (stubs.word_of(s), false),
             _ => unreachable!("override wrapper only emits stub relocs"),
         };
-        let delta = target_word as i32 - at_word as i32;
-        assert!(
-            (-0x0200_0000..0x0200_0000).contains(&delta),
-            "AOT branch displacement {delta} words exceeds ±128 MiB"
-        );
-        let insn = match rel.kind {
-            RelocKind::StubBl(_) => a64::bl_rel(delta),
-            RelocKind::StubB(_) => a64::b_rel(delta),
-            _ => unreachable!(),
-        };
-        final_buf.patch(at_word, insn);
+        patch_a64_branch(&mut final_buf, at_word, target_word, is_call);
     }
 
     // Link all cross-function and runtime-stub `B` / `BL` relocations!
@@ -649,40 +635,32 @@ pub fn compile_program(
             let re = rs + meta.reloc_len as usize;
             for rel in &chunk.relocs[rs..re] {
                 let at_word = base_word + rel.local_word as usize;
-                let target_word = match rel.kind {
-                    RelocKind::StubB(s) | RelocKind::StubBl(s) => stubs.word_of(s),
-                    RelocKind::DirectCall(t_key) => prologue_words
-                        .get(t_key)
-                        .or_else(|| call_veneers.get(t_key))
-                        .unwrap_or(stubs.indirect_call),
-                    RelocKind::DirectTailJump(t_key) => body_words
-                        .get(t_key)
-                        .or_else(|| lookup_entry(t_key).map(|b| (b / 4) as usize))
-                        .unwrap_or(stubs.indirect_jump),
+                let (target_word, is_call) = match rel.kind {
+                    RelocKind::StubBl(s) => (stubs.word_of(s), true),
+                    RelocKind::StubB(s) => (stubs.word_of(s), false),
+                    RelocKind::DirectCall(t_key) => (
+                        prologue_words
+                            .get(t_key)
+                            .or_else(|| call_veneers.get(t_key))
+                            .unwrap_or(stubs.indirect_call),
+                        true,
+                    ),
+                    RelocKind::DirectTailJump(t_key) => (
+                        body_words
+                            .get(t_key)
+                            .or_else(|| lookup_entry(t_key).map(|b| (b / 4) as usize))
+                            .unwrap_or(stubs.indirect_jump),
+                        false,
+                    ),
                 };
-                let delta = target_word as i32 - at_word as i32;
-                assert!(
-                    (-0x0200_0000..0x0200_0000).contains(&delta),
-                    "AOT branch displacement {delta} words exceeds ±128 MiB"
-                );
-                let insn = match rel.kind {
-                    RelocKind::StubBl(_) | RelocKind::DirectCall(_) => a64::bl_rel(delta),
-                    RelocKind::StubB(_) | RelocKind::DirectTailJump(_) => a64::b_rel(delta),
-                };
-                final_buf.patch(at_word, insn);
+                patch_a64_branch(&mut final_buf, at_word, target_word, is_call);
             }
         }
     }
 
     progress(96, 100);
 
-    let mut entries = Vec::with_capacity(raw_entries.len());
-    let mut entry_owners = Vec::with_capacity(raw_entries.len());
-    for e in raw_entries {
-        entries.push((e.key, e.byte_off));
-        entry_owners.push(e.owner);
-    }
-    let origins = build_origins(&program.text, &functions_spans, &entry_owners);
+    let (entries, origins) = entries_and_origins(&program.text, raw_entries, &functions_spans);
 
     progress(100, 100);
 
@@ -709,7 +687,7 @@ pub fn compile_program(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-enum StubId {
+pub(crate) enum StubId {
     SyncOut,
     SyncIn,
     SlowRead8,
@@ -730,28 +708,28 @@ enum StubId {
 }
 
 pub(crate) struct RuntimeStubs {
-    enter: usize,
-    sync_out: usize,
-    sync_in: usize,
-    slow_read8: usize,
-    slow_read16: usize,
-    slow_read32: usize,
-    slow_write8: usize,
-    slow_write16: usize,
-    slow_write32: usize,
-    indirect_call: usize,
-    indirect_jump: usize,
-    interpret: usize,
-    media_parallel: usize,
-    vfp_vector: usize,
-    shift_lsl_c: usize,
-    shift_lsr_c: usize,
-    shift_asr_c: usize,
-    shift_ror_c: usize,
+    pub(crate) enter: usize,
+    pub(crate) sync_out: usize,
+    pub(crate) sync_in: usize,
+    pub(crate) slow_read8: usize,
+    pub(crate) slow_read16: usize,
+    pub(crate) slow_read32: usize,
+    pub(crate) slow_write8: usize,
+    pub(crate) slow_write16: usize,
+    pub(crate) slow_write32: usize,
+    pub(crate) indirect_call: usize,
+    pub(crate) indirect_jump: usize,
+    pub(crate) interpret: usize,
+    pub(crate) media_parallel: usize,
+    pub(crate) vfp_vector: usize,
+    pub(crate) shift_lsl_c: usize,
+    pub(crate) shift_lsr_c: usize,
+    pub(crate) shift_asr_c: usize,
+    pub(crate) shift_ror_c: usize,
 }
 
 impl RuntimeStubs {
-    fn word_of(&self, id: StubId) -> usize {
+    pub(crate) fn word_of(&self, id: StubId) -> usize {
         match id {
             StubId::SyncOut => self.sync_out,
             StubId::SyncIn => self.sync_in,
@@ -792,7 +770,47 @@ pub(crate) fn emit_stub_header() -> A64StubHeader {
     }
 }
 
-fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
+pub(crate) fn emit_call_veneer(buf: &mut CodeBuf, target_body_word: usize) -> usize {
+    let veneer_word = buf.pos();
+    buf.emit(a64::stp64_pre(29, 30, SP, -16));
+    buf.emit(a64::mov_sp(29, SP));
+    let b_pos = buf.pos();
+    let delta = target_body_word as i32 - b_pos as i32;
+    buf.emit(a64::b_rel(delta));
+    veneer_word
+}
+
+pub(crate) fn patch_a64_branch(
+    buf: &mut CodeBuf,
+    at_word: usize,
+    target_word: usize,
+    is_call: bool,
+) {
+    let delta = target_word as i32 - at_word as i32;
+    assert!(
+        (-0x0200_0000..0x0200_0000).contains(&delta),
+        "AOT branch displacement {delta} words exceeds ±128 MiB"
+    );
+    let insn = if is_call { a64::bl_rel(delta) } else { a64::b_rel(delta) };
+    buf.patch(at_word, insn);
+}
+
+pub(crate) fn entries_and_origins(
+    text: &Segment,
+    raw_entries: Vec<RawEntry>,
+    functions_spans: &[(u32, Vec<(u32, u32)>)],
+) -> (Vec<(u32, u32)>, crate::binary::OriginData) {
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    let mut entry_owners = Vec::with_capacity(raw_entries.len());
+    for e in raw_entries {
+        entries.push((e.key, e.byte_off));
+        entry_owners.push(e.owner);
+    }
+    let origins = build_origins(text, functions_spans, &entry_owners);
+    (entries, origins)
+}
+
+pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     // 1. sync_out (uses ONLY x16, x17 so x25, x26, x27 are preserved!)
     let sync_out = buf.pos();
     for i in 0..8u8 {
@@ -1123,7 +1141,7 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     }
 }
 
-fn emit_override_wrapper(
+pub(crate) fn emit_override_wrapper(
     buf: &mut CodeBuf,
     ovr_idx: usize,
     raw_body_byte_offset: u32,
@@ -1204,7 +1222,7 @@ fn emit_override_wrapper(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-enum RelocKind {
+pub(crate) enum RelocKind {
     StubB(StubId),
     StubBl(StubId),
     DirectCall(u32),
@@ -1212,9 +1230,9 @@ enum RelocKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Reloc {
-    local_word: u32,
-    kind: RelocKind,
+pub(crate) struct Reloc {
+    pub local_word: u32,
+    pub kind: RelocKind,
 }
 
 struct CompiledFuncMeta {
@@ -2357,7 +2375,7 @@ pub(crate) struct UnpatchedA64Fn {
     pub entry_local: u32,
     pub labels: Vec<(u32, u32)>,
     pub spans: Vec<(u32, u32)>,
-    relocs: Vec<Reloc>,
+    pub(crate) relocs: Vec<Reloc>,
 }
 
 #[allow(dead_code)]

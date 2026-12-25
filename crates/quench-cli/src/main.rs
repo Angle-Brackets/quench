@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use quench::arch::arm32::discover;
 use quench::{
-    compile_layout, compile_program, BinaryLayout, CompileOptions, CompiledImage, HostArch,
-    MemoryMode, Program, SeedSource, Segment, SegmentDesc, CACHE_FLAG_FASTMEM,
+    compile_layout, compile_program, BinaryLayout, CompileOptions, CompilePipeline, CompiledImage,
+    HostArch, MemoryMode, Program, SeedSource, Segment, SegmentDesc, CACHE_FLAG_FASTMEM,
     CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE,
     CACHE_FLAG_NO_VERIFY_RET,
 };
@@ -52,6 +52,14 @@ const ALU_SEED: u32 = 0x811C_9DC5;
 const FIB_N: u32 = 28;
 #[cfg(not(target_os = "horizon"))]
 const MATVEC_REPS: u32 = 25_000;
+#[cfg(unix)]
+const STRUCT_ADDR: u32 = RAM_BASE + 0x1_1000;
+#[cfg(unix)]
+const STRUCT_COUNT: u32 = 1024; // 64 KiB (1024 x 64 B: 8 in u32 + 8 out u32)
+#[cfg(unix)]
+const STRUCT_REPS: u32 = 64; // 64K struct bursts (1024 * 64)
+#[cfg(unix)]
+const EXPECTED_EXEC_CHECKSUMS: [u32; 4] = [0x9285_96D1, 0x0004_D973, 0x6109_0000, 0x8100_0536];
 
 #[cfg(not(target_os = "horizon"))]
 const BENCH_WARMUP: usize = 1;
@@ -104,6 +112,8 @@ SUBCOMMANDS:
         benchmark discovery and compilation throughput.
           --size-mb <N>          Synthetic guest code size in MiB (default: 4)
           --target <T>           native | x64 | a64 | both (default: native)
+          --pipeline <P>         direct | ir | both (default: direct)
+          --ir                   Shorthand for --pipeline ir
           --threads <N>          Worker thread count (default: platform auto)
           --compare-cc           Compare compile time & kernel exec speed vs GCC/Clang
           --cc <gcc|clang>       Primary C compiler (default: auto-detect gcc then clang)
@@ -116,6 +126,8 @@ SUBCOMMANDS:
           --base <addr>          Guest .text base address (default: 0x00100000)
           --entry <addr>         Guest entry address (default: same as --base)
           --target <T>           native | x64 | a64 (default: native)
+          --pipeline <P>         direct | ir (default: direct)
+          --ir                   Shorthand for --pipeline ir
           --program-id <id>      64-bit program ID tag (default: 0x0)
           --threads <N>          Worker thread count (default: platform auto)
           --no-fold-literals     Disable PC-relative literal-pool constant folding
@@ -201,6 +213,44 @@ impl TargetSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipelineSpec {
+    Direct,
+    Ir,
+    Both,
+}
+
+impl PipelineSpec {
+    fn parse(s: &str, allow_both: bool) -> Result<Self, String> {
+        match s {
+            "direct" => Ok(Self::Direct),
+            "ir" => Ok(Self::Ir),
+            "both" if allow_both => Ok(Self::Both),
+            _ if allow_both => Err(format!(
+                "invalid --pipeline '{s}' (expected direct, ir, or both)"
+            )),
+            _ => Err(format!(
+                "invalid --pipeline '{s}' (expected direct or ir)"
+            )),
+        }
+    }
+
+    fn resolve(self) -> &'static [CompilePipeline] {
+        match self {
+            Self::Direct => &[CompilePipeline::Direct],
+            Self::Ir => &[CompilePipeline::Ir],
+            Self::Both => &[CompilePipeline::Direct, CompilePipeline::Ir],
+        }
+    }
+}
+
+fn pipeline_label(pipeline: CompilePipeline) -> &'static str {
+    match pipeline {
+        CompilePipeline::Direct => "direct",
+        CompilePipeline::Ir => "ir",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `quench compile`
 // ---------------------------------------------------------------------------
@@ -211,6 +261,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut base = DEFAULT_BASE;
     let mut entry: Option<u32> = None;
     let mut target = TargetSpec::Native;
+    let mut pipeline = PipelineSpec::Direct;
     let mut program_id: u64 = 0;
     let mut threads: Option<usize> = None;
     let mut fold_literals = true;
@@ -239,6 +290,12 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             "--target" => {
                 target = TargetSpec::parse(next_arg(args, &mut i, a)?, false)?;
+            }
+            "--pipeline" => {
+                pipeline = PipelineSpec::parse(next_arg(args, &mut i, a)?, false)?;
+            }
+            "--ir" => {
+                pipeline = PipelineSpec::Ir;
             }
             "--program-id" => {
                 program_id = parse_u64(next_arg(args, &mut i, a)?, "--program-id")?;
@@ -274,6 +331,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let input = input.ok_or_else(|| "missing <input.bin> argument".to_owned())?;
     let output = output.ok_or_else(|| "missing -o <out.qnc> argument".to_owned())?;
     let host_arch = target.resolve()?[0];
+    let compile_pipeline = pipeline.resolve()[0];
     let entry_addr = entry.unwrap_or(base);
 
     let raw = fs::read(&input)
@@ -304,6 +362,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
 
     let options = CompileOptions {
         target: host_arch,
+        pipeline: compile_pipeline,
         fold_text_literals: fold_literals,
         emit_vfp_vectors: vfp_vectors,
         memory_mode,
@@ -331,6 +390,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
 
     println!("Compiled {} -> {}", input.display(), output.display());
     println!("  target        : {} ({})", host_arch, image.guest_arch);
+    println!("  pipeline      : {}", pipeline_label(compile_pipeline));
     println!("  program_id    : 0x{:016X}", image.program_id);
     println!("  text_hash     : 0x{:016X}", image.text_hash);
     println!("  base / entry  : 0x{base:08X} / 0x{entry_addr:08X}");
@@ -426,6 +486,7 @@ const MAX_BENCH_SIZE_MB: usize = 256;
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut size_mb: usize = 4;
     let mut target = TargetSpec::Native;
+    let mut pipeline = PipelineSpec::Direct;
     let mut threads: Option<usize> = None;
     let mut compare_cc = false;
     let mut cc_override: Option<String> = None;
@@ -448,6 +509,12 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--target" => {
                 target = TargetSpec::parse(next_arg(args, &mut i, a)?, true)?;
+            }
+            "--pipeline" => {
+                pipeline = PipelineSpec::parse(next_arg(args, &mut i, a)?, true)?;
+            }
+            "--ir" => {
+                pipeline = PipelineSpec::Ir;
             }
             "--threads" => {
                 let n = parse_usize(next_arg(args, &mut i, a)?, "--threads")?;
@@ -477,6 +544,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
 
     let targets = target.resolve()?;
+    let pipelines = pipeline.resolve();
 
     println!("Quench Synthetic Benchmark (ARMv6K + Thumb-1 + VFPv2 corpus)");
     println!("============================================================");
@@ -503,43 +571,47 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     );
     println!();
     println!(
-        "| Target | Entries | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Host (MB/s) | Output (MiB) | Ratio |"
+        "| Target | Pipeline | Entries | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Host (MB/s) | Output (MiB) | Ratio |"
     );
     println!(
-        "|--------|--------:|---------------:|-------------------:|-------------:|------------:|-------------:|------:|"
+        "|--------|----------|--------:|---------------:|-------------------:|-------------:|------------:|-------------:|------:|"
     );
 
     for &host_arch in &targets {
-        let options = CompileOptions {
-            target: host_arch,
-            fold_text_literals: true,
-            emit_vfp_vectors: true,
-            threads,
-            ..CompileOptions::default()
-        };
-        let t_comp = Instant::now();
-        let image = compile_program(0, text_hash, &program, &[], options, |_, _| {});
-        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
-        let secs = (comp_ms / 1000.0).max(1e-9);
-        let out_bytes = image.code.len();
-        let out_mib = out_bytes as f64 / (1024.0 * 1024.0);
-        let guest_mbps = (text_bytes as f64 / 1_000_000.0) / secs;
-        let host_mbps = (out_bytes as f64 / 1_000_000.0) / secs;
-        let ratio = out_bytes as f64 / text_bytes as f64;
-        println!(
-            "| {host_arch:<6} | {:>7} | {disc_ms:>14.2} | {comp_ms:>18.2} | {guest_mbps:>12.2} | {host_mbps:>11.2} | {out_mib:>12.2} | {ratio:>4.2}x |",
-            image.entries.len(),
-        );
+        for &compile_pipeline in pipelines {
+            let options = CompileOptions {
+                target: host_arch,
+                pipeline: compile_pipeline,
+                fold_text_literals: true,
+                emit_vfp_vectors: true,
+                threads,
+                ..CompileOptions::default()
+            };
+            let t_comp = Instant::now();
+            let image = compile_program(0, text_hash, &program, &[], options, |_, _| {});
+            let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+            let secs = (comp_ms / 1000.0).max(1e-9);
+            let out_bytes = image.code.len();
+            let out_mib = out_bytes as f64 / (1024.0 * 1024.0);
+            let guest_mbps = (text_bytes as f64 / 1_000_000.0) / secs;
+            let host_mbps = (out_bytes as f64 / 1_000_000.0) / secs;
+            let ratio = out_bytes as f64 / text_bytes as f64;
+            println!(
+                "| {host_arch:<6} | {:<8} | {:>7} | {disc_ms:>14.2} | {comp_ms:>18.2} | {guest_mbps:>12.2} | {host_mbps:>11.2} | {out_mib:>12.2} | {ratio:>4.2}x |",
+                pipeline_label(compile_pipeline),
+                image.entries.len(),
+            );
+        }
     }
 
     if compare_cc {
         println!();
-        run_compare_cc(&targets, threads, cc_override.as_deref(), cc_funcs)?;
+        run_compare_cc(&targets, pipelines, threads, cc_override.as_deref(), cc_funcs)?;
     }
 
     if lazy_bench {
         println!();
-        run_lazy_bench(threads)?;
+        run_lazy_bench(pipelines, threads)?;
     }
 
     Ok(())
@@ -1154,6 +1226,7 @@ fn invoke_cc_shared(cc: &str, opt: &str, src: &Path, out: &Path, extra: &[&str])
 
 fn run_compare_cc(
     targets: &[HostArch],
+    pipelines: &[CompilePipeline],
     threads: Option<usize>,
     cc_override: Option<&str>,
     cc_funcs: usize,
@@ -1173,17 +1246,24 @@ fn run_compare_cc(
 
     let mut quench_rows: Vec<(String, f64, usize)> = Vec::new();
     for &host_arch in targets {
-        let options = CompileOptions {
-            target: host_arch,
-            fold_text_literals: true,
-            emit_vfp_vectors: true,
-            threads,
-            ..CompileOptions::default()
-        };
-        let t0 = Instant::now();
-        let img = compile_program(0, text_hash, &arm_prog, &[], options, |_, _| {});
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        quench_rows.push((format!("quench ({host_arch})"), ms, img.code.len()));
+        for &compile_pipeline in pipelines {
+            let options = CompileOptions {
+                target: host_arch,
+                pipeline: compile_pipeline,
+                fold_text_literals: true,
+                emit_vfp_vectors: true,
+                threads,
+                ..CompileOptions::default()
+            };
+            let t0 = Instant::now();
+            let img = compile_program(0, text_hash, &arm_prog, &[], options, |_, _| {});
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            quench_rows.push((
+                format!("quench ({host_arch}, {})", pipeline_label(compile_pipeline)),
+                ms,
+                img.code.len(),
+            ));
+        }
     }
 
     let ext = shared_lib_ext();
@@ -1216,13 +1296,13 @@ fn run_compare_cc(
         let sp0 = cc_o0_ms / ms.max(1e-9);
         let sp2 = cc_o2_ms / ms.max(1e-9);
         println!(
-            "| {label:<18} | {ms:>9.2} | {fps:>9.0} | {:>12.1} | {sp0:>9.1}x | {sp2:>9.1}x |",
+            "| {label:<24} | {ms:>9.2} | {fps:>9.0} | {:>12.1} | {sp0:>9.1}x | {sp2:>9.1}x |",
             *bytes as f64 / 1024.0
         );
     }
     let fps0 = cc_funcs as f64 / (cc_o0_ms / 1000.0).max(1e-9);
     println!(
-        "| {:<18} | {cc_o0_ms:>9.2} | {fps0:>9.0} | {:>12.1} | {:>10} | {:>10} |",
+        "| {:<24} | {cc_o0_ms:>9.2} | {fps0:>9.0} | {:>12.1} | {:>10} | {:>10} |",
         format!("{primary_cc} -O0"),
         cc_o0_size as f64 / 1024.0,
         "1.0x",
@@ -1230,7 +1310,7 @@ fn run_compare_cc(
     );
     let fps2 = cc_funcs as f64 / (cc_o2_ms / 1000.0).max(1e-9);
     println!(
-        "| {:<18} | {cc_o2_ms:>9.2} | {fps2:>9.0} | {:>12.1} | {:>10} | {:>10} |",
+        "| {:<24} | {cc_o2_ms:>9.2} | {fps2:>9.0} | {:>12.1} | {:>10} | {:>10} |",
         format!("{primary_cc} -O2"),
         cc_o2_size as f64 / 1024.0,
         format!("{:.2}x", cc_o0_ms / cc_o2_ms.max(1e-9)),
@@ -1239,7 +1319,7 @@ fn run_compare_cc(
     if let Some((label, ms, bytes)) = other_row {
         let fps = cc_funcs as f64 / (ms / 1000.0).max(1e-9);
         println!(
-            "| {label:<18} | {ms:>9.2} | {fps:>9.0} | {:>12.1} | {:>9.2}x | {:>9.2}x |",
+            "| {label:<24} | {ms:>9.2} | {fps:>9.0} | {:>12.1} | {:>9.2}x | {:>9.2}x |",
             bytes as f64 / 1024.0,
             cc_o0_ms / ms.max(1e-9),
             cc_o2_ms / ms.max(1e-9),
@@ -1252,7 +1332,7 @@ fn run_compare_cc(
 
     // 2. Execution-speed comparison (native host only, Unix dlopen)
     println!();
-    run_exec_compare(tmp.path(), &primary_cc, threads)
+    run_exec_compare(tmp.path(), &primary_cc, pipelines, threads)
 }
 
 fn generate_compare_cc_workload(base: u32, count: usize) -> (Program, String) {
@@ -1745,6 +1825,200 @@ fn build_exec_bench_arm32(base: u32) -> (Program, [u32; 4]) {
     )
 }
 
+#[cfg(unix)]
+/// Builds the 2 Stage 2 IR targeted ARMv6K kernels:
+/// 1. `upper_reg_loop`: FNV/shift-mix ALU loop using only unpinned upper GPRs `r5..r11`.
+/// 2. `struct_pagetable_burst`: loads 8 contiguous `u32` fields and stores 8 contiguous
+///    `u32` result fields off a single base pointer `r4` within one basic block.
+///
+/// Returns `(program, [upper_reg_addr, struct_burst_addr])`.
+fn build_stage2_kernels_arm32(base: u32) -> (Program, [u32; 2]) {
+    let mut b = CodeBuilder::new(base, 512);
+    let mut seeds = Vec::with_capacity(2);
+
+    // 1. upper_reg_loop: r0 = iters, r1 = seed -> r0
+    // Inside the loop body, every value lives in unpinned upper GPRs r5..r11.
+    let upper_addr = b.here();
+    seeds.push((upper_addr, SeedSource::Entry));
+    let upper_save = (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
+    b.emit32(arm_push(COND_AL, upper_save | (1 << LR)));
+    let lit_prime_pos = b.bytes.len();
+    let lit_prime_pc = b.here();
+    b.emit32(0); // LDR r7, [pc, #lit_prime]
+    let lit_mix_pos = b.bytes.len();
+    let lit_mix_pc = b.here();
+    b.emit32(0); // LDR r10, [pc, #lit_mix]
+    b.emit32(arm_mov_reg(COND_AL, 5, 0)); // r5 = i = iters
+    b.emit32(arm_mov_reg(COND_AL, 6, 1)); // r6 = h = seed
+    b.emit32(arm_mov_reg(COND_AL, 8, 1)); // r8 = s = seed
+    b.emit32(arm_cmp_imm(COND_AL, 5, 0));
+    let u_beq_pos = b.bytes.len();
+    let u_beq_addr = b.here();
+    b.emit32(0); // BEQ done
+    let u_loop = b.here();
+    b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 6, 6, 6, 1, 13)); // r6 ^= r6 >> 13
+    b.emit32(arm_mul(COND_AL, 9, 6, 7)); // r9 = r6 * prime
+    b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 11, 5, 9, 0, 5)); // r11 = r5 ^ (r9 << 5)
+    b.emit32(arm_add_reg(COND_AL, 6, 9, 11)); // r6 = r9 + r11
+    b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 8, 8, 6, 0, 7)); // r8 ^= r6 << 7
+    b.emit32(arm_add_reg(COND_AL, 8, 8, 10)); // r8 += mix
+    b.emit32(arm_dp_reg(COND_AL, OP_EOR, false, 6, 6, 8, 1, 11)); // r6 ^= r8 >> 11
+    b.emit32(arm_sub_imm(COND_AL, true, 5, 5, 1)); // subs r5, r5, #1
+    b.emit32(arm_branch(COND_NE, false, b.here(), u_loop));
+    let u_done = b.here();
+    b.emit32(arm_eor_reg(COND_AL, 0, 6, 8)); // r0 = r6 ^ r8
+    b.emit32(arm_pop(COND_AL, upper_save | (1 << PC)));
+    let lit_prime_addr = b.here();
+    b.emit32(0x0100_0193);
+    let lit_mix_addr = b.here();
+    b.emit32(0x9E37_79B9);
+    let ldr_prime = arm_ldr_pc_lit(7, lit_prime_pc, lit_prime_addr);
+    let ldr_mix = arm_ldr_pc_lit(10, lit_mix_pc, lit_mix_addr);
+    let u_beq = arm_branch(COND_EQ, false, u_beq_addr, u_done);
+    b.bytes[lit_prime_pos..lit_prime_pos + 4].copy_from_slice(&ldr_prime.to_le_bytes());
+    b.bytes[lit_mix_pos..lit_mix_pos + 4].copy_from_slice(&ldr_mix.to_le_bytes());
+    b.bytes[u_beq_pos..u_beq_pos + 4].copy_from_slice(&u_beq.to_le_bytes());
+
+    // 2. struct_pagetable_burst: r0 = base_addr, r1 = struct_count, r2 = reps -> r0
+    // Reads [r4, #0..28] and writes [r4, #32..60] in one basic block off single base r4.
+    let struct_addr = b.here();
+    seeds.push((struct_addr, SeedSource::Hint));
+    let struct_save =
+        (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11)
+            | (1 << 12);
+    b.emit32(arm_push(COND_AL, struct_save | (1 << LR)));
+    b.emit32(arm_mov_imm(COND_AL, 11, 0)); // checksum = 0
+    b.emit32(arm_cmp_imm(COND_AL, 1, 0));
+    let s_c0_pos = b.bytes.len();
+    let s_c0_addr = b.here();
+    b.emit32(0); // BEQ done
+    b.emit32(arm_cmp_imm(COND_AL, 2, 0));
+    let s_r0_pos = b.bytes.len();
+    let s_r0_addr = b.here();
+    b.emit32(0); // BEQ done
+
+    let s_outer = b.here();
+    b.emit32(arm_mov_reg(COND_AL, 4, 0)); // ptr = base_addr
+    b.emit32(arm_mov_reg(COND_AL, 10, 1)); // rem = struct_count
+
+    let s_inner = b.here();
+    b.emit32(arm_ldr_imm(COND_AL, 5, 4, 0));
+    b.emit32(arm_ldr_imm(COND_AL, 6, 4, 4));
+    b.emit32(arm_ldr_imm(COND_AL, 7, 4, 8));
+    b.emit32(arm_ldr_imm(COND_AL, 8, 4, 12));
+    b.emit32(arm_ldr_imm(COND_AL, 9, 4, 16));
+    b.emit32(arm_ldr_imm(COND_AL, 12, 4, 20));
+    b.emit32(arm_ldr_imm(COND_AL, 3, 4, 24));
+    b.emit32(arm_add_reg(COND_AL, 5, 5, 6));
+    b.emit32(arm_eor_reg(COND_AL, 6, 6, 7));
+    b.emit32(arm_add_reg(COND_AL, 7, 7, 8));
+    b.emit32(arm_eor_reg(COND_AL, 8, 8, 9));
+    b.emit32(arm_add_reg(COND_AL, 9, 9, 12));
+    b.emit32(arm_eor_reg(COND_AL, 12, 12, 3));
+    b.emit32(arm_add_reg(COND_AL, 3, 3, 5));
+    b.emit32(arm_add_reg(COND_AL, 11, 11, 3));
+    b.emit32(arm_ldr_imm(COND_AL, 3, 4, 28));
+    b.emit32(arm_eor_reg(COND_AL, 5, 5, 2));
+    b.emit32(arm_add_reg(COND_AL, 6, 6, 3));
+    b.emit32(arm_add_reg(COND_AL, 7, 7, 2));
+    b.emit32(arm_eor_reg(COND_AL, 8, 8, 3));
+    b.emit32(arm_str_imm(COND_AL, 5, 4, 32));
+    b.emit32(arm_str_imm(COND_AL, 6, 4, 36));
+    b.emit32(arm_str_imm(COND_AL, 7, 4, 40));
+    b.emit32(arm_str_imm(COND_AL, 8, 4, 44));
+    b.emit32(arm_str_imm(COND_AL, 9, 4, 48));
+    b.emit32(arm_str_imm(COND_AL, 12, 4, 52));
+    b.emit32(arm_eor_reg(COND_AL, 5, 3, 2));
+    b.emit32(arm_add_reg(COND_AL, 12, 12, 3));
+    b.emit32(arm_str_imm(COND_AL, 5, 4, 56));
+    b.emit32(arm_str_imm(COND_AL, 12, 4, 60));
+    b.emit32(arm_eor_reg(COND_AL, 11, 11, 12));
+    b.emit32(arm_add_imm(COND_AL, false, 4, 4, 64));
+    b.emit32(arm_sub_imm(COND_AL, true, 10, 10, 1));
+    b.emit32(arm_branch(COND_NE, false, b.here(), s_inner));
+
+    b.emit32(arm_sub_imm(COND_AL, true, 2, 2, 1));
+    b.emit32(arm_branch(COND_NE, false, b.here(), s_outer));
+
+    let s_done = b.here();
+    b.emit32(arm_mov_reg(COND_AL, 0, 11));
+    b.emit32(arm_pop(COND_AL, struct_save | (1 << PC)));
+    let s_c0 = arm_branch(COND_EQ, false, s_c0_addr, s_done);
+    let s_r0 = arm_branch(COND_EQ, false, s_r0_addr, s_done);
+    b.bytes[s_c0_pos..s_c0_pos + 4].copy_from_slice(&s_c0.to_le_bytes());
+    b.bytes[s_r0_pos..s_r0_pos + 4].copy_from_slice(&s_r0.to_le_bytes());
+
+    (
+        Program::new(Segment::new(base, b.bytes), seeds),
+        [upper_addr, struct_addr],
+    )
+}
+
+#[cfg(unix)]
+fn ref_upper_reg_loop(iters: u32, seed: u32) -> u32 {
+    let prime: u32 = 0x0100_0193;
+    let mix: u32 = 0x9E37_79B9;
+    let mut i = iters;
+    let mut h = seed;
+    let mut s = seed;
+    while i != 0 {
+        h ^= h >> 13;
+        let t = h.wrapping_mul(prime);
+        let u = i ^ (t << 5);
+        h = t.wrapping_add(u);
+        s ^= h << 7;
+        s = s.wrapping_add(mix);
+        h ^= s >> 11;
+        i -= 1;
+    }
+    h ^ s
+}
+
+#[cfg(unix)]
+fn ref_struct_pagetable_burst(ram_words: &mut [u32], count: u32, reps: u32) -> u32 {
+    let base_word = ((STRUCT_ADDR - RAM_BASE) / 4) as usize;
+    let mut r11: u32 = 0;
+    let mut r2 = reps;
+    while r2 != 0 {
+        for i in 0..count as usize {
+            let w = base_word + i * 16;
+            let mut r5 = ram_words[w];
+            let mut r6 = ram_words[w + 1];
+            let mut r7 = ram_words[w + 2];
+            let mut r8 = ram_words[w + 3];
+            let mut r9 = ram_words[w + 4];
+            let mut r12 = ram_words[w + 5];
+            let mut r3 = ram_words[w + 6];
+            r5 = r5.wrapping_add(r6);
+            r6 ^= r7;
+            r7 = r7.wrapping_add(r8);
+            r8 ^= r9;
+            r9 = r9.wrapping_add(r12);
+            r12 ^= r3;
+            r3 = r3.wrapping_add(r5);
+            r11 = r11.wrapping_add(r3);
+            r3 = ram_words[w + 7];
+            r5 ^= r2;
+            r6 = r6.wrapping_add(r3);
+            r7 = r7.wrapping_add(r2);
+            r8 ^= r3;
+            ram_words[w + 8] = r5;
+            ram_words[w + 9] = r6;
+            ram_words[w + 10] = r7;
+            ram_words[w + 11] = r8;
+            ram_words[w + 12] = r9;
+            ram_words[w + 13] = r12;
+            r5 = r3 ^ r2;
+            r12 = r12.wrapping_add(r3);
+            ram_words[w + 14] = r5;
+            ram_words[w + 15] = r12;
+            r11 ^= r12;
+        }
+        r2 -= 1;
+    }
+    r11
+}
+
 #[cfg(not(target_os = "horizon"))]
 unsafe extern "C" fn stub_read8(_: *mut Arm32Context, addr: u32) -> u8 {
     panic!("unexpected slow read8 at 0x{addr:08X}");
@@ -1880,7 +2154,12 @@ impl Drop for DynLib {
 }
 
 #[cfg(not(unix))]
-fn run_exec_compare(_tmp_dir: &Path, _cc: &str, _threads: Option<usize>) -> Result<(), String> {
+fn run_exec_compare(
+    _tmp_dir: &Path,
+    _cc: &str,
+    _pipelines: &[CompilePipeline],
+    _threads: Option<usize>,
+) -> Result<(), String> {
     println!("### Execution Speed Comparison");
     println!();
     println!("(skipped on non-Unix host; runtime .so loading uses dlopen)");
@@ -1888,41 +2167,96 @@ fn run_exec_compare(_tmp_dir: &Path, _cc: &str, _threads: Option<usize>) -> Resu
 }
 
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
-fn setup_turbo_fastmem(
+fn setup_turbo_fastmem<const N: usize>(
     arm_prog: &Program,
     native_arch: HostArch,
+    pipeline: CompilePipeline,
     threads: Option<usize>,
-    addrs: [u32; 4],
+    addrs: [u32; N],
     ram_init: &[u8],
-) -> Result<(FastmemArena, LoadedModule, [*const u8; 4]), String> {
+) -> Result<(FastmemArena, LoadedModule, [*const u8; N]), String> {
     let mut arena = FastmemArena::new_4gb()?;
     arena.map_ram(RAM_BASE, RAM_SIZE)?;
     arena.write_slice(RAM_BASE, ram_init)?;
-    let mut turbo_opts = CompileOptions::turbo_fastmem(None);
+    let mut turbo_opts = CompileOptions::turbo_fastmem(None).with_pipeline(pipeline);
     turbo_opts.target = native_arch;
     turbo_opts.threads = threads;
     let turbo_image =
         compile_program(0, arm_prog.text.hash(), arm_prog, &[], turbo_opts, |_, _| {});
     let turbo_module = turbo_image.into_loaded_exec()?;
-    let entries = [
-        turbo_module
-            .lookup(addrs[0])
-            .ok_or_else(|| "missing turbo entry for alu kernel".to_owned())?,
-        turbo_module
-            .lookup(addrs[1])
-            .ok_or_else(|| "missing turbo entry for fib kernel".to_owned())?,
-        turbo_module
-            .lookup(addrs[2])
-            .ok_or_else(|| "missing turbo entry for mem kernel".to_owned())?,
-        turbo_module
-            .lookup(addrs[3])
-            .ok_or_else(|| "missing turbo entry for matvec kernel".to_owned())?,
-    ];
+    let mut entries = [std::ptr::null::<u8>(); N];
+    for (i, &addr) in addrs.iter().enumerate() {
+        entries[i] = turbo_module
+            .lookup(addr)
+            .ok_or_else(|| format!("missing turbo entry for kernel {i} at 0x{addr:08X}"))?;
+    }
     Ok((arena, turbo_module, entries))
 }
 
 #[cfg(unix)]
-fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<(), String> {
+struct CompiledBenchSet<const N: usize> {
+    default_module: LoadedModule,
+    default_entries: [*const u8; N],
+    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+    turbo: Option<(FastmemArena, LoadedModule, [*const u8; N])>,
+    #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+    turbo: Option<((), (), [*const u8; N])>,
+    turbo_skip_reason: Option<String>,
+}
+
+#[cfg(unix)]
+fn compile_bench_set<const N: usize>(
+    arm_prog: &Program,
+    native_arch: HostArch,
+    pipeline: CompilePipeline,
+    threads: Option<usize>,
+    addrs: [u32; N],
+    ram_init: &[u8],
+) -> Result<CompiledBenchSet<N>, String> {
+    let options = CompileOptions {
+        target: native_arch,
+        pipeline,
+        threads,
+        ..CompileOptions::default()
+    };
+    let image = compile_program(0, arm_prog.text.hash(), arm_prog, &[], options, |_, _| {});
+    let default_module = image.into_loaded_exec()?;
+    let mut default_entries = [std::ptr::null::<u8>(); N];
+    for (i, &addr) in addrs.iter().enumerate() {
+        default_entries[i] = default_module.lookup(addr).ok_or_else(|| {
+            format!(
+                "missing {} default entry for kernel {i} at 0x{addr:08X}",
+                pipeline_label(pipeline)
+            )
+        })?;
+    }
+
+    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+    let turbo_res = setup_turbo_fastmem(arm_prog, native_arch, pipeline, threads, addrs, ram_init);
+    #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+    let turbo_res: Result<((), (), [*const u8; N]), String> =
+        Err("4 GiB fastmem requires a 64-bit non-Horizon host".to_owned());
+    let _ = ram_init;
+
+    let (turbo, turbo_skip_reason) = match turbo_res {
+        Ok(t) => (Some(t), None),
+        Err(reason) => (None, Some(reason)),
+    };
+    Ok(CompiledBenchSet {
+        default_module,
+        default_entries,
+        turbo,
+        turbo_skip_reason,
+    })
+}
+
+#[cfg(unix)]
+fn run_exec_compare(
+    tmp_dir: &Path,
+    cc: &str,
+    pipelines: &[CompilePipeline],
+    threads: Option<usize>,
+) -> Result<(), String> {
     let Some(native_arch) = HostArch::native() else {
         println!("### Execution Speed Comparison");
         println!();
@@ -1975,16 +2309,8 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
         )
     };
 
-    // Compile the 4 ARMv6K + VFPv2 kernels with Quench (Default) for the native host.
-    let (arm_prog, [addr_alu, addr_fib, addr_mem, addr_mat]) =
-        build_exec_bench_arm32(DEFAULT_BASE);
-    let options = CompileOptions {
-        target: native_arch,
-        threads,
-        ..CompileOptions::default()
-    };
-    let image = compile_program(0, arm_prog.text.hash(), &arm_prog, &[], options, |_, _| {});
-    let module = image.into_loaded_exec()?;
+    // Compile the 4 original ARMv6K + VFPv2 kernels for every requested pipeline.
+    let (arm_prog, addrs) = build_exec_bench_arm32(DEFAULT_BASE);
 
     // Prepare 4-byte-aligned guest RAM and populate data before deriving raw page pointers.
     let mut ram_words = vec![0u32; RAM_SIZE / 4];
@@ -2008,26 +2334,28 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
     let zero_word_off = ((ZERO_VEC_ADDR - RAM_BASE) / 4) as usize;
     ram_words[zero_word_off..zero_word_off + 4].fill(0);
 
+    let struct_word_off = ((STRUCT_ADDR - RAM_BASE) / 4) as usize;
+    for i in 0..(STRUCT_COUNT as usize * 16) {
+        ram_words[struct_word_off + i] = if (i & 15) < 8 {
+            (i as u32).wrapping_mul(0x9E37_79B1).wrapping_add(0x1357_9BDF)
+        } else {
+            0
+        };
+    }
+
     let ram_init: Vec<u8> = ram_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-
-    // Optionally initialize Quench (Turbo) on a real 4 GiB FastmemArena.
-    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
-    let turbo_res = setup_turbo_fastmem(
-        &arm_prog,
-        native_arch,
-        threads,
-        [addr_alu, addr_fib, addr_mem, addr_mat],
-        &ram_init,
-    );
-    #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
-    let turbo_res: Result<((), (), [*const u8; 4]), String> =
-        Err("4 GiB fastmem requires a 64-bit non-Horizon host".to_owned());
-    let _ = &ram_init;
-
-    let (turbo, turbo_skip_reason) = match turbo_res {
-        Ok(t) => (Some(t), None),
-        Err(reason) => (None, Some(reason)),
-    };
+    let mut sets: Vec<(CompilePipeline, CompiledBenchSet<4>)> =
+        Vec::with_capacity(pipelines.len());
+    for &p in pipelines {
+        sets.push((
+            p,
+            compile_bench_set(&arm_prog, native_arch, p, threads, addrs, &ram_init)?,
+        ));
+    }
+    let has_turbo = sets.iter().all(|(_, s)| s.turbo.is_some());
+    let turbo_skip_reason = sets
+        .iter()
+        .find_map(|(_, s)| s.turbo_skip_reason.as_deref());
 
     // Derive raw pointers once, keeping them valid for the entire benchmark scope.
     let ram_bytes = ram_words.as_mut_ptr() as *mut u8;
@@ -2077,19 +2405,6 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
         }
     };
 
-    let entry_alu = module
-        .lookup(addr_alu)
-        .ok_or_else(|| "missing compiled entry for alu kernel".to_owned())?;
-    let entry_fib = module
-        .lookup(addr_fib)
-        .ok_or_else(|| "missing compiled entry for fib kernel".to_owned())?;
-    let entry_mem = module
-        .lookup(addr_mem)
-        .ok_or_else(|| "missing compiled entry for mem kernel".to_owned())?;
-    let entry_mat = module
-        .lookup(addr_mat)
-        .ok_or_else(|| "missing compiled entry for matvec kernel".to_owned())?;
-
     let mem_ptr = ram_bytes as *const u32;
     let mat_ptr = unsafe { (ram_bytes as *const u32).add(mat_word_off) } as *const f32;
     let vec_ptr = unsafe { (ram_bytes as *const u32).add(vec_word_off) } as *const f32;
@@ -2098,73 +2413,67 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
         "### Execution Speed Comparison (native {native_arch}, median of {BENCH_RUNS} runs after {BENCH_WARMUP} warmup)"
     );
     println!();
-    if turbo.is_some() {
-        println!(
-            "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Quench (Default) | Quench (Turbo) | Checksum |"
-        );
-        println!(
-            "|--------|----------------:|----------------:|----------------:|-----------------:|---------------:|----------|"
-        );
+    if sets.len() == 2 {
+        if has_turbo {
+            println!(
+                "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) | Checksum |"
+            );
+            println!(
+                "|--------|----------------:|----------------:|----------------:|-----------------:|---------------:|-------------:|-----------:|----------|"
+            );
+        } else {
+            println!(
+                "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Direct (Default) | IR (Default) | Checksum |"
+            );
+            println!(
+                "|--------|----------------:|----------------:|----------------:|-----------------:|-------------:|----------|"
+            );
+        }
     } else {
-        println!(
-            "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Quench (Default) | Checksum |"
-        );
-        println!(
-            "|--------|----------------:|----------------:|----------------:|-----------------:|----------|"
-        );
+        let lbl = if sets[0].0 == CompilePipeline::Ir {
+            "Quench IR"
+        } else {
+            "Quench"
+        };
+        if has_turbo {
+            println!(
+                "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | {lbl} (Default) | {lbl} (Turbo) | Checksum |"
+            );
+            println!(
+                "|--------|----------------:|----------------:|----------------:|-----------------:|---------------:|----------|"
+            );
+        } else {
+            println!(
+                "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | {lbl} (Default) | Checksum |"
+            );
+            println!(
+                "|--------|----------------:|----------------:|----------------:|-----------------:|----------|"
+            );
+        }
     }
 
-    struct Row {
+    struct KernelSpec {
         name: &'static str,
+        idx: usize,
         iters: u64,
+        r0: u32,
+        r1: u32,
+        r2: u32,
+        reset_fpscr: bool,
         o2: (u32, f64),
         o3: (u32, f64),
         rc: (u32, f64),
-        q: (u32, f64),
-        qt: Option<(u32, f64)>,
     }
 
-    let run_turbo = |idx: usize,
-                     r0: u32,
-                     r1: u32,
-                     r2: u32,
-                     reset_fpscr: bool,
-                     vfp_arr: &mut [u32; 32],
-                     fpscr_val: &mut u32|
-     -> Option<(u32, f64)> {
-        #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
-        {
-            let (arena, turbo_module, turbo_entries) = turbo.as_ref()?;
-            let entry = turbo_entries[idx];
-            let arena_ptr = arena.base_ptr() as *const *mut u8;
-            Some(bench_fn(|| {
-                if reset_fpscr {
-                    *fpscr_val = 0;
-                }
-                let mut ctx = make_ctx(
-                    black_box(r0),
-                    black_box(r1),
-                    black_box(r2),
-                    arena_ptr,
-                    vfp_arr.as_mut_ptr(),
-                    fpscr_val,
-                );
-                unsafe { turbo_module.enter(&mut ctx, entry) };
-                assert_eq!(ctx.exit, EXIT_NONE, "turbo kernel {idx} exited early: {}", ctx.exit);
-                ctx.r[0]
-            }))
-        }
-        #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
-        {
-            let _ = (idx, r0, r1, r2, reset_fpscr, vfp_arr, fpscr_val, &turbo);
-            None
-        }
-    };
-
-    let rows = vec![
-        Row {
+    let specs = vec![
+        KernelSpec {
             name: "ALU mix (100k)",
+            idx: 0,
             iters: ALU_ITERS as u64,
+            r0: ALU_ITERS,
+            r1: ALU_SEED,
+            r2: 0,
+            reset_fpscr: false,
             o2: bench_fn(|| unsafe { o2_alu(black_box(ALU_ITERS), black_box(ALU_SEED)) }),
             o3: bench_fn(|| unsafe { o3_alu(black_box(ALU_ITERS), black_box(ALU_SEED)) }),
             rc: bench_fn(|| {
@@ -2179,24 +2488,15 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                 unsafe { rc_alu(&mut ctx) };
                 ctx.r[0]
             }),
-            q: bench_fn(|| {
-                let mut ctx = make_ctx(
-                    black_box(ALU_ITERS),
-                    black_box(ALU_SEED),
-                    0,
-                    pages.as_ptr(),
-                    vfp.as_mut_ptr(),
-                    &mut fpscr,
-                );
-                unsafe { module.enter(&mut ctx, entry_alu) };
-                assert_eq!(ctx.exit, EXIT_NONE, "alu kernel exited early: {}", ctx.exit);
-                ctx.r[0]
-            }),
-            qt: run_turbo(0, ALU_ITERS, ALU_SEED, 0, false, &mut vfp, &mut fpscr),
         },
-        Row {
+        KernelSpec {
             name: "Recursive fib(28)",
+            idx: 1,
             iters: 1,
+            r0: FIB_N,
+            r1: 0,
+            r2: 0,
+            reset_fpscr: false,
             o2: bench_fn(|| unsafe { o2_fib(black_box(FIB_N)) }),
             o3: bench_fn(|| unsafe { o3_fib(black_box(FIB_N)) }),
             rc: bench_fn(|| {
@@ -2211,24 +2511,15 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                 unsafe { rc_fib(&mut ctx) };
                 ctx.r[0]
             }),
-            q: bench_fn(|| {
-                let mut ctx = make_ctx(
-                    black_box(FIB_N),
-                    0,
-                    0,
-                    pages.as_ptr(),
-                    vfp.as_mut_ptr(),
-                    &mut fpscr,
-                );
-                unsafe { module.enter(&mut ctx, entry_fib) };
-                assert_eq!(ctx.exit, EXIT_NONE, "fib kernel exited early: {}", ctx.exit);
-                ctx.r[0]
-            }),
-            qt: run_turbo(1, FIB_N, 0, 0, false, &mut vfp, &mut fpscr),
         },
-        Row {
+        KernelSpec {
             name: "Mem stride sum (64K x200)",
+            idx: 2,
             iters: (MEM_WORDS as u64) * (MEM_REPS as u64),
+            r0: RAM_BASE,
+            r1: MEM_WORDS as u32,
+            r2: MEM_REPS,
+            reset_fpscr: false,
             o2: bench_fn(|| unsafe {
                 o2_mem(black_box(mem_ptr), black_box(MEM_WORDS as u32), black_box(MEM_REPS))
             }),
@@ -2247,24 +2538,15 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                 unsafe { rc_mem(&mut ctx) };
                 ctx.r[0]
             }),
-            q: bench_fn(|| {
-                let mut ctx = make_ctx(
-                    black_box(RAM_BASE),
-                    black_box(MEM_WORDS as u32),
-                    black_box(MEM_REPS),
-                    pages.as_ptr(),
-                    vfp.as_mut_ptr(),
-                    &mut fpscr,
-                );
-                unsafe { module.enter(&mut ctx, entry_mem) };
-                assert_eq!(ctx.exit, EXIT_NONE, "mem kernel exited early: {}", ctx.exit);
-                ctx.r[0]
-            }),
-            qt: run_turbo(2, RAM_BASE, MEM_WORDS as u32, MEM_REPS, false, &mut vfp, &mut fpscr),
         },
-        Row {
+        KernelSpec {
             name: "VFPv2 4x4 matvec (25k)",
+            idx: 3,
             iters: MATVEC_REPS as u64,
+            r0: MAT_ADDR,
+            r1: VEC_ADDR,
+            r2: MATVEC_REPS,
+            reset_fpscr: true,
             o2: bench_fn(|| unsafe {
                 o2_mat(black_box(mat_ptr), black_box(vec_ptr), black_box(MATVEC_REPS))
             }),
@@ -2284,39 +2566,82 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                 unsafe { rc_mat(&mut ctx) };
                 ctx.r[0]
             }),
-            q: bench_fn(|| {
-                fpscr = 0;
-                let mut ctx = make_ctx(
-                    black_box(MAT_ADDR),
-                    black_box(VEC_ADDR),
-                    black_box(MATVEC_REPS),
-                    pages.as_ptr(),
-                    vfp.as_mut_ptr(),
-                    &mut fpscr,
-                );
-                unsafe { module.enter(&mut ctx, entry_mat) };
-                assert_eq!(ctx.exit, EXIT_NONE, "matvec kernel exited early: {}", ctx.exit);
-                ctx.r[0]
-            }),
-            qt: run_turbo(3, MAT_ADDR, VEC_ADDR, MATVEC_REPS, true, &mut vfp, &mut fpscr),
         },
     ];
 
-    for r in &rows {
-        let turbo_mismatch = r.qt.is_some_and(|qt| qt.0 != r.o2.0);
-        if r.o2.0 != r.o3.0 || r.o2.0 != r.rc.0 || r.o2.0 != r.q.0 || turbo_mismatch {
+    let run_set_default = |set: &CompiledBenchSet<4>,
+                           s: &KernelSpec,
+                           vfp_arr: &mut [u32; 32],
+                           fpscr_val: &mut u32|
+     -> (u32, f64) {
+        let entry = set.default_entries[s.idx];
+        bench_fn(|| {
+            if s.reset_fpscr {
+                *fpscr_val = 0;
+            }
+            let mut ctx = make_ctx(
+                black_box(s.r0),
+                black_box(s.r1),
+                black_box(s.r2),
+                pages.as_ptr(),
+                vfp_arr.as_mut_ptr(),
+                fpscr_val,
+            );
+            unsafe { set.default_module.enter(&mut ctx, entry) };
+            assert_eq!(ctx.exit, EXIT_NONE, "kernel {} exited early: {}", s.name, ctx.exit);
+            ctx.r[0]
+        })
+    };
+
+    let run_set_turbo = |set: &CompiledBenchSet<4>,
+                         s: &KernelSpec,
+                         vfp_arr: &mut [u32; 32],
+                         fpscr_val: &mut u32|
+     -> Option<(u32, f64)> {
+        #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+        {
+            let (arena, turbo_module, turbo_entries) = set.turbo.as_ref()?;
+            let entry = turbo_entries[s.idx];
+            let arena_ptr = arena.base_ptr() as *const *mut u8;
+            Some(bench_fn(|| {
+                if s.reset_fpscr {
+                    *fpscr_val = 0;
+                }
+                let mut ctx = make_ctx(
+                    black_box(s.r0),
+                    black_box(s.r1),
+                    black_box(s.r2),
+                    arena_ptr,
+                    vfp_arr.as_mut_ptr(),
+                    fpscr_val,
+                );
+                unsafe { turbo_module.enter(&mut ctx, entry) };
+                assert_eq!(
+                    ctx.exit, EXIT_NONE,
+                    "turbo kernel {} exited early: {}",
+                    s.name, ctx.exit
+                );
+                ctx.r[0]
+            }))
+        }
+        #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+        {
+            let _ = (set, s, vfp_arr, fpscr_val);
+            None
+        }
+    };
+
+    for s in &specs {
+        let expected = EXPECTED_EXEC_CHECKSUMS[s.idx];
+        if s.o2.0 != expected || s.o3.0 != expected || s.rc.0 != expected {
             return Err(format!(
-                "checksum mismatch in '{}': -O2=0x{:08X}, -O3=0x{:08X}, recomp-C=0x{:08X}, default=0x{:08X}, turbo={}",
-                r.name,
-                r.o2.0,
-                r.o3.0,
-                r.rc.0,
-                r.q.0,
-                r.qt.map_or_else(|| "skipped".to_owned(), |qt| format!("0x{:08X}", qt.0))
+                "checksum mismatch in '{}': expected=0x{expected:08X}, -O2=0x{:08X}, -O3=0x{:08X}, recomp-C=0x{:08X}",
+                s.name, s.o2.0, s.o3.0, s.rc.0
             ));
         }
+
         let fmt_cell = |ms: f64, base_ms: f64, show_pct: bool| -> String {
-            let ns_iter = (ms * 1_000_000.0) / (r.iters as f64);
+            let ns_iter = (ms * 1_000_000.0) / (s.iters as f64);
             if show_pct {
                 let pct = (base_ms / ms.max(1e-9)) * 100.0;
                 format!("{ms:.3} ms ({ns_iter:.1} ns, {pct:.0}%)")
@@ -2324,36 +2649,228 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
                 format!("{ms:.3} ms ({ns_iter:.1} ns, 100%)")
             }
         };
-        if let Some(qt) = r.qt {
+
+        let mut row = format!(
+            "| {} | {} | {} | {}",
+            s.name,
+            fmt_cell(s.o2.1, s.o2.1, false),
+            fmt_cell(s.o3.1, s.o2.1, true),
+            fmt_cell(s.rc.1, s.o2.1, true),
+        );
+        for &(pipeline, ref set) in &sets {
+            let qd = run_set_default(set, s, &mut vfp, &mut fpscr);
+            if qd.0 != expected {
+                return Err(format!(
+                    "checksum mismatch in '{}' ({} default): expected=0x{expected:08X}, got=0x{:08X}",
+                    s.name,
+                    pipeline_label(pipeline),
+                    qd.0
+                ));
+            }
+            row.push_str(&format!(" | {}", fmt_cell(qd.1, s.o2.1, true)));
+            if has_turbo {
+                let qt = run_set_turbo(set, s, &mut vfp, &mut fpscr)
+                    .expect("has_turbo verified for all sets");
+                if qt.0 != expected {
+                    return Err(format!(
+                        "checksum mismatch in '{}' ({} turbo): expected=0x{expected:08X}, got=0x{:08X}",
+                        s.name,
+                        pipeline_label(pipeline),
+                        qt.0
+                    ));
+                }
+                row.push_str(&format!(" | {}", fmt_cell(qt.1, s.o2.1, true)));
+            }
+        }
+        row.push_str(&format!(" | `0x{expected:08X}` |"));
+        println!("{row}");
+    }
+    println!();
+    println!(
+        "Note: percentages report throughput relative to Native {cc} -O2 (100% = parity; higher is faster). `Default` runs with `PageTable`, `emit_vfp_vectors=true`, `emit_budget_checks=true`, `verify_return_pc=true`, and `emit_stale_checks=true`. `Turbo` enables `Fastmem` + `emit_vfp_vectors=false` + `emit_budget_checks=false` + `verify_return_pc=false` + `emit_stale_checks=false`. Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body."
+    );
+    if let Some(reason) = turbo_skip_reason {
+        println!("Note: `Turbo` columns skipped ({reason}).");
+    }
+
+    // 3. Stage 2 IR targeted ARMv6K kernels (always verify Direct == IR == Rust reference).
+    println!();
+    println!(
+        "### Stage 2 IR Targeted Kernels (native {native_arch}, median of {BENCH_RUNS} runs after {BENCH_WARMUP} warmup)"
+    );
+    println!();
+
+    let (s2_prog, s2_addrs) = build_stage2_kernels_arm32(DEFAULT_BASE);
+    let s2_direct = compile_bench_set(
+        &s2_prog,
+        native_arch,
+        CompilePipeline::Direct,
+        threads,
+        s2_addrs,
+        &ram_init,
+    )?;
+    let s2_ir = compile_bench_set(
+        &s2_prog,
+        native_arch,
+        CompilePipeline::Ir,
+        threads,
+        s2_addrs,
+        &ram_init,
+    )?;
+    let s2_has_turbo = s2_direct.turbo.is_some() && s2_ir.turbo.is_some();
+
+    let ref_upper = ref_upper_reg_loop(ALU_ITERS, ALU_SEED);
+    let mut ref_ram_words = ram_words.clone();
+    let ref_struct = ref_struct_pagetable_burst(&mut ref_ram_words, STRUCT_COUNT, STRUCT_REPS);
+
+    if s2_has_turbo {
+        println!(
+            "| Kernel | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) | IR vs Direct (Def) | IR vs Direct (Turbo) | Checksum |"
+        );
+        println!(
+            "|--------|-----------------:|---------------:|-------------:|-----------:|-------------------:|---------------------:|----------|"
+        );
+    } else {
+        println!("| Kernel | Direct (Default) | IR (Default) | IR vs Direct (Def) | Checksum |");
+        println!("|--------|-----------------:|-------------:|-------------------:|----------|");
+    }
+
+    struct S2Spec {
+        name: &'static str,
+        idx: usize,
+        iters: u64,
+        r0: u32,
+        r1: u32,
+        r2: u32,
+        expected: u32,
+    }
+    let s2_specs = [
+        S2Spec {
+            name: "upper_reg_loop (100k, r5..r11)",
+            idx: 0,
+            iters: ALU_ITERS as u64,
+            r0: ALU_ITERS,
+            r1: ALU_SEED,
+            r2: 0,
+            expected: ref_upper,
+        },
+        S2Spec {
+            name: "struct_pagetable_burst (64K x 8r/8w)",
+            idx: 1,
+            iters: (STRUCT_COUNT as u64) * (STRUCT_REPS as u64),
+            r0: STRUCT_ADDR,
+            r1: STRUCT_COUNT,
+            r2: STRUCT_REPS,
+            expected: ref_struct,
+        },
+    ];
+
+    let run_s2_default = |set: &CompiledBenchSet<2>,
+                          s: &S2Spec,
+                          vfp_arr: &mut [u32; 32],
+                          fpscr_val: &mut u32|
+     -> (u32, f64) {
+        let entry = set.default_entries[s.idx];
+        bench_fn(|| {
+            let mut ctx = make_ctx(
+                black_box(s.r0),
+                black_box(s.r1),
+                black_box(s.r2),
+                pages.as_ptr(),
+                vfp_arr.as_mut_ptr(),
+                fpscr_val,
+            );
+            unsafe { set.default_module.enter(&mut ctx, entry) };
+            assert_eq!(ctx.exit, EXIT_NONE, "stage2 kernel {} exited early: {}", s.name, ctx.exit);
+            ctx.r[0]
+        })
+    };
+
+    let run_s2_turbo = |set: &CompiledBenchSet<2>,
+                        s: &S2Spec,
+                        vfp_arr: &mut [u32; 32],
+                        fpscr_val: &mut u32|
+     -> Option<(u32, f64)> {
+        #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+        {
+            let (arena, turbo_module, turbo_entries) = set.turbo.as_ref()?;
+            let entry = turbo_entries[s.idx];
+            let arena_ptr = arena.base_ptr() as *const *mut u8;
+            Some(bench_fn(|| {
+                let mut ctx = make_ctx(
+                    black_box(s.r0),
+                    black_box(s.r1),
+                    black_box(s.r2),
+                    arena_ptr,
+                    vfp_arr.as_mut_ptr(),
+                    fpscr_val,
+                );
+                unsafe { turbo_module.enter(&mut ctx, entry) };
+                assert_eq!(
+                    ctx.exit, EXIT_NONE,
+                    "stage2 turbo kernel {} exited early: {}",
+                    s.name, ctx.exit
+                );
+                ctx.r[0]
+            }))
+        }
+        #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+        {
+            let _ = (set, s, vfp_arr, fpscr_val);
+            None
+        }
+    };
+
+    for s in &s2_specs {
+        let dd = run_s2_default(&s2_direct, s, &mut vfp, &mut fpscr);
+        let id = run_s2_default(&s2_ir, s, &mut vfp, &mut fpscr);
+        let dt = s2_has_turbo
+            .then(|| run_s2_turbo(&s2_direct, s, &mut vfp, &mut fpscr).expect("s2 turbo direct"));
+        let it = s2_has_turbo
+            .then(|| run_s2_turbo(&s2_ir, s, &mut vfp, &mut fpscr).expect("s2 turbo ir"));
+        let dt_bad = dt.is_some_and(|v| v.0 != s.expected);
+        let it_bad = it.is_some_and(|v| v.0 != s.expected);
+        if dd.0 != s.expected || id.0 != s.expected || dt_bad || it_bad {
+            return Err(format!(
+                "stage2 checksum mismatch in '{}': ref=0x{:08X}, direct_default=0x{:08X}, direct_turbo={}, ir_default=0x{:08X}, ir_turbo={}",
+                s.name,
+                s.expected,
+                dd.0,
+                dt.map_or_else(|| "skipped".to_owned(), |v| format!("0x{:08X}", v.0)),
+                id.0,
+                it.map_or_else(|| "skipped".to_owned(), |v| format!("0x{:08X}", v.0)),
+            ));
+        }
+        let fmt_s2 = |ms: f64| -> String {
+            let ns_iter = (ms * 1_000_000.0) / (s.iters as f64);
+            format!("{ms:.3} ms ({ns_iter:.1} ns)")
+        };
+        let speedup_def = dd.1 / id.1.max(1e-9);
+        if let (Some(dt), Some(it)) = (dt, it) {
+            let speedup_turbo = dt.1 / it.1.max(1e-9);
             println!(
-                "| {} | {} | {} | {} | {} | {} | `0x{:08X}` |",
-                r.name,
-                fmt_cell(r.o2.1, r.o2.1, false),
-                fmt_cell(r.o3.1, r.o2.1, true),
-                fmt_cell(r.rc.1, r.o2.1, true),
-                fmt_cell(r.q.1, r.o2.1, true),
-                fmt_cell(qt.1, r.o2.1, true),
-                r.o2.0,
+                "| {} | {} | {} | {} | {} | {speedup_def:.2}x | {speedup_turbo:.2}x | `0x{:08X}` |",
+                s.name,
+                fmt_s2(dd.1),
+                fmt_s2(dt.1),
+                fmt_s2(id.1),
+                fmt_s2(it.1),
+                s.expected,
             );
         } else {
             println!(
-                "| {} | {} | {} | {} | {} | `0x{:08X}` |",
-                r.name,
-                fmt_cell(r.o2.1, r.o2.1, false),
-                fmt_cell(r.o3.1, r.o2.1, true),
-                fmt_cell(r.rc.1, r.o2.1, true),
-                fmt_cell(r.q.1, r.o2.1, true),
-                r.o2.0,
+                "| {} | {} | {} | {speedup_def:.2}x | `0x{:08X}` |",
+                s.name,
+                fmt_s2(dd.1),
+                fmt_s2(id.1),
+                s.expected,
             );
         }
     }
     println!();
     println!(
-        "Note: percentages report throughput relative to Native {cc} -O2 (100% = parity; higher is faster). `Quench (Default)` runs with `PageTable`, `emit_vfp_vectors=true`, `emit_budget_checks=true`, `verify_return_pc=true`, and `emit_stale_checks=true`. `Quench (Turbo)` enables `Fastmem` + `emit_vfp_vectors=false` + `emit_budget_checks=false` + `verify_return_pc=false` + `emit_stale_checks=false`. Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body."
+        "Note: `upper_reg_loop` keeps all loop state in unpinned upper GPRs `r5..r11` (exercises `HotRegCache` + loop-locked promotion). `struct_pagetable_burst` performs 8 contiguous `u32` reads (`+0..+28`) and 8 contiguous `u32` writes (`+32..+60`) off a single base pointer `r4` per basic block (exercises `page_group` coalescing in `Default` `PageTable` mode). `IR vs Direct (Def)` / `IR vs Direct (Turbo)` > 1.00x means IR is faster."
     );
-    if let Some(reason) = turbo_skip_reason {
-        println!("Note: `Quench (Turbo)` column skipped ({reason}).");
-    }
 
     Ok(())
 }
@@ -2363,7 +2880,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "horizon")]
-fn run_lazy_bench(_threads: Option<usize>) -> Result<(), String> {
+fn run_lazy_bench(_pipelines: &[CompilePipeline], _threads: Option<usize>) -> Result<(), String> {
     println!("Lazy On-Demand Compilation Benchmark");
     println!("------------------------------------");
     println!("(skipped on Horizon target)");
@@ -2444,16 +2961,31 @@ fn percentile_us(sorted_ns: &[u64], pct: usize) -> f64 {
 }
 
 #[cfg(not(target_os = "horizon"))]
-fn run_lazy_bench(threads: Option<usize>) -> Result<(), String> {
+fn run_lazy_bench(pipelines: &[CompilePipeline], threads: Option<usize>) -> Result<(), String> {
+    for (idx, &compile_pipeline) in pipelines.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        run_lazy_bench_pipeline(compile_pipeline, threads)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn run_lazy_bench_pipeline(
+    compile_pipeline: CompilePipeline,
+    threads: Option<usize>,
+) -> Result<(), String> {
     let Some(native_arch) = HostArch::native() else {
         println!("Lazy On-Demand Compilation Benchmark");
         println!("------------------------------------");
         println!("(skipped: unsupported native host architecture)");
         return Ok(());
     };
+    let p_lbl = pipeline_label(compile_pipeline);
 
     println!(
-        "Lazy On-Demand Compilation Benchmark (native {native_arch}, Arm32Host::minimal, zero interpreter)"
+        "Lazy On-Demand Compilation Benchmark (native {native_arch}, pipeline={p_lbl}, Arm32Host::minimal, zero interpreter)"
     );
     println!("--------------------------------------------------------------------------------");
 
@@ -2463,13 +2995,16 @@ fn run_lazy_bench(threads: Option<usize>) -> Result<(), String> {
     let code_arc: Arc<[u8]> = Arc::from(corpus.text.bytes.as_slice());
     let default_opts = CompileOptions {
         target: native_arch,
+        pipeline: compile_pipeline,
         threads,
         ..CompileOptions::default()
     };
-    let lazy_cfg = LazyConfig::default().with_reader(CodeReader::StaticSlice {
-        base: DEFAULT_BASE,
-        bytes: code_arc,
-    });
+    let lazy_cfg = LazyConfig::default()
+        .with_pipeline(compile_pipeline)
+        .with_reader(CodeReader::StaticSlice {
+            base: DEFAULT_BASE,
+            bytes: code_arc,
+        });
     let loaded = LoadedModule::empty_lazy(default_opts, lazy_cfg)?;
 
     let mut vfp = [0u32; 32];
@@ -2543,10 +3078,12 @@ fn run_lazy_bench(threads: Option<usize>) -> Result<(), String> {
     .into_loaded_exec()?;
     let lazy_default = LoadedModule::empty_lazy(
         default_opts,
-        LazyConfig::default().with_reader(CodeReader::StaticSlice {
-            base: DEFAULT_BASE,
-            bytes: Arc::clone(&kernel_bytes),
-        }),
+        LazyConfig::default()
+            .with_pipeline(compile_pipeline)
+            .with_reader(CodeReader::StaticSlice {
+                base: DEFAULT_BASE,
+                bytes: Arc::clone(&kernel_bytes),
+            }),
     )?;
 
     let (mut ram_words, ram_init) = init_exec_ram();
@@ -2566,17 +3103,24 @@ fn run_lazy_bench(threads: Option<usize>) -> Result<(), String> {
 
     #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
     let turbo_pair: Result<(FastmemArena, LoadedModule, [*const u8; 4], LoadedModule), String> = (|| {
-        let (mut arena, aot_turbo, aot_turbo_entries) =
-            setup_turbo_fastmem(&arm_prog, native_arch, threads, addrs, &ram_init)?;
+        let (mut arena, aot_turbo, aot_turbo_entries) = setup_turbo_fastmem(
+            &arm_prog,
+            native_arch,
+            compile_pipeline,
+            threads,
+            addrs,
+            &ram_init,
+        )?;
         // Map guest .text so unfolded PC-relative literal loads under LazyConfig::default() succeed.
         arena.map_ram(DEFAULT_BASE, text_page_len)?;
         arena.write_slice(DEFAULT_BASE, &arm_prog.text.bytes)?;
-        let mut turbo_opts = CompileOptions::turbo_fastmem(None);
+        let mut turbo_opts = CompileOptions::turbo_fastmem(None).with_pipeline(compile_pipeline);
         turbo_opts.target = native_arch;
         turbo_opts.threads = threads;
         let lazy_turbo = LoadedModule::empty_lazy(
             turbo_opts,
             LazyConfig::default()
+                .with_pipeline(compile_pipeline)
                 .with_emit_vfp_vectors(false)
                 .with_reader(CodeReader::StaticSlice {
                     base: DEFAULT_BASE,
@@ -2807,7 +3351,7 @@ fn run_lazy_bench(threads: Option<usize>) -> Result<(), String> {
     }
     println!();
     println!(
-        "Note: percentages show Lazy throughput relative to matching AOT mode (100% = parity). Pure-lazy modules compile with `LazyConfig::default()` (`fold_literals=false`, `StaticSlice` reader); Turbo uses `CompileOptions::turbo_fastmem(None)` with `emit_vfp_vectors=false`."
+        "Note: percentages show Lazy throughput relative to matching AOT mode (100% = parity). Pipeline: `{p_lbl}`. Pure-lazy modules compile with `LazyConfig::default()` (`fold_literals=false`, `StaticSlice` reader); Turbo uses `CompileOptions::turbo_fastmem(None)` with `emit_vfp_vectors=false`."
     );
     if let Some(reason) = turbo_skip_reason {
         println!("Note: `Turbo` columns skipped ({reason}).");

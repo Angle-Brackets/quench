@@ -1102,3 +1102,200 @@ fn audit_fastmem_and_turbo_x64_images() {
         assert!(stats.total_insns > 50);
     }
 }
+
+#[test]
+fn audit_ir_x64_default_and_turbo_and_fuzz() {
+    use synth::*;
+
+    const IR_BASE: u32 = 0x0030_0000;
+    let mut b = Builder::new(IR_BASE);
+
+    // Overridden ARM & Thumb leaves.
+    let arm_ovr = b.addr();
+    b.arm(dp_imm(AL, OP_ADD, true, 0, 0, 1, 0));
+    b.arm(bx(AL, 14));
+
+    let thumb_ovr = b.addr();
+    b.thumb(0x3007); // adds r0, #7
+    b.thumb(0x4770); // bx lr
+    b.align4();
+
+    let thumb_fn = b.addr();
+    b.thumb(0xB510); // push {r4, lr}
+    b.thumb(0x242A); // movs r4, #42
+    b.thumb(0x1900); // adds r0, r0, r4
+    b.thumb(0x40A0); // lsls r0, r4
+    b.thumb(0x40E0); // lsrs r0, r4
+    b.thumb(0x4120); // asrs r0, r4
+    b.thumb(0x41E0); // rors r0, r4
+    b.thumb(0x4360); // muls r0, r4
+    b.thumb(0x4798); // blx r3
+    let diff_bl = thumb_ovr.wrapping_sub(b.addr() + 4) as i32;
+    b.thumb_pair([
+        0xF000 | (((diff_bl >> 12) as u16) & 0x7FF),
+        0xF800 | (((diff_bl >> 1) as u16) & 0x7FF),
+    ]);
+    let pc_al = (b.addr() + 4) & !3;
+    let diff_blx = arm_ovr.wrapping_sub(pc_al) as i32;
+    b.thumb_pair([
+        0xF000 | (((diff_blx >> 12) as u16) & 0x7FF),
+        0xE800 | (((diff_blx >> 1) as u16) & 0x7FE),
+    ]);
+    b.thumb(0xBD10); // pop {r4, pc}
+    b.align4();
+
+    // Main ARM function covering ALU, shifts, memory, page_group bursts, DSP/media,
+    // VFP scalar/vector, literals, overrides, slow paths, Interpret, and SVC.
+    let arm_main = b.addr();
+    let j_ldr_lit = b.arm(0);
+    let j_vldr_s = b.arm(0);
+    b.arm(dp_reg_imm(AL, OP_ADD, true, 0, 4, 1, LSL, 3));
+    b.arm(dp_reg_imm(EQ, OP_ADC, true, 4, 5, 2, ROR, 0));
+    b.arm(dp_reg_reg(NE, OP_SBC, true, 5, 6, 1, LSL, 2));
+    b.arm(dp_reg_reg(AL, OP_MOV, true, 0, 7, 1, ASR, 2));
+    b.arm(clz(AL, 8, 7));
+    b.arm(mrs_cpsr(AL, 9));
+    b.arm(msr_cpsr_f_imm(AL, 0xF0));
+    // Contiguous 8-word read + write page_group burst.
+    for i in 0..8u32 {
+        b.arm(0xE590_0000 | ((4 + (i & 3)) << 12) | (i * 4));
+    }
+    for i in 0..8u32 {
+        b.arm(0xE581_0000 | ((4 + (i & 3)) << 12) | (i * 4));
+    }
+    b.arm(0xE1C0_20F0); // strd r2, [r0]
+    b.arm(0xE1C0_40D0); // ldrd r4, [r0]
+    b.arm(0xE92D_4030); // push {r4, r5, lr}
+    b.arm(0xE8BD_4030); // pop {r4, r5, lr}
+    b.arm(0xE100_4051); // qadd r4, r1, r0
+    b.arm(0xE650_4F12); // uadd16 r4, r0, r2 (MediaParallel)
+    b.arm(0xE680_5FB2); // sel r5, r0, r2
+    b.arm(0xE6BF_9F30); // rev r9, r0
+    b.arm(0xE6FF_AF30); // rbit r10, r0
+    b.arm(0xE6ED_C110); // usat r12, #13, r0, lsl #2
+    b.arm(vfp_dp(AL, false, 0b0011, false, 2, 0, 1));
+    b.arm(vfp_dp(AL, false, 0b0011, false, 8, 9, 10));
+    b.arm(vfp_dp(AL, false, 0b0000, false, 12, 13, 14));
+    b.arm(vfp_ext(AL, false, 0b0001, true, 16 >> 1, 16 & 1, 17 >> 1, 17 & 1));
+    b.arm(0xEEB4_3AC2); // vcmpe.f32 s6, s5
+    b.arm(0xEEF1_FA10); // vmrs apsr_nzcv, fpscr
+    b.arm(0xEEFD_7AC2); // vcvt.s32.f32 s15, s5
+    let j_call_ovr = b.arm(0);
+    b.patch_arm(j_call_ovr, bl_cond(AL, j_call_ovr, arm_ovr));
+    let j_call_thumb = b.arm(0);
+    b.patch_arm(j_call_thumb, blx_thumb(j_call_thumb, thumb_fn));
+    b.arm(blx_reg(AL, 9));
+    b.arm(0xE7F0_00F0); // udf
+    b.arm(0x0F00_0021); // svceq #0x21
+    b.arm(0xE1A0_F00E); // mov pc, lr
+
+    let lit_word = b.arm(0x1234_5678);
+    let lit_f32 = b.arm(3.25_f32.to_bits());
+    b.patch_arm(j_ldr_lit, ldr_pc_rel(AL, 0, false, j_ldr_lit, lit_word));
+    b.patch_arm(j_vldr_s, vldr_pc_rel(AL, false, 0, j_vldr_s, lit_f32));
+
+    // Upper-register tight loop (`r5..r11`).
+    let upper_loop = b.addr();
+    b.arm(dp_imm(AL, OP_MOV, false, 0, 5, 16, 0));
+    let loop_hdr = b.addr();
+    b.arm(0xE496_7004); // ldr r7, [r6], #4
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 8, 8, 7, LSL, 1));
+    b.arm(dp_reg_imm(AL, 1, false, 9, 9, 8, ROR, 3)); // eor r9, r9, r8, ror #3
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 10, 10, 9, LSR, 5));
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 11, 11, 10, LSL, 0));
+    b.arm(dp_imm(AL, 2, true, 5, 5, 1, 0)); // subs r5, r5, #1
+    let j_back = b.arm(0);
+    b.patch_arm(j_back, b_cond(NE, j_back, loop_hdr));
+    b.arm(bx(AL, 14));
+
+    let program = Program {
+        text: Segment { base: IR_BASE, bytes: b.bytes },
+        seeds: vec![
+            (arm_main, SeedSource::Entry),
+            (upper_loop, SeedSource::Entry),
+            (arm_ovr, SeedSource::Override),
+            (thumb_fn | 1, SeedSource::Call),
+            (thumb_ovr | 1, SeedSource::Override),
+        ],
+        slots: None,
+    };
+    let overrides = [arm_ovr, thumb_ovr | 1];
+
+    for (label, opts) in [
+        ("ir_default", CompileOptions::ir_default()),
+        (
+            "ir_fastmem_unmasked",
+            CompileOptions {
+                memory_mode: MemoryMode::Fastmem { mask: None },
+                ..CompileOptions::ir_default()
+            },
+        ),
+        (
+            "ir_fastmem_masked",
+            CompileOptions {
+                memory_mode: MemoryMode::Fastmem { mask: Some(0x00FF_FFFF) },
+                ..CompileOptions::ir_default()
+            },
+        ),
+        ("ir_turbo", CompileOptions::ir_turbo_fastmem(None)),
+    ] {
+        let image = compile_program(0xBEEF_2002, 0x1357_9BDF, &program, &overrides, opts, |_, _| {});
+        assert_eq!(image.flags, opts.cache_flags(), "{label} flags");
+        let stats = audit_aot_image(&image);
+        println!("IR x64 audit ({label}) passed: {stats:?}");
+        assert!(stats.total_insns > 100);
+    }
+
+    // Seeded random ARM32 + Thumb-1 + VFPv2 programs through IR pipeline.
+    let mut state = 0x2026_1225_ABCD_EF01u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for idx in 0..40usize {
+        let mut fb = Builder::new(IR_BASE + (idx as u32) * 0x1000);
+        let base_addr = fb.addr();
+        let count = 24 + ((next_u64() as usize) % 24);
+        for _ in 0..count {
+            let cur = fb.addr();
+            let cond = match (next_u64() as usize) % 6 {
+                0 => 0,
+                1 => 1,
+                2 => 10,
+                _ => 14,
+            };
+            let rd = (next_u64() as u32) & 15;
+            let rn = (next_u64() as u32) & 15;
+            let rm = (next_u64() as u32) & 15;
+            let w = match (next_u64() as usize) % 10 {
+                0..=2 => (cond << 28) | (1 << 25) | (((next_u64() as u32) & 15) << 21) | (((next_u64() as u32) & 1) << 20) | (rn << 16) | (rd << 12) | ((next_u64() as u32) & 0xFFF),
+                3 => (cond << 28) | (((next_u64() as u32) & 15) << 21) | (rn << 16) | (rd << 12) | (((next_u64() as u32) & 31) << 7) | (((next_u64() as u32) & 3) << 5) | rm,
+                4 => (cond << 28) | 0x0590_0000 | (rn << 16) | (rd << 12) | ((next_u64() as u32) & 0x3C),
+                5 => (cond << 28) | 0x0580_0000 | (rn << 16) | (rd << 12) | ((next_u64() as u32) & 0x3C),
+                6 => {
+                    let target = base_addr.wrapping_add(((next_u64() as u32) % ((count as u32) * 4)) & !3);
+                    b_cond(cond, cur, target)
+                }
+                7 => vfp_dp(cond, false, 0b0011, (next_u64() & 1) != 0, rd, rn, rm),
+                8 => (cond << 28) | 0x012F_FF10 | rm,
+                _ => next_u64() as u32,
+            };
+            fb.arm(w);
+        }
+        fb.arm(bx(AL, 14));
+        let prog = Program {
+            text: Segment { base: base_addr, bytes: fb.bytes },
+            seeds: vec![(base_addr, SeedSource::Entry)],
+            slots: None,
+        };
+        let opts = if idx & 1 == 0 {
+            CompileOptions::ir_default()
+        } else {
+            CompileOptions::ir_turbo_fastmem(None)
+        };
+        let img = compile_program(idx as u64, 0xFACE_0000 + idx as u64, &prog, &[], opts, |_, _| {});
+        let _ = audit_aot_image(&img);
+    }
+}

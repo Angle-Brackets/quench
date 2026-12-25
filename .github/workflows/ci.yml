@@ -28,7 +28,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run benchmark & C compiler comparison
-        run: cargo run --release -p quench-cli -- bench --size-mb 2 --target both --compare-cc --cc-funcs 200
+        run: cargo run --release -p quench-cli -- bench --size-mb 2 --target both --compare-cc --cc-funcs 200 --pipeline both
 
   macos-arm64:
     name: macOS Apple Silicon (MAP_JIT & AArch64 native)
@@ -46,8 +46,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run native AArch64 benchmarks
         run: |
-          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200
-          cargo run --release -p quench-cli -- bench --lazy
+          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200 --pipeline both
+          cargo run --release -p quench-cli -- bench --lazy --pipeline both
 
   linux-arm64:
     name: Linux aarch64 (icache & mprotect RX native)
@@ -65,8 +65,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run native AArch64 benchmarks
         run: |
-          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200
-          cargo run --release -p quench-cli -- bench --lazy
+          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200 --pipeline both
+          cargo run --release -p quench-cli -- bench --lazy --pipeline both
 
   windows-x64:
     name: Windows x86_64 (VirtualAlloc & sysv64 ABI)
@@ -93,4 +93,4 @@ jobs:
       - name: Run workspace tests (release)
         run: cargo test --workspace --release
       - name: Run extended benchmark & C compiler comparison
-        run: cargo run --release -p quench-cli -- bench --size-mb 8 --target both --compare-cc
+        run: cargo run --release -p quench-cli -- bench --size-mb 8 --target both --compare-cc --pipeline both

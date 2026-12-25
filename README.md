@@ -15,13 +15,13 @@ Quench compiles guest console binaries directly to native `x86_64` and `aarch64`
 | Executable caching | Position-independent `QUENCH01` image + streaming W→RX load | Standard OS binary/library |
 | Dynamic overlays & mods | Piece-hashed origin tables (`LoadedModule::check`) | Static build-time linkage |
 | Native Rust overrides | Per-module hook table + `call_original` | Manual C/Rust symbol hooks |
-| Peak steady-state speed | Fast direct lowering + inline page-table & VFP caches *(Stage 2 adds IR & hot-reg cache)* | Highest (full compiler optimizer) |
+| Peak steady-state speed | Fast direct lowering + optional flat micro-IR (`HotRegCache`, `page_group` coalescing, `LoadFusedAlu`) | Highest (full compiler optimizer) |
 
 ## Workspace Crates
 
-- **`crates/quench`** — Core compiler library: console-agnostic binary layout and origin hashing (`binary`), guest frontends (`arch::arm32` for ARMv6K + Thumb-1 + VFPv2), zero-dependency machine-code encoders (`backend::x64`, `backend::a64`), cross-platform W→RX executable buffer, `QUENCH01` cache serializer/deserializer, inline indirect-branch cache, and override runtime (`runtime`).
+- **`crates/quench`** — Core compiler library: console-agnostic binary layout and origin hashing (`binary`), guest-ISA-agnostic flat basic-block micro-IR supporting up to 64 guest GPRs (`ir::{mod, opt, regalloc}`), guest frontends (`arch::arm32` for ARMv6K + Thumb-1 + VFPv2 discovery, direct emitters, and `arch::arm32::lift` → Micro-IR lifter), zero-dependency machine-code encoders (`backend::x64`, `backend::a64`), shared IR backends (`backend::ir_x64`, `backend::ir_a64`), cross-platform W→RX executable buffer, `QUENCH01` cache serializer/deserializer, inline indirect-branch cache, and override runtime (`runtime`).
 - Zero external C/LLVM/GCC toolchain and **zero git dependencies** in the workspace: `crates/quench` depends only on `log`, `rayon`, and `libc` (on non-Horizon Unix), with `iced-x86` as an `x86_64`-only dev-dependency.
-- **`crates/quench-cli`** — Standalone `quench` binary (uses `libc` on Unix) for compiling raw guest blobs (`compile`), inspecting `QUENCH01` headers (`inspect`), and running synthetic throughput + native GCC/Clang comparison benchmarks (`bench`).
+- **`crates/quench-cli`** — Standalone `quench` binary (uses `libc` on Unix) for compiling raw guest blobs (`compile`), inspecting `QUENCH01` headers (`inspect`), and running synthetic throughput + native GCC/Clang Direct vs IR comparison benchmarks (`bench`).
 
 ## Rust Quickstart
 
@@ -86,14 +86,15 @@ fn compile_cache_and_run(raw: &[u8], ctx: &mut Arm32Context) -> Result<(), Strin
 # Synthetic ARM32 + Thumb-1 + VFPv2 discovery & compile throughput benchmark
 cargo run --release -p quench-cli -- bench --size-mb 4 --target both
 
-# Compare compile speed and kernel execution speed against GCC/Clang
-cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-cc --cc-funcs 500
+# Compare compile speed and kernel execution speed against GCC/Clang (Direct vs IR)
+cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-cc --cc-funcs 500 --pipeline both
 
 # Benchmark lazy on-demand per-function compile latency & warm steady-state execution
-cargo run --release -p quench-cli -- bench --lazy
+cargo run --release -p quench-cli -- bench --lazy --pipeline both
 
-# Compile a raw guest binary to a QUENCH01 cache file
+# Compile a raw guest binary to a QUENCH01 cache file (add --ir or --pipeline ir for Stage 2 IR)
 cargo run --release -p quench-cli -- compile code.bin -o code.qnc --base 0x00100000 --entry 0x00100000 --target native
+cargo run --release -p quench-cli -- compile code.bin -o code_ir.qnc --base 0x00100000 --entry 0x00100000 --target native --ir
 
 # Opt-in Turbo / Fastmem compilation (4 GiB arena or masked window)
 cargo run --release -p quench-cli -- compile code.bin -o code_turbo.qnc --base 0x00100000 --fastmem --no-budget --no-verify-ret
@@ -104,6 +105,7 @@ cargo run --release -p quench-cli -- inspect code.qnc
 
 ### Memory Modes & Turbo Options
 
+- **`CompilePipeline::{Direct, Ir}`** — Selectable compilation pipeline on `CompileOptions::with_pipeline(...)` and `LazyConfig::with_pipeline(...)` (defaults to `Direct` for backwards compatibility). Use `CompileOptions::ir_default()` or `CompileOptions::ir_turbo_fastmem(mask)` to run ARM32 → Micro-IR (`arch::arm32::lift`) → linear optimizer (`ir::opt`: copy/const folding, `ReadGuestGpr` CSE + forwarding, `LoadFusedAlu` on unmasked `Fastmem`, dead-flag & dead-write elimination, `PageTable` single-direction `page_group` coalescing) → `HotRegCache` + loop-locked promotion (`ir::regalloc`) → shared `backend::{ir_x64, ir_a64}` backends. Both pipelines share the exact `ExecContext` ABI (`ir_spill: [u64; 8]` appended at offset `832`, offsets `0..832` unchanged), `RuntimeStubs`, `ICacheSlot`, `OverrideFn`/`call_original`, `JitSlab` lazy fallback, and `QUENCH01` `FORMAT_VERSION = 1` cache format.
 - **`CompileOptions::default()`** — 100% bit-exact ARMv6K + Thumb-1 + VFPv2 semantics with `MemoryMode::PageTable`, `emit_vfp_vectors: true`, `emit_budget_checks: true`, `verify_return_pc: true`, and `emit_stale_checks: true`.
 - **`MemoryMode::Fastmem { mask: None }`** — Maps guest addresses directly onto a contiguous 4 GiB (+ 64 KiB guard tail) `FastmemArena` reservation, collapsing every software page-table lookup into a single native indexed load/store.
 - **`MemoryMode::Fastmem { mask: Some(m) }`** — Wraps addresses into a power-of-two arena window (`addr & m`). Unaligned multi-byte scalar accesses require at least 4 trailing mapped/guard bytes past `m + 1`.
@@ -180,7 +182,62 @@ Measured on **AMD Ryzen 5 5600X** (6-core / 12-thread `x86_64` Linux), `rustc 1.
 
 *Note: Percentages show Lazy throughput relative to matching AOT mode (100% = parity). With `emit_stale_checks=false` in `CompileOptions::turbo_fastmem`, `AOT (Turbo)` dropped from `1.538 ms` to `1.471 ms` on `fib(28)` (~5% speedup, matching `Lazy (Turbo)` at `1.460 ms`); `Default` keeps entry `stale_check` enabled for safe AOT patching (~7.6% cost on `fib(28)`, `2.915 ms` vs `2.694 ms`). On `mem_stride`, `AOT (Turbo)` and `Lazy (Turbo)` emit the same 32-byte-aligned 5-instruction loop; across 7 independent runs `AOT (Turbo)` ranged `0.715–0.852 ms` (median `0.829 ms`) and `Lazy (Turbo)` ranged `0.783–0.855 ms` (median `0.840 ms`).*
 
-### Native AArch64 Benchmarks (GitHub Actions CI)
+### Stage 2 Direct vs IR Benchmarks (Native `x86_64`)
+
+Measured on **AMD Ryzen 5 5600X** (`x86_64` Linux), `cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-cc --pipeline both` and `bench --lazy --pipeline both`. All 6 checksums matched identically across Direct, IR, and C baselines (`0x928596D1`, `0x0004D973`, `0x61090000`, `0x81000536`, `0xA2E40CD5`, `0x41300000`).
+
+#### 4.00 MiB Corpus Throughput (95,346 Functions, 190,669 Entries)
+
+| Target | Pipeline | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Host (MB/s) | Output (MiB) | Ratio |
+|--------|----------|---------------:|-------------------:|-------------:|------------:|-------------:|------:|
+| `x86_64` | `direct` | 39.91 | 191.73 | 21.88 | 265.74 | 48.59 | 12.15x |
+| `x86_64` | `ir` | 39.91 | 224.42 | 18.69 | 274.15 | 58.68 | 14.67x |
+| `aarch64` | `direct` | 39.91 | 154.71 | 27.11 | 277.84 | 40.99 | 10.25x |
+| `aarch64` | `ir` | 39.91 | 209.38 | 20.03 | 246.57 | 49.23 | 12.31x |
+
+#### Compile Time (500 ARM32 / Recomp-to-C Functions)
+
+| Compiler | Time (ms) | Funcs/sec | Output (KiB) | vs `gcc -O0` | vs `gcc -O2` |
+|----------|----------:|----------:|-------------:|-------------:|-------------:|
+| `quench` (`x86_64`, `direct`) | 1.56 | 320,261 | 349.2 | 213.3x | 1,108.1x |
+| `quench` (`x86_64`, `ir`) | 3.79 | 132,004 | 411.6 | 87.9x | 456.7x |
+| `quench` (`aarch64`, `direct`) | 0.87 | 575,583 | 249.8 | 383.3x | 1,991.5x |
+| `quench` (`aarch64`, `ir`) | 3.17 | 157,786 | 314.3 | 105.1x | 545.9x |
+| `gcc -O0` | 332.95 | 1,502 | 183.3 | 1.0x | 5.20x |
+| `gcc -O2` | 1,729.98 | 289 | 191.1 | 0.19x | 1.0x |
+
+#### Execution Speed (Native `x86_64`, Median of 7 Runs After 1 Warmup)
+
+| Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) | Checksum |
+|--------|-----------------:|-----------------:|------------------:|-----------------:|---------------:|-------------:|-----------:|----------|
+| ALU mix (100k) | 0.172 ms (100%) | 0.172 ms (100%) | 0.172 ms (100%) | 0.173 ms (100%) | 0.172 ms (100%) | 0.172 ms (100%) | 0.172 ms (100%) | `0x928596D1` |
+| Recursive `fib(28)` | 0.671 ms (100%) | 0.672 ms (100%) | 7.013 ms (10%) | 2.885 ms (23%) | 1.465 ms (46%) | 3.128 ms (21%) | 1.548 ms (43%) | `0x0004D973` |
+| Mem stride sum (64K x200) | 0.708 ms (100%) | 0.177 ms (399%) | 1.586 ms (45%) | 1.455 ms (49%) | 0.853 ms (83%) | 1.450 ms (49%) | 0.808 ms (88%) | `0x61090000` |
+| VFPv2 4x4 matvec (25k) | 0.077 ms (100%) | 0.077 ms (100%) | 0.115 ms (67%) | 0.070 ms (110%) | 0.071 ms (108%) | 0.070 ms (110%) | 0.071 ms (108%) | `0x81000536` |
+
+#### Stage 2 IR Targeted Kernels (Native `x86_64`, Median of 7 Runs After 1 Warmup)
+
+| Kernel | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) | IR vs Direct (Def) | IR vs Direct (Turbo) | Checksum |
+|--------|-----------------:|---------------:|-------------:|-----------:|-------------------:|---------------------:|----------|
+| `upper_reg_loop` (100k, `r5..r11`) | 0.280 ms (2.8 ns) | 0.280 ms (2.8 ns) | 0.280 ms (2.8 ns) | 0.280 ms (2.8 ns) | 1.00x | 1.00x | `0xA2E40CD5` |
+| `struct_pagetable_burst` (64K x 8r/8w) | 0.649 ms (9.9 ns) | 0.401 ms (6.1 ns) | 0.617 ms (9.4 ns) | 0.420 ms (6.4 ns) | 1.05x | 0.95x | `0x41300000` |
+
+#### Lazy First-Miss Compile Latency (200 Functions, 8,808 Guest Bytes, Native `x86_64`)
+
+| Pipeline | Min (µs) | p50 (µs) | p95 (µs) | p99 (µs) | Max (µs) | Emitted (KiB) | Slabs |
+|----------|---------:|---------:|---------:|---------:|---------:|--------------:|------:|
+| `direct` | 7.47 | 8.49 | 12.25 | 17.81 | 57.67 | 102.8 | 1 |
+| `ir` | 12.02 | 15.26 | 21.10 | 27.21 | 47.58 | 122.0 | 1 |
+
+- **Honest Stage 2 takeaways (local `x86_64` only):**
+  - 4 MiB IR compile stays well under 1 s on both targets (`224.42 ms` `x86_64`, `209.38 ms` `aarch64`), ~1.17× (`x86_64`) / ~1.35× (`aarch64`) the cost of `direct`, and **456.7×–545.9× faster** than `gcc -O2` on the 500-function compile benchmark.
+  - On `struct_pagetable_burst` (`Default` `PageTable` mode), `page_group` coalescing makes IR **1.05× faster** than Direct (`0.617 ms` vs `0.649 ms`).
+  - `ALU mix` (`0.172 ms`), `upper_reg_loop` (`0.280 ms`), `mem_stride` Default (`1.450` vs `1.455 ms`), `matvec` Default (**`0.070 ms`, 110% of `gcc -O2`** — matching Direct via hoisted `ArmVfpVectorGuard`, `vfp_ptr_reg`, 12-slot locking, and in-place FP lowering), and `matvec` Turbo (`0.071 ms`, 108% of `gcc -O2`) match Direct.
+  - On `fib(28)`, interprocedural `callee_kills_flags`, delayed `STM` writeback, direct `WriteGuestGpr` stores, and 64-bit `LDM`/`STM` pair coalescing brought IR within **8.4% of Direct in Default** (`3.128` vs `2.885 ms`) and **5.7% in Turbo** (`1.548` vs `1.465 ms`, **4.5× faster** than recomp-to-C `-O2`).
+  - On `mem_stride` Turbo, IR measured `0.808 ms` (88% of `gcc -O2`, vs Direct `0.853 ms` in the same run; both bounce within ~`0.71–0.85 ms` across runs).
+  - The Stage 2 IR `aarch64` backend is cross-checked (`cargo clippy --target aarch64-unknown-linux-gnu --workspace --all-targets -- -D warnings`) and statically audited via `aarch64-linux-gnu-objdump` (`crates/quench/tests/audit_a64.rs`). Native AArch64 runtime benchmarks below reflect Stage 1 `direct` from CI run `51775258034` (`9c5ebdd`) until the Stage 2 CI run completes.
+
+### Native AArch64 Benchmarks (GitHub Actions CI — Stage 1 `direct`)
 
 Verified in CI run `51775258034` (`9c5ebdd`; all 4 jobs passing: `macos-26-arm64`, `ubuntu-24.04-arm`, `ubuntu-26.04`, `windows-latest`). All checksums matched across every compiler and mode (`0x928596D1`, `0x0004D973`, `0x61090000`, `0x81000536`).
 
@@ -223,8 +280,8 @@ Verified in CI run `51775258034` (`9c5ebdd`; all 4 jobs passing: `macos-26-arm64
 
 ## Verification & CI
 
-- **Unit & differential tests** — Direct ARMv6K / Thumb-1 / VFPv2 instruction semantics and edge cases (flags, carry/overflow, NaN propagation, rounding modes, page-table boundaries, cache corruption rejection).
-- **`iced-x86` disassembly auditing** — Dev-only validation on `x86_64` decoding emitted machine code to verify instruction boundaries, encodings, and ABI invariants.
+- **Unit & differential tests** — Direct ARMv6K / Thumb-1 / VFPv2 instruction semantics and edge cases (flags, carry/overflow, NaN propagation, rounding modes, page-table boundaries, cache corruption rejection), plus Stage 2 `Direct == Ir` differential tests (`crates/quench/tests/ir_stage2.rs`: 220-program seeded fuzzer in Default + Turbo, pure-lazy IR, synthetic 32-GPR IR execution).
+- **`iced-x86` & `aarch64-linux-gnu-objdump` auditing** — Dev-only validation decoding emitted `direct` and `ir` machine code (`tests/audit_x64.rs`, `tests/audit_a64.rs`) to verify instruction boundaries, encodings, zero `x18`/`w18`, and ABI invariants.
 - **Two-tier fuzzing** — Targeted instruction/CFG fuzzing plus hardened `QUENCH01` cache deserialization fuzzing.
 - **Cross-platform GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
   - `ubuntu-latest` (`x86_64`): workspace tests, `clippy -D warnings`, release `bench --target both --compare-cc`
@@ -236,7 +293,7 @@ Verified in CI run `51775258034` (`9c5ebdd`; all 4 jobs passing: `macos-26-arm64
 ## Staged Roadmap
 
 - **Stage 1 (Done):** Direct ARMv6K + Thumb-1 + VFPv2 → `x86_64` / `aarch64` compilation, recursive-descent CFG discovery, `QUENCH01` caching, cross-platform W→RX runtime, native override hooks, `quench-cli`.
-- **Stage 2:** Flat micro-IR + hot-register caching for tighter codegen and faster steady-state loops while preserving sub-second compile times.
+- **Stage 2 (Done):** Guest-ISA-agnostic 64-GPR flat basic-block micro-IR (`ir::{mod, opt, regalloc}`), ARMv6K + Thumb-1 + VFPv2 lifter (`arch::arm32::lift`), dual shared IR backends (`backend::{ir_x64, ir_a64}`), `HotRegCache` + loop-locked promotion, `page_group` coalescing, `LoadFusedAlu`, `CompilePipeline::{Direct, Ir}` (lazy + CLI `--pipeline`/`--ir`), differential oracle + 220-program fuzzer.
 - **Stage 3:** MIPS I/III frontend (PS1 / N64 class targets).
 - **Stage 4:** PowerPC 32-bit Gekko frontend (GameCube class targets).
 
