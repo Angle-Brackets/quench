@@ -561,6 +561,7 @@ impl LazyRuntime {
             memory_mode,
             emit_budget_checks: (flags & CACHE_FLAG_NO_BUDGET) == 0,
             verify_return_pc: (flags & CACHE_FLAG_NO_VERIFY_RET) == 0,
+            emit_stale_checks: false,
         })
     }
 

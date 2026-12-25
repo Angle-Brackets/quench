@@ -25,8 +25,8 @@ pub mod lazy;
 
 pub use cache::{
     CacheHeader, CompiledImage, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED,
-    CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET, CACHE_MAGIC,
-    FORMAT_VERSION,
+    CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET,
+    CACHE_MAGIC, FORMAT_VERSION,
 };
 pub use exec_buf::ExecBuffer;
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
@@ -87,6 +87,8 @@ pub struct CompileOptions {
     pub emit_budget_checks: bool,
     /// Verify guest return PC matches the caller return site on indirect returns.
     pub verify_return_pc: bool,
+    /// Emit per-function entry stale checks for direct AOT-to-AOT calls.
+    pub emit_stale_checks: bool,
 }
 
 impl Default for CompileOptions {
@@ -99,6 +101,7 @@ impl Default for CompileOptions {
             memory_mode: MemoryMode::PageTable,
             emit_budget_checks: true,
             verify_return_pc: true,
+            emit_stale_checks: true,
         }
     }
 }
@@ -122,14 +125,20 @@ impl CompileOptions {
         if !self.verify_return_pc {
             flags |= CACHE_FLAG_NO_VERIFY_RET;
         }
+        if !self.emit_stale_checks {
+            flags |= CACHE_FLAG_NO_STALE;
+        }
         flags
     }
 
     /// Aggressive native-host configuration using a 4 GiB fastmem arena with
-    /// budget checks, return-PC verification, and VFP short-vector checks disabled.
+    /// budget checks, return-PC verification, entry stale checks, and VFP
+    /// short-vector checks disabled.
     ///
     /// Assumes AAPCS caller behavior: return CPSR flags are unspecified and
     /// `r[15]`/`thumb` are not updated on normal return when `verify_return_pc == false`.
+    /// Direct AOT-to-AOT calls omit entry stale checks when `emit_stale_checks == false`
+    /// (indirect lookups still honor staleness).
     pub fn turbo_fastmem(mask: Option<u32>) -> Self {
         Self {
             target: HostArch::native().unwrap_or(HostArch::X86_64),
@@ -139,6 +148,7 @@ impl CompileOptions {
             memory_mode: MemoryMode::Fastmem { mask },
             emit_budget_checks: false,
             verify_return_pc: false,
+            emit_stale_checks: false,
         }
     }
 }
@@ -757,6 +767,11 @@ impl LoadedModule {
                 }
             }
             self.any_stale = any_stale;
+            if any_stale && (self.flags & CACHE_FLAG_NO_STALE) != 0 {
+                log::warn!(
+                    "invalidate_code_range marked AOT functions stale on a CACHE_FLAG_NO_STALE module; direct AOT-to-AOT calls omit entry stale checks (indirect lookups still honor staleness)"
+                );
+            }
         }
         self.clear_icache();
         invalidated
@@ -812,6 +827,11 @@ impl LoadedModule {
             );
             self.stale.fill(1);
             self.any_stale = !self.origins.functions.is_empty();
+            if self.any_stale && (self.flags & CACHE_FLAG_NO_STALE) != 0 {
+                log::warn!(
+                    "check() marked AOT functions stale on a CACHE_FLAG_NO_STALE module; direct AOT-to-AOT calls omit entry stale checks (indirect lookups still honor staleness)"
+                );
+            }
             self.clear_icache();
             return self.origins.functions.len();
         }
@@ -858,6 +878,11 @@ impl LoadedModule {
             stale_count += changed as usize;
         }
         self.any_stale = stale_count > 0;
+        if self.any_stale && (self.flags & CACHE_FLAG_NO_STALE) != 0 {
+            log::warn!(
+                "check() marked {stale_count} AOT function(s) stale on a CACHE_FLAG_NO_STALE module; direct AOT-to-AOT calls omit entry stale checks (indirect lookups still honor staleness)"
+            );
+        }
         self.clear_icache();
         stale_count
     }

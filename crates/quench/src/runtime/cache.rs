@@ -23,8 +23,10 @@ pub const CACHE_FLAG_FASTMEM_MASKED: u16 = 1 << 1;
 pub const CACHE_FLAG_NO_BUDGET: u16 = 1 << 2;
 /// Cache flag indicating indirect return-PC verification was omitted.
 pub const CACHE_FLAG_NO_VERIFY_RET: u16 = 1 << 3;
+/// Cache flag indicating per-function AOT entry stale checks were omitted.
+pub const CACHE_FLAG_NO_STALE: u16 = 1 << 4;
 /// Bitmask of all recognized `QUENCH01` cache header flags.
-pub const CACHE_FLAG_KNOWN_MASK: u16 = 0x000F;
+pub const CACHE_FLAG_KNOWN_MASK: u16 = 0x001F;
 
 fn validate_cache_flags(flags: u16) -> Result<(), String> {
     if (flags & !CACHE_FLAG_KNOWN_MASK) != 0 {

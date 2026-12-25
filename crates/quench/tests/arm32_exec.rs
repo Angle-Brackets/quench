@@ -12,8 +12,8 @@ use quench::binary::{Program, SeedSource, Segment};
 use quench::{
     call_original, compile_program, Arm32Code, Arm32Context, Arm32Host, CompileOptions,
     CompiledImage, ExecContext, LoadedModule, MemoryMode, PluginState, CACHE_FLAG_FASTMEM,
-    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET, EXIT_BUDGET,
-    EXIT_NONE, EXIT_SVC, EXIT_UNWIND,
+    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET,
+    EXIT_BUDGET, EXIT_NONE, EXIT_SVC, EXIT_UNWIND,
 };
 #[cfg(target_pointer_width = "64")]
 use quench::FastmemArena;
@@ -1582,7 +1582,10 @@ fn turbo_options_cache_roundtrip() {
         &[],
         opts,
     );
-    let expected_flags = CACHE_FLAG_FASTMEM | CACHE_FLAG_NO_BUDGET | CACHE_FLAG_NO_VERIFY_RET;
+    let expected_flags = CACHE_FLAG_FASTMEM
+        | CACHE_FLAG_NO_BUDGET
+        | CACHE_FLAG_NO_VERIFY_RET
+        | CACHE_FLAG_NO_STALE;
     assert_eq!(image.flags, expected_flags);
     assert_eq!(image.flags & CACHE_FLAG_FASTMEM_MASKED, 0);
 

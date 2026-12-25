@@ -18,7 +18,7 @@ use quench::arch::arm32::discover;
 use quench::{
     compile_layout, compile_program, BinaryLayout, CompileOptions, CompiledImage, HostArch,
     MemoryMode, Program, SeedSource, Segment, SegmentDesc, CACHE_FLAG_FASTMEM,
-    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
+    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE,
     CACHE_FLAG_NO_VERIFY_RET,
 };
 #[cfg(not(target_os = "horizon"))]
@@ -124,6 +124,7 @@ SUBCOMMANDS:
           --fastmem-mask <mask>  Use masked fastmem addressing (u32 hex or dec)
           --no-budget            Omit per-block cycle-budget checks
           --no-verify-ret        Omit indirect return-PC verification checks
+          --no-stale             Omit per-function AOT entry stale checks
 
     inspect <cache.qnc>
         Print header metadata for a QUENCH01 cache file.
@@ -217,6 +218,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut memory_mode = MemoryMode::PageTable;
     let mut emit_budget_checks = true;
     let mut verify_return_pc = true;
+    let mut emit_stale_checks = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -261,6 +263,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             "--no-budget" => emit_budget_checks = false,
             "--no-verify-ret" => verify_return_pc = false,
+            "--no-stale" => emit_stale_checks = false,
             _ if a.starts_with('-') => return Err(format!("unknown flag '{a}'")),
             _ if input.is_none() => input = Some(PathBuf::from(a)),
             _ => return Err(format!("unexpected positional argument '{a}'")),
@@ -306,6 +309,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         memory_mode,
         emit_budget_checks,
         verify_return_pc,
+        emit_stale_checks,
         threads,
     };
 
@@ -359,7 +363,10 @@ fn format_cache_flags(flags: u16) -> String {
     if flags & CACHE_FLAG_NO_VERIFY_RET != 0 {
         parts.push("no-verify-ret");
     }
-    if flags & (CACHE_FLAG_NO_BUDGET | CACHE_FLAG_NO_VERIFY_RET) == 0 {
+    if flags & CACHE_FLAG_NO_STALE != 0 {
+        parts.push("no-stale");
+    }
+    if flags & (CACHE_FLAG_NO_BUDGET | CACHE_FLAG_NO_VERIFY_RET | CACHE_FLAG_NO_STALE) == 0 {
         parts.push("full checks");
     }
     let unknown = flags & !CACHE_FLAG_KNOWN_MASK;
@@ -2342,7 +2349,7 @@ fn run_exec_compare(tmp_dir: &Path, cc: &str, threads: Option<usize>) -> Result<
     }
     println!();
     println!(
-        "Note: percentages report throughput relative to Native {cc} -O2 (100% = parity; higher is faster). `Quench (Default)` runs with `PageTable`, `emit_vfp_vectors=true`, `emit_budget_checks=true`, and `verify_return_pc=true`. `Quench (Turbo)` enables `Fastmem` + `emit_vfp_vectors=false` + `emit_budget_checks=false` + `verify_return_pc=false`. Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body."
+        "Note: percentages report throughput relative to Native {cc} -O2 (100% = parity; higher is faster). `Quench (Default)` runs with `PageTable`, `emit_vfp_vectors=true`, `emit_budget_checks=true`, `verify_return_pc=true`, and `emit_stale_checks=true`. `Quench (Turbo)` enables `Fastmem` + `emit_vfp_vectors=false` + `emit_budget_checks=false` + `verify_return_pc=false` + `emit_stale_checks=false`. Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body."
     );
     if let Some(reason) = turbo_skip_reason {
         println!("Note: `Quench (Turbo)` column skipped ({reason}).");

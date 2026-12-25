@@ -165,6 +165,7 @@ impl Builder {
         self.base + self.bytes.len() as u32
     }
 
+    #[allow(dead_code)]
     fn align4(&mut self) {
         while !self.bytes.len().is_multiple_of(4) {
             self.bytes.extend_from_slice(&0x46C0u16.to_le_bytes());

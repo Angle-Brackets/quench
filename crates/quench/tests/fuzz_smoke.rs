@@ -6,7 +6,7 @@ use quench::binary::{Program, SeedSource, Segment, NO_ORIGIN};
 use quench::{
     compile_program, CompileOptions, CompiledImage, ExecBuffer, GuestArch, HostArch, LoadedModule,
     MemoryMode, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET,
-    CACHE_FLAG_NO_VERIFY_RET, MAX_OVERRIDES,
+    CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET, MAX_OVERRIDES,
 };
 
 struct Rng(u64);
@@ -213,7 +213,10 @@ fn fuzz_compile_random_arm_thumb_vfp_programs() {
                     turbo.threads = Some(1);
                     configs.push((
                         turbo,
-                        CACHE_FLAG_FASTMEM | CACHE_FLAG_NO_BUDGET | CACHE_FLAG_NO_VERIFY_RET,
+                        CACHE_FLAG_FASTMEM
+                            | CACHE_FLAG_NO_BUDGET
+                            | CACHE_FLAG_NO_VERIFY_RET
+                            | CACHE_FLAG_NO_STALE,
                     ));
                 }
                 _ => {}

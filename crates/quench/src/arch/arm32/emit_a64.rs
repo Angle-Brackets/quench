@@ -428,7 +428,7 @@ pub fn compile_program(
                 &leaf_targets,
                 &pure_return_targets,
                 func,
-                Some(base_idx + i),
+                options.emit_stale_checks.then_some(base_idx + i),
                 options,
                 scratch,
                 &mut out,

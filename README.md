@@ -104,10 +104,10 @@ cargo run --release -p quench-cli -- inspect code.qnc
 
 ### Memory Modes & Turbo Options
 
-- **`CompileOptions::default()`** — 100% bit-exact ARMv6K + Thumb-1 + VFPv2 semantics with `MemoryMode::PageTable`, `emit_vfp_vectors: true`, `emit_budget_checks: true`, and `verify_return_pc: true`.
+- **`CompileOptions::default()`** — 100% bit-exact ARMv6K + Thumb-1 + VFPv2 semantics with `MemoryMode::PageTable`, `emit_vfp_vectors: true`, `emit_budget_checks: true`, `verify_return_pc: true`, and `emit_stale_checks: true`.
 - **`MemoryMode::Fastmem { mask: None }`** — Maps guest addresses directly onto a contiguous 4 GiB (+ 64 KiB guard tail) `FastmemArena` reservation, collapsing every software page-table lookup into a single native indexed load/store.
 - **`MemoryMode::Fastmem { mask: Some(m) }`** — Wraps addresses into a power-of-two arena window (`addr & m`). Unaligned multi-byte scalar accesses require at least 4 trailing mapped/guard bytes past `m + 1`.
-- **`CompileOptions::turbo_fastmem(mask)`** — Convenience preset enabling `Fastmem`, disabling `emit_vfp_vectors`, `emit_budget_checks`, and `verify_return_pc` (assumes AAPCS callers: return CPSR flags are unspecified and `r[15]`/`thumb` are not updated on normal return; cross-mode `BLX` still restores `ctx.thumb`).
+- **`CompileOptions::turbo_fastmem(mask)`** — Convenience preset enabling `Fastmem` and disabling `emit_vfp_vectors`, `emit_budget_checks`, `verify_return_pc`, and `emit_stale_checks` (`CACHE_FLAG_NO_STALE`; CLI flag `--no-stale`). Assumes AAPCS callers: return CPSR flags are unspecified, `r[15]`/`thumb` are not updated on normal return (cross-mode `BLX` still restores `ctx.thumb`), and direct AOT-to-AOT calls skip entry stale checks (indirect lookups still honor staleness).
 
 ### Lazy On-Demand Compilation Fallback
 
@@ -148,12 +148,18 @@ Measured on **AMD Ryzen 5 5600X** (6-core / 12-thread `x86_64` Linux), `rustc 1.
 
 | Kernel | Native `gcc -O2` | Native `gcc -O3` | Recomp-to-C `-O2` | Quench (Default) | Quench (Turbo) | Checksum |
 |--------|-----------------:|-----------------:|------------------:|-----------------:|---------------:|----------|
-| ALU mix (100k) | 0.172 ms (100%) | 0.216 ms (80%) | 0.172 ms (100%) | **0.172 ms (100%)** | **0.172 ms (100%)** | `0x928596D1` |
-| Recursive `fib(28)` | 0.671 ms (100%) | 0.671 ms (100%) | 6.357 ms (11%) | **2.916 ms (23%)** | **1.535 ms (44%)** | `0x0004D973` |
-| Mem stride sum (64K x200) | 0.708 ms (100%) | 0.177 ms (399%) | 1.592 ms (44%) | **1.454 ms (49%)** | **0.758 ms (93%)** | `0x61090000` |
-| VFPv2 4x4 matvec (25k) | 0.076 ms (100%) | 0.076 ms (100%) | 0.114 ms (67%) | **0.070 ms (109%)** | **0.071 ms (107%)** | `0x81000536` |
+| ALU mix (100k) | 0.172 ms (100%) | 0.172 ms (100%) | 0.172 ms (100%) | **0.174 ms (99%)** | **0.172 ms (100%)** | `0x928596D1` |
+| Recursive `fib(28)` | 0.671 ms (100%) | 0.672 ms (100%) | 6.294 ms (11%) | **2.915 ms (23%)** | **1.465 ms (46%)** | `0x0004D973` |
+| Mem stride sum (64K x200) | 0.708 ms (100%) | 0.177 ms (399%) | 1.582 ms (45%) | **1.450 ms (49%)** | **0.817 ms (87%)** | `0x61090000` |
+| VFPv2 4x4 matvec (25k) | 0.076 ms (100%) | 0.076 ms (100%) | 0.114 ms (67%) | **0.071 ms (107%)** | **0.071 ms (108%)** | `0x81000536` |
 
-*Note: Percentages report throughput relative to Native `gcc -O2` (100% = parity; higher is faster). `Quench (Default)` runs with `PageTable`, `emit_vfp_vectors=true`, `emit_budget_checks=true`, and `verify_return_pc=true`. `Quench (Turbo)` enables `CompileOptions::turbo_fastmem(None)`. `gcc -O2` tail-recursion-eliminates half the calls in `fib(28)` (514K calls vs Quench's 1.03M guest calls — Quench Turbo is ~1.14x `gcc -O2` per call and 4.1x faster than Recomp-to-C `-O2`). Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body.*
+*Note: Percentages report throughput relative to Native `gcc -O2` (100% = parity; higher is faster). `Quench (Default)` runs with `PageTable`, `emit_vfp_vectors=true`, `emit_budget_checks=true`, `verify_return_pc=true`, and `emit_stale_checks=true`. `Quench (Turbo)` enables `CompileOptions::turbo_fastmem(None)`. Recomp-to-C omits per-block budget checks. All matvec loops use a 1x iteration body.*
+
+- **Vs Recomp-to-C `-O2`:** ALU is a tie (0.172 ms). On the other three kernels, `Quench (Turbo)` is **1.6×–4.3× faster** (`fib`: 4.3×, `mem_stride`: 1.9×, `matvec`: 1.6×); `Quench (Default)` is 2.2× (`fib`), 1.09× (`mem_stride`), and 1.6× (`matvec`).
+- **Vs `gcc -O2` vs `-O3`:** Parity on `mem_stride` is against scalar `gcc -O2` (0.708 ms; Turbo lands at 0.71–0.82 ms across runs due to `mmap`/microarchitectural variance). `gcc -O3` auto-vectorizes integer summation to **0.177 ms** (4× faster than `-O2`).
+- **`fib(28)`:** `Quench (Turbo)` takes **2.2× as long as `gcc -O2`** (1.465 ms vs 0.671 ms). `gcc -O2` tail-recursion-eliminates half the calls (514K vs Quench's 1.03M guest calls), so Quench Turbo is ~9% slower per call than `gcc -O2`.
+- **Why `matvec` beats `gcc -O2`/`-O3`:** Both emit strict IEEE-754 scalar SSE2 (`mulss`/`addss`, no packed SIMD, no `-ffast-math`). Quench's loop-persistent `VfpCache` keeps all 4 outputs (`xmm3..xmm6`), vector inputs (`xmm7..xmm10`), and accumulators (`xmm11..xmm14`) in separate XMM registers while streaming matrix loads (hitting Zen 3's 12-cycle scalar dependency bound: `mulss` + 3× `addss`), whereas `gcc -O2`/`-O3` spills 12 matrix floats to `[rsp - 48..rsp - 4]` and reuses `xmm0..xmm7` across rows.
+- **Platform note:** All execution numbers above are native `x86_64` only. The `aarch64` backend cross-compiles cleanly (`cargo check --target aarch64-unknown-linux-gnu`), but native `aarch64` / Switch hardware execution benchmarks have not yet been run.
 
 ### Lazy On-Demand Compile Latency (`quench bench --lazy`, Native `x86_64`)
 
@@ -161,18 +167,18 @@ Measured on **AMD Ryzen 5 5600X** (6-core / 12-thread `x86_64` Linux), `rustc 1.
 
 | Min (µs) | p50 (µs) | p95 (µs) | p99 (µs) | Max (µs) | Compiled | Emitted (KiB) | Slabs |
 |---------:|---------:|---------:|---------:|---------:|---------:|--------------:|------:|
-| 7.38 | 8.38 | 11.85 | 18.02 | 46.41 | 200 | 102.8 | 1 |
+| 7.54 | 8.30 | 11.54 | 15.81 | 43.01 | 200 | 102.8 | 1 |
 
 ### Warm Steady-State Execution: AOT vs Pure-Lazy (Median of 7 Runs After 1 Warmup)
 
 | Kernel | AOT (Default) | Lazy (Default) | AOT (Turbo) | Lazy (Turbo) | Checksum |
 |--------|--------------:|---------------:|------------:|-------------:|----------|
 | ALU mix (100k) | 0.172 ms | 0.172 ms (100%) | 0.172 ms | 0.172 ms (100%) | `0x928596D1` |
-| Recursive `fib(28)` | 2.915 ms | 2.694 ms (108%) | 1.538 ms | 1.453 ms (106%) | `0x0004D973` |
-| Mem stride sum (64K x200) | 1.449 ms | 1.449 ms (100%) | 0.714 ms | 0.838 ms (85%) | `0x61090000` |
-| VFPv2 4x4 matvec (25k) | 0.070 ms | 0.070 ms (100%) | 0.071 ms | 0.071 ms (100%) | `0x81000536` |
+| Recursive `fib(28)` | 2.915 ms | 2.694 ms (108%) | 1.471 ms | 1.460 ms (101%) | `0x0004D973` |
+| Mem stride sum (64K x200) | 1.450 ms | 1.449 ms (100%) | 0.714 ms | 0.827 ms (86%) | `0x61090000` |
+| VFPv2 4x4 matvec (25k) | 0.070 ms | 0.071 ms (99%) | 0.071 ms | 0.071 ms (100%) | `0x81000536` |
 
-*Note: Percentages show Lazy throughput relative to matching AOT mode (100% = parity). Pure-lazy modules compile with `LazyConfig::default()` (`fold_literals=false`, `StaticSlice` reader); Turbo uses `CompileOptions::turbo_fastmem(None)` with `emit_vfp_vectors=false`.*
+*Note: Percentages show Lazy throughput relative to matching AOT mode (100% = parity). With `emit_stale_checks=false` in `CompileOptions::turbo_fastmem`, `AOT (Turbo)` matches `Lazy (Turbo)` on `fib(28)` (1.471 ms vs 1.460 ms), confirming that entry `stale_check` adds ~6–8% overhead on call-heavy `fib` in `Default` mode (where it stays enabled for safe patching). On `mem_stride`, `AOT (Turbo)` and `Lazy (Turbo)` emit the same 32-byte-aligned 5-instruction loop (`0.713 ms` vs `0.714 ms` on matched runs, with occasional bimodal `0.71–0.85 ms` variance across runs).*
 
 ## Verification & CI
 
