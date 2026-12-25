@@ -3479,6 +3479,47 @@ impl IrA64Emitter<'_> {
         self.hw_nzcv_valid = false;
     }
 
+    fn merge_arith_flags(&mut self, set_flags: FlagMask) {
+        let mut write_mask = 0u32;
+        if set_flags.contains(FlagMask::N) {
+            write_mask |= 0x8000_0000;
+        }
+        if set_flags.contains(FlagMask::Z) {
+            write_mask |= 0x4000_0000;
+        }
+        if set_flags.contains(FlagMask::C) {
+            write_mask |= 0x2000_0000;
+        }
+        if set_flags.contains(FlagMask::V) {
+            write_mask |= 0x1000_0000;
+        }
+        if write_mask == 0xF000_0000 {
+            self.hw_nzcv_valid = true;
+            return;
+        }
+        if write_mask == 0 {
+            self.hw_nzcv_valid = false;
+            return;
+        }
+        let keep_mask = 0xF000_0000 & !write_mask;
+        self.sc.buf.emit(a64::mrs_nzcv(16));
+        self.emit_and32_mask(23, 23, keep_mask, 17);
+        self.emit_and32_mask(16, 16, write_mask, 17);
+        self.sc
+            .buf
+            .emit(a64::orr32_reg(23, 23, 16, Shift::Lsl, 0));
+        self.hw_nzcv_valid = false;
+    }
+
+    #[inline]
+    fn finish_arith_flags(&mut self, set_flags: FlagMask) {
+        if !set_flags.is_empty() && set_flags != FlagMask::NZCV {
+            self.merge_arith_flags(set_flags);
+        } else {
+            self.hw_nzcv_valid = true;
+        }
+    }
+
     #[inline]
     fn ensure_vmla_scratch(&mut self) -> Option<u8> {
         let (r0, r1, toggle) = match self.vmla_scratch {
@@ -3933,8 +3974,8 @@ impl IrA64Emitter<'_> {
             }
         }
         let vmla_ovh = (stub.entry_vmla.is_some() as usize)
-            + (matches!(stub.kind, ColdKind::VfpVector { .. } | ColdKind::VfpVectorRun { .. })
-                && stub.resume_vmla.is_some()) as usize;
+            + (!matches!(stub.kind, ColdKind::BudgetExit { .. }) && stub.resume_vmla.is_some())
+                as usize;
         let est = match stub.kind {
             ColdKind::PageGroupReplay { gid, .. } => {
                 self.sc.page_group_cold_est[gid as usize] + vmla_ovh
@@ -4018,15 +4059,19 @@ impl IrA64Emitter<'_> {
                 match stub.kind {
                     ColdKind::Read { dst, width, signed, big_endian } => {
                         self.emit_cold_read(dst, width, signed, big_endian);
+                        self.emit_save_vmla_pair(stub.resume_vmla);
                     }
                     ColdKind::Write { src, width, big_endian } => {
                         self.emit_cold_write(src, width, big_endian);
+                        self.emit_save_vmla_pair(stub.resume_vmla);
                     }
                     ColdKind::ReadFp { dst, double, big_endian } => {
                         self.emit_cold_read_fp(dst, double, big_endian);
+                        self.emit_save_vmla_pair(stub.resume_vmla);
                     }
                     ColdKind::WriteFp { src, double, big_endian } => {
                         self.emit_cold_write_fp(src, double, big_endian);
+                        self.emit_save_vmla_pair(stub.resume_vmla);
                     }
                     ColdKind::PageGroupReplay { start_idx, end_idx, gid, end_hw_valid } => {
                         self.emit_page_group_cold_replay(
@@ -5571,9 +5616,12 @@ impl IrA64Emitter<'_> {
                     self.sc.buf.emit(rev64(17, 17));
                     self.sc.buf.emit(str64_reg_uxtw(17, 20, idx_reg));
                 } else {
+                    if idx_reg != 25 {
+                        self.sc.buf.emit(a64::mov32(25, idx_reg));
+                    }
                     self.sc.buf.emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
                     self.load_fp_d_into(30, src);
-                    self.sc.buf.emit(str_d_reg_uxtw(30, 20, idx_reg));
+                    self.sc.buf.emit(str_d_reg_uxtw(30, 20, 25));
                     self.sc.buf.emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
                 }
             }
@@ -5722,7 +5770,12 @@ impl IrA64Emitter<'_> {
         self.sc
             .buf
             .emit(a64::orr32_reg(16, 16, 17, Shift::Lsl, 0));
-        self.sc.buf.emit(a64::cbz32(16, 2));
+        if self.extra_frame > 0 {
+            self.sc.buf.emit(a64::cbz32(16, 3));
+            self.sc.buf.emit(a64::mov_sp(SP, 29));
+        } else {
+            self.sc.buf.emit(a64::cbz32(16, 2));
+        }
         self.stub_jump(StubId::IndirectJump);
     }
 
@@ -6346,8 +6399,12 @@ impl IrA64Emitter<'_> {
                     self.commit_gpr64(16, dst);
                 } else {
                     let di = self.read_gpr32(dst_in, 16);
-                    let s = self.read_gpr32(src, 17);
+                    let mut s = self.read_gpr32(src, 17);
                     let (d, spill) = self.dst_gpr32(dst, 16);
+                    if d == s && d != di {
+                        self.sc.buf.emit(a64::mov32(17, s));
+                        s = 17;
+                    }
                     if d != di {
                         self.sc.buf.emit(a64::mov32(d, di));
                     }
@@ -7473,6 +7530,25 @@ impl IrA64Emitter<'_> {
     ) {
         let want_flags = !set_flags.is_empty();
         let want_nz = set_flags.contains(FlagMask::N) || set_flags.contains(FlagMask::Z);
+        let is_arith_flags = matches!(
+            aop,
+            AluOp::Add
+                | AluOp::Sub
+                | AluOp::Rsb
+                | AluOp::Adc
+                | AluOp::Sbc
+                | AluOp::Rsc
+                | AluOp::Neg
+                | AluOp::Cmp
+                | AluOp::Cmn
+        );
+        let arith_fm = if matches!(aop, AluOp::Cmp | AluOp::Cmn) && set_flags.is_empty() {
+            FlagMask::NZCV
+        } else {
+            set_flags
+        };
+        let arith_partial =
+            is_arith_flags && !arith_fm.is_empty() && arith_fm != FlagMask::NZCV;
         if aop.reads_carry() {
             self.ensure_hw_flags();
         }
@@ -7484,7 +7560,7 @@ impl IrA64Emitter<'_> {
                 self.read_gpr64(rhs, 17)
             };
             let logical = aop.is_logical();
-            if logical && want_flags {
+            if (logical && (want_flags || aop.is_compare())) || arith_partial {
                 self.save_hw_flags_to_w23();
             }
             match aop {
@@ -7494,10 +7570,10 @@ impl IrA64Emitter<'_> {
                     } else {
                         a64::add64_reg(16, l, r, Shift::Lsl, 0)
                     });
-                    if want_flags {
-                        self.hw_nzcv_valid = true;
-                    }
                     self.commit_gpr64(16, dst);
+                    if want_flags {
+                        self.finish_arith_flags(arith_fm);
+                    }
                 }
                 AluOp::Sub => {
                     self.sc.buf.emit(if want_flags {
@@ -7505,10 +7581,10 @@ impl IrA64Emitter<'_> {
                     } else {
                         a64::sub64_reg(16, l, r, Shift::Lsl, 0)
                     });
-                    if want_flags {
-                        self.hw_nzcv_valid = true;
-                    }
                     self.commit_gpr64(16, dst);
+                    if want_flags {
+                        self.finish_arith_flags(arith_fm);
+                    }
                 }
                 AluOp::Rsb => {
                     self.sc.buf.emit(if want_flags {
@@ -7516,37 +7592,37 @@ impl IrA64Emitter<'_> {
                     } else {
                         a64::sub64_reg(16, r, l, Shift::Lsl, 0)
                     });
-                    if want_flags {
-                        self.hw_nzcv_valid = true;
-                    }
                     self.commit_gpr64(16, dst);
+                    if want_flags {
+                        self.finish_arith_flags(arith_fm);
+                    }
                 }
                 AluOp::Adc => {
                     self.sc
                         .buf
                         .emit(if want_flags { adcs64(16, l, r) } else { adc64(16, l, r) });
-                    if want_flags {
-                        self.hw_nzcv_valid = true;
-                    }
                     self.commit_gpr64(16, dst);
+                    if want_flags {
+                        self.finish_arith_flags(arith_fm);
+                    }
                 }
                 AluOp::Sbc => {
                     self.sc
                         .buf
                         .emit(if want_flags { sbcs64(16, l, r) } else { sbc64(16, l, r) });
-                    if want_flags {
-                        self.hw_nzcv_valid = true;
-                    }
                     self.commit_gpr64(16, dst);
+                    if want_flags {
+                        self.finish_arith_flags(arith_fm);
+                    }
                 }
                 AluOp::Rsc => {
                     self.sc
                         .buf
                         .emit(if want_flags { sbcs64(16, r, l) } else { sbc64(16, r, l) });
-                    if want_flags {
-                        self.hw_nzcv_valid = true;
-                    }
                     self.commit_gpr64(16, dst);
+                    if want_flags {
+                        self.finish_arith_flags(arith_fm);
+                    }
                 }
                 AluOp::And => {
                     self.sc.buf.emit(if want_nz {
@@ -7617,18 +7693,18 @@ impl IrA64Emitter<'_> {
                     } else {
                         a64::sub64_reg(16, ZR, l, Shift::Lsl, 0)
                     });
-                    if want_flags {
-                        self.hw_nzcv_valid = true;
-                    }
                     self.commit_gpr64(16, dst);
+                    if want_flags {
+                        self.finish_arith_flags(arith_fm);
+                    }
                 }
                 AluOp::Cmp => {
                     self.sc.buf.emit(a64::subs64_reg(ZR, l, r, Shift::Lsl, 0));
-                    self.hw_nzcv_valid = true;
+                    self.finish_arith_flags(arith_fm);
                 }
                 AluOp::Cmn => {
                     self.sc.buf.emit(adds64_reg(ZR, l, r, Shift::Lsl, 0));
-                    self.hw_nzcv_valid = true;
+                    self.finish_arith_flags(arith_fm);
                 }
                 AluOp::Test => {
                     let fm = if set_flags.is_empty() { FlagMask::NZ } else { set_flags };
@@ -7679,10 +7755,13 @@ impl IrA64Emitter<'_> {
 
         let narrow = matches!(width, IrWidth::W8 | IrWidth::W16);
         let logical = aop.is_logical();
-        if logical && want_flags {
+        if (logical && (want_flags || aop.is_compare()))
+            || (arith_partial && (!narrow || aop.is_compare()))
+        {
             self.save_hw_flags_to_w23();
         }
         let mut need_logical_upd = false;
+        let mut need_arith_upd = false;
         match aop {
             AluOp::Add => {
                 self.sc.buf.emit(if want_flags && !narrow {
@@ -7691,7 +7770,7 @@ impl IrA64Emitter<'_> {
                     a64::add32_reg(d, l, r, shift, sh_amt)
                 });
                 if want_flags && !narrow {
-                    self.hw_nzcv_valid = true;
+                    need_arith_upd = true;
                 }
             }
             AluOp::Sub => {
@@ -7701,7 +7780,7 @@ impl IrA64Emitter<'_> {
                     a64::sub32_reg(d, l, r, shift, sh_amt)
                 });
                 if want_flags && !narrow {
-                    self.hw_nzcv_valid = true;
+                    need_arith_upd = true;
                 }
             }
             AluOp::Rsb => {
@@ -7711,7 +7790,7 @@ impl IrA64Emitter<'_> {
                     a64::sub32_reg(d, r, l, Shift::Lsl, 0)
                 });
                 if want_flags && !narrow {
-                    self.hw_nzcv_valid = true;
+                    need_arith_upd = true;
                 }
             }
             AluOp::Adc => {
@@ -7721,7 +7800,7 @@ impl IrA64Emitter<'_> {
                     a64::adc32(d, l, r)
                 });
                 if want_flags && !narrow {
-                    self.hw_nzcv_valid = true;
+                    need_arith_upd = true;
                 }
             }
             AluOp::Sbc => {
@@ -7731,7 +7810,7 @@ impl IrA64Emitter<'_> {
                     a64::sbc32(d, l, r)
                 });
                 if want_flags && !narrow {
-                    self.hw_nzcv_valid = true;
+                    need_arith_upd = true;
                 }
             }
             AluOp::Rsc => {
@@ -7741,7 +7820,7 @@ impl IrA64Emitter<'_> {
                     a64::sbc32(d, r, l)
                 });
                 if want_flags && !narrow {
-                    self.hw_nzcv_valid = true;
+                    need_arith_upd = true;
                 }
             }
             AluOp::And => {
@@ -7800,17 +7879,17 @@ impl IrA64Emitter<'_> {
                     a64::sub32_reg(d, ZR, l, Shift::Lsl, 0)
                 });
                 if want_flags && !narrow {
-                    self.hw_nzcv_valid = true;
+                    need_arith_upd = true;
                 }
             }
             AluOp::Cmp => {
                 self.sc.buf.emit(a64::subs32_reg(ZR, l, r, shift, sh_amt));
-                self.hw_nzcv_valid = true;
+                self.finish_arith_flags(arith_fm);
                 return;
             }
             AluOp::Cmn => {
                 self.sc.buf.emit(a64::adds32_reg(ZR, l, r, shift, sh_amt));
-                self.hw_nzcv_valid = true;
+                self.finish_arith_flags(arith_fm);
                 return;
             }
             AluOp::Test => {
@@ -7846,6 +7925,8 @@ impl IrA64Emitter<'_> {
         }
         if need_logical_upd {
             self.update_logical_flags(set_flags, None);
+        } else if need_arith_upd {
+            self.finish_arith_flags(arith_fm);
         }
     }
 
@@ -7860,12 +7941,34 @@ impl IrA64Emitter<'_> {
     ) {
         let want_flags = !set_flags.is_empty();
         let want_nz = set_flags.contains(FlagMask::N) || set_flags.contains(FlagMask::Z);
+        let is_arith_flags = matches!(
+            aop,
+            AluOp::Add
+                | AluOp::Sub
+                | AluOp::Rsb
+                | AluOp::Adc
+                | AluOp::Sbc
+                | AluOp::Rsc
+                | AluOp::Neg
+                | AluOp::Cmp
+                | AluOp::Cmn
+        );
+        let arith_fm = if matches!(aop, AluOp::Cmp | AluOp::Cmn) && set_flags.is_empty() {
+            FlagMask::NZCV
+        } else {
+            set_flags
+        };
+        let arith_partial =
+            is_arith_flags && !arith_fm.is_empty() && arith_fm != FlagMask::NZCV;
         if aop.reads_carry() {
             self.ensure_hw_flags();
         }
         if width == IrWidth::W64 {
             let imm64 = imm as i64 as u64;
             let l = self.read_gpr64(lhs, 16);
+            if (aop.is_logical() && (want_flags || aop.is_compare())) || arith_partial {
+                self.save_hw_flags_to_w23();
+            }
             if imm >= 0 && matches!(aop, AluOp::Add | AluOp::Sub | AluOp::Cmp | AluOp::Cmn) {
                 if let Some((imm12, sh12)) = encode_addsub_imm12(imm as u32) {
                     match aop {
@@ -7875,10 +7978,10 @@ impl IrA64Emitter<'_> {
                             } else {
                                 a64::add64_imm(16, l, imm12, sh12)
                             });
-                            if want_flags {
-                                self.hw_nzcv_valid = true;
-                            }
                             self.commit_gpr64(16, dst);
+                            if want_flags {
+                                self.finish_arith_flags(arith_fm);
+                            }
                             return;
                         }
                         AluOp::Sub => {
@@ -7887,20 +7990,20 @@ impl IrA64Emitter<'_> {
                             } else {
                                 a64::sub64_imm(16, l, imm12, sh12)
                             });
-                            if want_flags {
-                                self.hw_nzcv_valid = true;
-                            }
                             self.commit_gpr64(16, dst);
+                            if want_flags {
+                                self.finish_arith_flags(arith_fm);
+                            }
                             return;
                         }
                         AluOp::Cmp => {
                             self.sc.buf.emit(a64::subs64_imm(ZR, l, imm12, sh12));
-                            self.hw_nzcv_valid = true;
+                            self.finish_arith_flags(arith_fm);
                             return;
                         }
                         AluOp::Cmn => {
                             self.sc.buf.emit(adds64_imm(ZR, l, imm12, sh12));
-                            self.hw_nzcv_valid = true;
+                            self.finish_arith_flags(arith_fm);
                             return;
                         }
                         _ => {}
@@ -7908,10 +8011,6 @@ impl IrA64Emitter<'_> {
                 }
             }
             self.sc.buf.mov_imm64(17, imm64);
-            let logical = aop.is_logical();
-            if logical && want_flags {
-                self.save_hw_flags_to_w23();
-            }
             match aop {
                 AluOp::Add => {
                     self.sc.buf.emit(if want_flags {
@@ -7919,8 +8018,8 @@ impl IrA64Emitter<'_> {
                     } else {
                         a64::add64_reg(16, l, 17, Shift::Lsl, 0)
                     });
-                    if want_flags { self.hw_nzcv_valid = true; }
                     self.commit_gpr64(16, dst);
+                    if want_flags { self.finish_arith_flags(arith_fm); }
                 }
                 AluOp::Sub => {
                     self.sc.buf.emit(if want_flags {
@@ -7928,8 +8027,8 @@ impl IrA64Emitter<'_> {
                     } else {
                         a64::sub64_reg(16, l, 17, Shift::Lsl, 0)
                     });
-                    if want_flags { self.hw_nzcv_valid = true; }
                     self.commit_gpr64(16, dst);
+                    if want_flags { self.finish_arith_flags(arith_fm); }
                 }
                 AluOp::Rsb => {
                     self.sc.buf.emit(if want_flags {
@@ -7937,23 +8036,23 @@ impl IrA64Emitter<'_> {
                     } else {
                         a64::sub64_reg(16, 17, l, Shift::Lsl, 0)
                     });
-                    if want_flags { self.hw_nzcv_valid = true; }
                     self.commit_gpr64(16, dst);
+                    if want_flags { self.finish_arith_flags(arith_fm); }
                 }
                 AluOp::Adc => {
                     self.sc.buf.emit(if want_flags { adcs64(16, l, 17) } else { adc64(16, l, 17) });
-                    if want_flags { self.hw_nzcv_valid = true; }
                     self.commit_gpr64(16, dst);
+                    if want_flags { self.finish_arith_flags(arith_fm); }
                 }
                 AluOp::Sbc => {
                     self.sc.buf.emit(if want_flags { sbcs64(16, l, 17) } else { sbc64(16, l, 17) });
-                    if want_flags { self.hw_nzcv_valid = true; }
                     self.commit_gpr64(16, dst);
+                    if want_flags { self.finish_arith_flags(arith_fm); }
                 }
                 AluOp::Rsc => {
                     self.sc.buf.emit(if want_flags { sbcs64(16, 17, l) } else { sbc64(16, 17, l) });
-                    if want_flags { self.hw_nzcv_valid = true; }
                     self.commit_gpr64(16, dst);
+                    if want_flags { self.finish_arith_flags(arith_fm); }
                 }
                 AluOp::And => {
                     self.sc.buf.emit(if want_nz {
@@ -8000,11 +8099,11 @@ impl IrA64Emitter<'_> {
                 }
                 AluOp::Cmp => {
                     self.sc.buf.emit(a64::subs64_reg(ZR, l, 17, Shift::Lsl, 0));
-                    self.hw_nzcv_valid = true;
+                    self.finish_arith_flags(arith_fm);
                 }
                 AluOp::Cmn => {
                     self.sc.buf.emit(adds64_reg(ZR, l, 17, Shift::Lsl, 0));
-                    self.hw_nzcv_valid = true;
+                    self.finish_arith_flags(arith_fm);
                 }
                 AluOp::Test => {
                     let fm = if set_flags.is_empty() { FlagMask::NZ } else { set_flags };
@@ -8031,8 +8130,8 @@ impl IrA64Emitter<'_> {
                     } else {
                         a64::sub64_reg(16, ZR, l, Shift::Lsl, 0)
                     });
-                    if want_flags { self.hw_nzcv_valid = true; }
                     self.commit_gpr64(16, dst);
+                    if want_flags { self.finish_arith_flags(arith_fm); }
                 }
             }
             return;
@@ -8055,31 +8154,37 @@ impl IrA64Emitter<'_> {
                     let is_cmp = aop == AluOp::Cmn;
                     let rd = if is_cmp { ZR } else { d };
                     if let Some((imm12, sh12)) = encode_addsub_imm12(val) {
+                        if arith_partial {
+                            self.save_hw_flags_to_w23();
+                        }
                         self.sc.buf.emit(if want_flags || is_cmp {
                             a64::adds32_imm(rd, l, imm12, sh12)
                         } else {
                             a64::add32_imm(rd, l, imm12, sh12)
                         });
-                        if want_flags || is_cmp {
-                            self.hw_nzcv_valid = true;
-                        }
                         if let Some(slot) = spill {
                             self.emit_str_spill32(d, slot);
+                        }
+                        if want_flags || is_cmp {
+                            self.finish_arith_flags(arith_fm);
                         }
                         return;
                     }
                     if imm < 0 && imm != i32::MIN {
                         if let Some((imm12, sh12)) = encode_addsub_imm12(val.wrapping_neg()) {
+                            if arith_partial {
+                                self.save_hw_flags_to_w23();
+                            }
                             self.sc.buf.emit(if want_flags || is_cmp {
                                 a64::subs32_imm(rd, l, imm12, sh12)
                             } else {
                                 a64::sub32_imm(rd, l, imm12, sh12)
                             });
-                            if want_flags || is_cmp {
-                                self.hw_nzcv_valid = true;
-                            }
                             if let Some(slot) = spill {
                                 self.emit_str_spill32(d, slot);
+                            }
+                            if want_flags || is_cmp {
+                                self.finish_arith_flags(arith_fm);
                             }
                             return;
                         }
@@ -8089,31 +8194,37 @@ impl IrA64Emitter<'_> {
                     let is_cmp = aop == AluOp::Cmp;
                     let rd = if is_cmp { ZR } else { d };
                     if let Some((imm12, sh12)) = encode_addsub_imm12(val) {
+                        if arith_partial {
+                            self.save_hw_flags_to_w23();
+                        }
                         self.sc.buf.emit(if want_flags || is_cmp {
                             a64::subs32_imm(rd, l, imm12, sh12)
                         } else {
                             a64::sub32_imm(rd, l, imm12, sh12)
                         });
-                        if want_flags || is_cmp {
-                            self.hw_nzcv_valid = true;
-                        }
                         if let Some(slot) = spill {
                             self.emit_str_spill32(d, slot);
+                        }
+                        if want_flags || is_cmp {
+                            self.finish_arith_flags(arith_fm);
                         }
                         return;
                     }
                     if imm < 0 && imm != i32::MIN {
                         if let Some((imm12, sh12)) = encode_addsub_imm12(val.wrapping_neg()) {
+                            if arith_partial {
+                                self.save_hw_flags_to_w23();
+                            }
                             self.sc.buf.emit(if want_flags || is_cmp {
                                 a64::adds32_imm(rd, l, imm12, sh12)
                             } else {
                                 a64::add32_imm(rd, l, imm12, sh12)
                             });
-                            if want_flags || is_cmp {
-                                self.hw_nzcv_valid = true;
-                            }
                             if let Some(slot) = spill {
                                 self.emit_str_spill32(d, slot);
+                            }
+                            if want_flags || is_cmp {
+                                self.finish_arith_flags(arith_fm);
                             }
                             return;
                         }
@@ -8210,10 +8321,13 @@ impl IrA64Emitter<'_> {
 
         // General fallback: materialize `val` into `w17` and emit register op.
         self.sc.buf.mov_imm32(17, val);
-        if aop.is_logical() && want_flags {
+        if (aop.is_logical() && (want_flags || aop.is_compare()))
+            || (arith_partial && (!narrow || aop.is_compare()))
+        {
             self.save_hw_flags_to_w23();
         }
         let mut need_logical_upd = false;
+        let mut need_arith_upd = false;
         match aop {
             AluOp::Add => {
                 self.sc.buf.emit(if want_flags && !narrow {
@@ -8221,7 +8335,7 @@ impl IrA64Emitter<'_> {
                 } else {
                     a64::add32_reg(d, l, 17, Shift::Lsl, 0)
                 });
-                if want_flags && !narrow { self.hw_nzcv_valid = true; }
+                if want_flags && !narrow { need_arith_upd = true; }
             }
             AluOp::Sub => {
                 self.sc.buf.emit(if want_flags && !narrow {
@@ -8229,7 +8343,7 @@ impl IrA64Emitter<'_> {
                 } else {
                     a64::sub32_reg(d, l, 17, Shift::Lsl, 0)
                 });
-                if want_flags && !narrow { self.hw_nzcv_valid = true; }
+                if want_flags && !narrow { need_arith_upd = true; }
             }
             AluOp::Rsb => {
                 self.sc.buf.emit(if want_flags && !narrow {
@@ -8237,7 +8351,7 @@ impl IrA64Emitter<'_> {
                 } else {
                     a64::sub32_reg(d, 17, l, Shift::Lsl, 0)
                 });
-                if want_flags && !narrow { self.hw_nzcv_valid = true; }
+                if want_flags && !narrow { need_arith_upd = true; }
             }
             AluOp::Adc => {
                 self.sc.buf.emit(if want_flags && !narrow {
@@ -8245,7 +8359,7 @@ impl IrA64Emitter<'_> {
                 } else {
                     a64::adc32(d, l, 17)
                 });
-                if want_flags && !narrow { self.hw_nzcv_valid = true; }
+                if want_flags && !narrow { need_arith_upd = true; }
             }
             AluOp::Sbc => {
                 self.sc.buf.emit(if want_flags && !narrow {
@@ -8253,7 +8367,7 @@ impl IrA64Emitter<'_> {
                 } else {
                     a64::sbc32(d, l, 17)
                 });
-                if want_flags && !narrow { self.hw_nzcv_valid = true; }
+                if want_flags && !narrow { need_arith_upd = true; }
             }
             AluOp::Rsc => {
                 self.sc.buf.emit(if want_flags && !narrow {
@@ -8261,7 +8375,7 @@ impl IrA64Emitter<'_> {
                 } else {
                     a64::sbc32(d, 17, l)
                 });
-                if want_flags && !narrow { self.hw_nzcv_valid = true; }
+                if want_flags && !narrow { need_arith_upd = true; }
             }
             AluOp::And => {
                 self.sc.buf.emit(if want_nz && !narrow {
@@ -8314,16 +8428,16 @@ impl IrA64Emitter<'_> {
                 } else {
                     a64::sub32_reg(d, ZR, l, Shift::Lsl, 0)
                 });
-                if want_flags && !narrow { self.hw_nzcv_valid = true; }
+                if want_flags && !narrow { need_arith_upd = true; }
             }
             AluOp::Cmp => {
                 self.sc.buf.emit(a64::subs32_reg(ZR, l, 17, Shift::Lsl, 0));
-                self.hw_nzcv_valid = true;
+                self.finish_arith_flags(arith_fm);
                 return;
             }
             AluOp::Cmn => {
                 self.sc.buf.emit(a64::adds32_reg(ZR, l, 17, Shift::Lsl, 0));
-                self.hw_nzcv_valid = true;
+                self.finish_arith_flags(arith_fm);
                 return;
             }
             AluOp::Test => {
@@ -8357,6 +8471,8 @@ impl IrA64Emitter<'_> {
         }
         if need_logical_upd {
             self.update_logical_flags(set_flags, None);
+        } else if need_arith_upd {
+            self.finish_arith_flags(arith_fm);
         }
     }
 
@@ -8373,6 +8489,9 @@ impl IrA64Emitter<'_> {
         let want_nz = set_flags.contains(FlagMask::N) || set_flags.contains(FlagMask::Z);
         let want_c = set_flags.contains(FlagMask::C);
         if width == IrWidth::W64 {
+            if want_c {
+                self.flush_ext_cache_invalidate();
+            }
             let s = self.read_gpr64(src, 16);
             if want_flags {
                 self.save_hw_flags_to_w23();
@@ -8386,7 +8505,6 @@ impl IrA64Emitter<'_> {
                 }
                 (ShiftKind::Lsl, n @ 1..=63) => {
                     if want_c {
-                        self.flush_ext_cache_invalidate();
                         self.sc.buf.emit(ubfx64(25, s, 64 - n, 1));
                     }
                     self.sc.buf.emit(a64::lsl64_imm(16, s, n));
@@ -8394,7 +8512,6 @@ impl IrA64Emitter<'_> {
                 }
                 (ShiftKind::Lsl, 64) => {
                     if want_c {
-                        self.flush_ext_cache_invalidate();
                         self.sc.buf.emit(a64::ubfx32(25, s, 0, 1));
                     }
                     self.sc.buf.emit(a64::movz64(16, 0, 0));
@@ -8402,7 +8519,6 @@ impl IrA64Emitter<'_> {
                 }
                 (ShiftKind::Lsl, 65..) | (ShiftKind::Lsr, 65..) => {
                     if want_c {
-                        self.flush_ext_cache_invalidate();
                         self.sc.buf.emit(a64::mov32(25, ZR));
                     }
                     self.sc.buf.emit(a64::movz64(16, 0, 0));
@@ -8410,7 +8526,6 @@ impl IrA64Emitter<'_> {
                 }
                 (ShiftKind::Lsr, n @ 1..=63) => {
                     if want_c {
-                        self.flush_ext_cache_invalidate();
                         self.sc.buf.emit(ubfx64(25, s, n - 1, 1));
                     }
                     self.sc.buf.emit(a64::lsr64_imm(16, s, n));
@@ -8418,7 +8533,6 @@ impl IrA64Emitter<'_> {
                 }
                 (ShiftKind::Lsr, 64) => {
                     if want_c {
-                        self.flush_ext_cache_invalidate();
                         self.sc.buf.emit(a64::lsr64_imm(25, s, 63));
                     }
                     self.sc.buf.emit(a64::movz64(16, 0, 0));
@@ -8426,7 +8540,6 @@ impl IrA64Emitter<'_> {
                 }
                 (ShiftKind::Asr, n @ 1..=63) => {
                     if want_c {
-                        self.flush_ext_cache_invalidate();
                         self.sc.buf.emit(ubfx64(25, s, n - 1, 1));
                     }
                     self.sc.buf.emit(a64::asr64_imm(16, s, n));
@@ -8434,7 +8547,6 @@ impl IrA64Emitter<'_> {
                 }
                 (ShiftKind::Asr, 64..) => {
                     if want_c {
-                        self.flush_ext_cache_invalidate();
                         self.sc.buf.emit(a64::lsr64_imm(25, s, 63));
                     }
                     self.sc.buf.emit(a64::asr64_imm(16, s, 63));
@@ -8444,7 +8556,6 @@ impl IrA64Emitter<'_> {
                     let r = n & 63;
                     if r == 0 {
                         if want_c {
-                            self.flush_ext_cache_invalidate();
                             self.sc.buf.emit(a64::lsr64_imm(25, s, 63));
                         }
                         if s != 16 {
@@ -8452,7 +8563,6 @@ impl IrA64Emitter<'_> {
                         }
                     } else {
                         if want_c {
-                            self.flush_ext_cache_invalidate();
                             self.sc.buf.emit(ubfx64(25, s, r - 1, 1));
                         }
                         self.sc.buf.emit(ror64_imm(16, s, r));
@@ -8472,13 +8582,13 @@ impl IrA64Emitter<'_> {
             return;
         }
 
+        if want_c {
+            self.flush_ext_cache_invalidate();
+        }
         let s = self.read_gpr32(src, 16);
         let (d, spill) = self.dst_gpr32(dst, 16);
         if want_flags {
             self.save_hw_flags_to_w23();
-            if want_c {
-                self.flush_ext_cache_invalidate();
-            }
         }
         let carry = match (kind, amount) {
             (_, 0) => {
@@ -8739,10 +8849,10 @@ impl IrA64Emitter<'_> {
         set_flags: FlagMask,
     ) {
         let want_nz = set_flags.contains(FlagMask::N) || set_flags.contains(FlagMask::Z);
+        self.flush_ext_cache_invalidate();
         if width == IrWidth::W64 {
             let s = self.read_gpr64(src, 16);
             let a = self.read_gpr64(amount, 17);
-            self.flush_ext_cache_invalidate();
             self.save_hw_flags_to_w23();
             let ins = match kind {
                 ShiftKind::Lsl => lslv64(25, s, a),
@@ -8773,7 +8883,6 @@ impl IrA64Emitter<'_> {
 
         let s = self.read_gpr32(src, 16);
         let a = self.read_gpr32(amount, 17);
-        self.flush_ext_cache_invalidate();
         self.save_hw_flags_to_w23();
         let (d, spill) = self.dst_gpr32(dst, 25);
         let ins = match kind {
@@ -8863,10 +8972,19 @@ impl IrA64Emitter<'_> {
             self.dst_gpr32(dst, 16)
         };
         let logical = matches!(fop, FusedAluOp::And | FusedAluOp::Or | FusedAluOp::Xor);
-        if logical && want_flags {
+        let arith_fm = if fop == FusedAluOp::Cmp && set_flags.is_empty() {
+            FlagMask::NZCV
+        } else {
+            set_flags
+        };
+        let arith_partial = matches!(fop, FusedAluOp::Add | FusedAluOp::Sub | FusedAluOp::Cmp)
+            && !arith_fm.is_empty()
+            && arith_fm != FlagMask::NZCV;
+        if (logical && want_flags) || arith_partial {
             self.save_hw_flags_to_w23();
         }
         let mut need_logical_upd = false;
+        let mut need_arith_upd = false;
         match fop {
             FusedAluOp::Add => {
                 self.sc.buf.emit(if want_flags {
@@ -8875,7 +8993,7 @@ impl IrA64Emitter<'_> {
                     a64::add32_reg(d, a, 25, Shift::Lsl, 0)
                 });
                 if want_flags {
-                    self.hw_nzcv_valid = true;
+                    need_arith_upd = true;
                 }
             }
             FusedAluOp::Sub => {
@@ -8885,7 +9003,7 @@ impl IrA64Emitter<'_> {
                     a64::sub32_reg(d, a, 25, Shift::Lsl, 0)
                 });
                 if want_flags {
-                    self.hw_nzcv_valid = true;
+                    need_arith_upd = true;
                 }
             }
             FusedAluOp::And => {
@@ -8914,7 +9032,7 @@ impl IrA64Emitter<'_> {
             }
             FusedAluOp::Cmp => {
                 self.sc.buf.emit(a64::subs32_reg(ZR, a, 25, Shift::Lsl, 0));
-                self.hw_nzcv_valid = true;
+                self.finish_arith_flags(arith_fm);
                 return;
             }
         }
@@ -8923,6 +9041,8 @@ impl IrA64Emitter<'_> {
         }
         if need_logical_upd {
             self.update_logical_flags(set_flags, None);
+        } else if need_arith_upd {
+            self.finish_arith_flags(arith_fm);
         }
     }
 
@@ -9162,5 +9282,152 @@ mod tests {
         assert!(img.enter_offset.is_multiple_of(4));
         assert_eq!(img.entries.len(), 1);
         assert!(img.entries[0].1.is_multiple_of(4));
+    }
+
+    fn code_words(img: &CompiledImage) -> Vec<u32> {
+        img.code
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn fastmem_store_fp_double_preserves_index_register() {
+        let mut f = IrFunction::new();
+        f.entry_guest_pc = 0x0010_0000;
+        let b0 = f.begin_block(0x0010_0000, false);
+        let base = f.alloc_vreg();
+        let dval = f.alloc_vreg();
+        let lr = f.alloc_vreg();
+        f.push_op(IrOp::ReadGuestGpr { dst: base, reg: GuestReg(0) });
+        f.push_op(IrOp::ReadGuestFp { dst: dval, reg: 13, double: true });
+        f.push_op(IrOp::StoreFp {
+            base,
+            disp: 8,
+            src: dval,
+            double: true,
+            big_endian: false,
+            page_group: NO_PAGE_GROUP,
+        });
+        f.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        f.push_op(IrOp::Return { target: lr });
+        f.end_block(b0);
+
+        let img = compile_ir_function_a64(
+            &f,
+            CompileOptions {
+                target: HostArch::AArch64,
+                memory_mode: MemoryMode::Fastmem { mask: None },
+                ..CompileOptions::default()
+            },
+            RegCacheConfig::aarch64_arm32(),
+        );
+        let words = code_words(&img);
+        assert!(
+            words.contains(&str_d_reg_uxtw(30, 20, 25)),
+            "expected str d30, [x20, w25, uxtw]"
+        );
+        assert!(
+            !words.contains(&str_d_reg_uxtw(30, 20, 16)),
+            "must not emit str d30, [x20, w16, uxtw] after load_fp_d_into clobbers x16"
+        );
+    }
+
+    #[test]
+    fn partial_flag_sub_merges_via_mrs_nzcv() {
+        let mut f = IrFunction::new();
+        f.entry_guest_pc = 0x0010_0000;
+        let b0 = f.begin_block(0x0010_0000, false);
+        let a = f.alloc_vreg();
+        let b = f.alloc_vreg();
+        let diff = f.alloc_vreg();
+        let lr = f.alloc_vreg();
+        f.push_op(IrOp::ReadGuestGpr { dst: a, reg: GuestReg(0) });
+        f.push_op(IrOp::ReadGuestGpr { dst: b, reg: GuestReg(1) });
+        f.push_op(IrOp::Alu {
+            dst: diff,
+            op: AluOp::Sub,
+            lhs: a,
+            rhs: b,
+            width: IrWidth::W32,
+            set_flags: FlagMask::Z,
+        });
+        f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(5), src: diff });
+        f.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        f.push_op(IrOp::Return { target: lr });
+        f.end_block(b0);
+
+        let img = compile_ir_function_a64(
+            &f,
+            CompileOptions {
+                target: HostArch::AArch64,
+                ..CompileOptions::default()
+            },
+            RegCacheConfig::aarch64_arm32(),
+        );
+        let words = code_words(&img);
+        let body_start = (img.entries[0].1 / 4) as usize;
+        let body = &words[body_start..];
+        let subs_pos = body
+            .iter()
+            .position(|&w| w == a64::subs32_reg(5, 0, 1, Shift::Lsl, 0))
+            .expect("expected subs w5, w0, w1");
+        let mrs_pos = body[subs_pos + 1..]
+            .iter()
+            .position(|&w| w == a64::mrs_nzcv(16))
+            .expect("expected mrs x16, nzcv after partial-flag subs");
+        assert!(mrs_pos <= 4, "mrs x16, nzcv should immediately follow partial-flag subs");
+    }
+
+    #[test]
+    fn post_call_guard_restores_sp_when_extra_frame_nonzero() {
+        let mut f = IrFunction::new();
+        f.entry_guest_pc = 0x0010_0000;
+        let b0 = f.begin_block(0x0010_0000, false);
+        let r0 = f.alloc_vreg();
+        let r20 = f.alloc_vreg();
+        let sum = f.alloc_vreg();
+        let lr = f.alloc_vreg();
+        f.push_op(IrOp::ReadGuestGpr { dst: r0, reg: GuestReg(0) });
+        f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(20), src: r0 });
+        f.push_op(IrOp::CallDirect {
+            target_key: 0x0010_0100,
+            link_pc: 0x0010_0008,
+            caller_thumb: false,
+            callee_thumb: false,
+            callee_kills_flags: false,
+        });
+        f.push_op(IrOp::ReadGuestGpr { dst: r20, reg: GuestReg(20) });
+        f.push_op(IrOp::Alu {
+            dst: sum,
+            op: AluOp::Add,
+            lhs: r0,
+            rhs: r20,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        f.push_op(IrOp::WriteGuestGpr { reg: GuestReg(0), src: sum });
+        f.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        f.push_op(IrOp::Return { target: lr });
+        f.end_block(b0);
+
+        let img = compile_ir_function_a64(
+            &f,
+            CompileOptions {
+                target: HostArch::AArch64,
+                verify_return_pc: true,
+                ..CompileOptions::default()
+            },
+            RegCacheConfig::aarch64_arm32(),
+        );
+        let words = code_words(&img);
+        let body_start = (img.entries[0].1 / 4) as usize;
+        let body = &words[body_start..];
+        let guard_cbz = a64::cbz32(16, 3);
+        let mov_sp_x29 = a64::mov_sp(SP, 29);
+        let found = body
+            .windows(3)
+            .any(|w| w[0] == guard_cbz && w[1] == mov_sp_x29 && (w[2] & 0xFC00_0000) == 0x1400_0000);
+        assert!(found, "expected cbz w16, +3; mov sp, x29; b IndirectJump in post-call guard");
     }
 }
