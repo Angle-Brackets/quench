@@ -21,7 +21,7 @@ use crate::ir::{
     AluOp, FlagMask, FpBinOp, FpCvtKind, FpMlaOp, FpUnaryOp, GuestReg, IrArena, IrCond, IrOp,
     IrWidth, SatOp, ShiftKind, VReg, NO_PAGE_GROUP,
 };
-use crate::runtime::CompileOptions;
+use crate::runtime::{CompileOptions, MemoryMode};
 
 /// Returns `true` iff starting at `entry` in `insns`, up to 16 contiguous straight-line
 /// flag-neutral instructions reach an unconditional full-`NZCV` writer before any flag read,
@@ -1840,7 +1840,9 @@ impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, F, K> {
         };
 
         if load {
-            if writeback && (list & (1 << rn)) == 0 {
+            let defer_wb =
+                writeback && (list & (1 << rn)) == 0 && self.options.memory_mode != MemoryMode::PageTable;
+            if writeback && (list & (1 << rn)) == 0 && !defer_wb {
                 let fin_addr = if fin_delta == p_delta {
                     start_addr
                 } else {
@@ -1861,6 +1863,14 @@ impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, F, K> {
                     self.write_gpr(arena, r, val);
                 }
                 idx += 1;
+            }
+            if defer_wb {
+                let fin_addr = if fin_delta == p_delta {
+                    start_addr
+                } else {
+                    self.alu_imm(arena, AluOp::Add, old_rn, fin_delta as i32, IrWidth::W32, FlagMask::NONE)
+                };
+                self.write_gpr(arena, rn, fin_addr);
             }
             if let Some(target) = pc_val {
                 return if rn == 13 {
