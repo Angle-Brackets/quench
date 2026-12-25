@@ -8,8 +8,8 @@
 //! - `x19`:      `*mut ExecContext` (offset 0 is `Arm32Context`)
 //! - `x20`:      `ctx.read_pages` (`*const *mut u8`)
 //! - `x21`:      `ctx.write_pages` (`*const *mut u8`)
-//! - `w22`:      `ctx.budget` (`i32`)
-//! - `w23`:      Guest `NZCV` in bits `[31:28]`, bits `[27:0] == 0`
+//! - `x22`:      `ctx.budget` (`i32` sign-extended to 64 bits)
+//! - `w23`:      Scratch mirror of guest `NZCV` in bits `[31:28]` (hw `NZCV` is authoritative at block/call/exit boundaries)
 //! - `w24`:      `ctx.depth` (`u32`, `<= 2048`)
 //! - `x25, x26`: Scratch GPRs (`w26` carries slow-path read return / write value)
 //! - `x27`:      Scratch GPR preserved across `slow_read*` / `slow_write*`
@@ -33,6 +33,7 @@ use crate::binary::{BinaryLayout, NO_ORIGIN};
 use crate::runtime::{CompileOptions, CompiledImage, MemoryMode, MAX_OVERRIDES};
 
 const RECOMP_DEPTH_LIMIT: u16 = 2048;
+const _: () = assert!(RECOMP_DEPTH_LIMIT == (1 << 11));
 const MAX_BITSET_SPAN: usize = 64 * 1024 * 1024; // 8 MiB bitset cap
 
 struct AddrBitSet {
@@ -797,6 +798,7 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     for i in 0..8u8 {
         buf.emit(a64::stp32_off(i * 2, i * 2 + 1, 19, (i as i16) * 8));
     }
+    buf.emit(a64::mrs_nzcv(23));
     buf.emit(a64::ubfx32(16, 23, 31, 1));
     buf.emit(a64::strb_uoff(16, 19, offsets::CTX_N));
     buf.emit(a64::ubfx32(16, 23, 30, 1));
@@ -830,7 +832,7 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     buf.emit(a64::orr32_reg(23, 23, 16, Shift::Lsl, 29));
     buf.emit(a64::ldrb_uoff(16, 19, offsets::CTX_V));
     buf.emit(a64::orr32_reg(23, 23, 16, Shift::Lsl, 28));
-    buf.emit(a64::ldr32_uoff(22, 19, offsets::CTX_BUDGET));
+    buf.emit(a64::ldrsw_uoff(22, 19, offsets::CTX_BUDGET));
     buf.emit(a64::ldr32_uoff(28, 19, offsets::CTX_EXIT));
     buf.emit(a64::ldr32_uoff(24, 19, offsets::CTX_DEPTH));
     buf.emit(a64::ldr64_uoff(20, 19, offsets::CTX_READ_PAGES));
@@ -1006,8 +1008,9 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     let vfp_vector = emit_slow_write(buf, offsets::FN_VFP_VECTOR);
 
     // 10. Pure-scratch register-shift-with-carry subroutines
-    // Input: w16 = val, w17 = raw Rs, w23 = NZCV<<28. Output: w16 = shifted, w25 = carry (0/1).
+    // Input: w16 = val, w17 = raw Rs, hw NZCV = guest flags. Output: w16 = shifted, w25 = carry (0/1), hw NZCV preserved.
     let shift_lsl_c = buf.pos();
+    buf.emit(a64::mrs_nzcv(23));
     buf.emit(a64::ubfx32(25, 23, 29, 1));
     buf.emit(a64::uxtb32(17, 17));
     let lsl_z = buf.emit(a64::nop());
@@ -1019,11 +1022,13 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     buf.emit(a64::lsrv32(25, 16, 26));
     buf.emit(a64::and32_imm(25, 25, 1).unwrap());
     buf.emit(a64::lslv32(16, 16, 17));
+    buf.emit(a64::msr_nzcv(23));
     buf.emit(a64::ret());
     let p_eq = buf.pos();
     buf.patch(lsl_eq, a64::b_cond(cond::EQ, p_eq as i32 - lsl_eq as i32));
     buf.emit(a64::and32_imm(25, 16, 1).unwrap());
     buf.emit(a64::mov32(16, ZR));
+    buf.emit(a64::msr_nzcv(23));
     buf.emit(a64::ret());
     let p_hi = buf.pos();
     buf.patch(lsl_hi, a64::b_cond(cond::HI, p_hi as i32 - lsl_hi as i32));
@@ -1031,9 +1036,11 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     buf.emit(a64::mov32(16, ZR));
     let p_ret = buf.pos();
     buf.patch(lsl_z, a64::cbz32(17, p_ret as i32 - lsl_z as i32));
+    buf.emit(a64::msr_nzcv(23));
     buf.emit(a64::ret());
 
     let shift_lsr_c = buf.pos();
+    buf.emit(a64::mrs_nzcv(23));
     buf.emit(a64::ubfx32(25, 23, 29, 1));
     buf.emit(a64::uxtb32(17, 17));
     let lsr_z = buf.emit(a64::nop());
@@ -1044,11 +1051,13 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     buf.emit(a64::lsrv32(25, 16, 26));
     buf.emit(a64::and32_imm(25, 25, 1).unwrap());
     buf.emit(a64::lsrv32(16, 16, 17));
+    buf.emit(a64::msr_nzcv(23));
     buf.emit(a64::ret());
     let p_eq = buf.pos();
     buf.patch(lsr_eq, a64::b_cond(cond::EQ, p_eq as i32 - lsr_eq as i32));
     buf.emit(a64::lsr32_imm(25, 16, 31));
     buf.emit(a64::mov32(16, ZR));
+    buf.emit(a64::msr_nzcv(23));
     buf.emit(a64::ret());
     let p_hi = buf.pos();
     buf.patch(lsr_hi, a64::b_cond(cond::HI, p_hi as i32 - lsr_hi as i32));
@@ -1056,9 +1065,11 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     buf.emit(a64::mov32(16, ZR));
     let p_ret = buf.pos();
     buf.patch(lsr_z, a64::cbz32(17, p_ret as i32 - lsr_z as i32));
+    buf.emit(a64::msr_nzcv(23));
     buf.emit(a64::ret());
 
     let shift_asr_c = buf.pos();
+    buf.emit(a64::mrs_nzcv(23));
     buf.emit(a64::ubfx32(25, 23, 29, 1));
     buf.emit(a64::uxtb32(17, 17));
     let asr_z = buf.emit(a64::nop());
@@ -1068,6 +1079,7 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     buf.emit(a64::lsrv32(25, 16, 26));
     buf.emit(a64::and32_imm(25, 25, 1).unwrap());
     buf.emit(a64::asrv32(16, 16, 17));
+    buf.emit(a64::msr_nzcv(23));
     buf.emit(a64::ret());
     let p_hs = buf.pos();
     buf.patch(asr_hs, a64::b_cond(cond::HS, p_hs as i32 - asr_hs as i32));
@@ -1075,9 +1087,11 @@ fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     buf.emit(a64::asr32_imm(16, 16, 31));
     let p_ret = buf.pos();
     buf.patch(asr_z, a64::cbz32(17, p_ret as i32 - asr_z as i32));
+    buf.emit(a64::msr_nzcv(23));
     buf.emit(a64::ret());
 
     let shift_ror_c = buf.pos();
+    buf.emit(a64::mrs_nzcv(23));
     buf.emit(a64::ubfx32(25, 23, 29, 1));
     buf.emit(a64::uxtb32(17, 17));
     let ror_z = buf.emit(a64::nop());
@@ -1238,8 +1252,8 @@ struct ChunkScratch {
     relocs: Vec<Reloc>,
     local_patches: Vec<LocalPatch>,
     epilogue_patches: Vec<usize>,
+    epilogue_cbnz_patches: Vec<(usize, bool)>,
     depth_overflow_patches: Vec<DepthPatch>,
-    budget_exits: Vec<BudgetExit>,
     cold_mem_stubs: Vec<ColdMemStub>,
     cold_span_words: Vec<SpanWord>,
     cold_vfp_vecs: Vec<u32>,
@@ -1258,8 +1272,8 @@ impl ChunkScratch {
         self.relocs.clear();
         self.local_patches.clear();
         self.epilogue_patches.clear();
+        self.epilogue_cbnz_patches.clear();
         self.depth_overflow_patches.clear();
-        self.budget_exits.clear();
         self.cold_mem_stubs.clear();
         self.cold_span_words.clear();
         self.cold_vfp_vecs.clear();
@@ -1284,13 +1298,6 @@ struct DepthPatch {
     trampolined: bool,
 }
 
-struct BudgetExit {
-    patch_word: usize,
-    guest_addr: u32,
-    count: u32,
-    trampolined: bool,
-}
-
 #[derive(Clone, Copy)]
 enum ColdBranchKind {
     Cbz64(u8),
@@ -1310,15 +1317,15 @@ enum ColdMemKind {
     WordsSpan { load: bool, start: u32, len: u32 },
     VfpVector { packed: u32 },
     VfpVectorRun { start: u32, len: u32 },
+    BudgetExit { guest_addr: u32, count: u32 },
 }
 
 #[derive(Clone, Copy)]
 struct ColdMemStub {
-    branch_patch: usize,
-    branch_kind: ColdBranchKind,
-    tbnz_patch: Option<(usize, u8)>,
+    branch_patch: Option<(usize, ColdBranchKind)>,
+    tbnz_patch: Option<(usize, u8, u8)>,
     resume_word: usize,
-    flags_dirty: bool,
+    need_msr_nzcv: bool,
     kind: ColdMemKind,
 }
 
@@ -1335,10 +1342,10 @@ struct FnEmitter<'a> {
     relocs: &'a mut Vec<Reloc>,
     local_patches: &'a mut Vec<LocalPatch>,
     epilogue_patches: &'a mut Vec<usize>,
+    epilogue_cbnz_patches: &'a mut Vec<(usize, bool)>,
+    epilogue_cbnz_untrampolined: usize,
     depth_overflow_patches: &'a mut Vec<DepthPatch>,
-    budget_exits: &'a mut Vec<BudgetExit>,
     depth_overflow_untrampolined: usize,
-    budget_exits_untrampolined: usize,
     oldest_far_cond: Option<usize>,
     cold_mem_stubs: &'a mut Vec<ColdMemStub>,
     cold_span_words: &'a mut Vec<SpanWord>,
@@ -1352,10 +1359,12 @@ struct FnEmitter<'a> {
     interpreted_addrs: &'a mut Vec<u32>,
     folded_spans: &'a mut Vec<(u32, u32)>,
     suppress_vfp_vector_check: bool,
-    /// True iff hardware `NZCV` is guaranteed to hold the authoritative guest flags on all paths reaching `buf.pos()`.
-    flags_live: bool,
-    /// True iff hardware `NZCV` holds newer guest flags that have NOT yet been flushed to `w23` (`flags_dirty => flags_live`).
-    flags_dirty: bool,
+    /// True iff hardware `NZCV` holds authoritative guest `APSR.NZCV`; false iff `w23` holds newer flags.
+    hw_nzcv_valid: bool,
+    /// Block-scoped spilled FP scratch registers `(r0, r1, toggle)` saved in `[x19, #SCRATCH_FP]`.
+    vmla_scratch: Option<(u8, Option<u8>, bool)>,
+    /// True while lowering the body of a conditional ARM instruction (disables `vmla_scratch`).
+    in_cond_arm: bool,
 }
 
 /// Returns a bitmask of guest VFP `s0..s31` registers referenced by `insns` (plus `s30/s31` if
@@ -2526,10 +2535,10 @@ fn emit_function_pass(
         relocs: &mut scratch.relocs,
         local_patches: &mut scratch.local_patches,
         epilogue_patches: &mut scratch.epilogue_patches,
+        epilogue_cbnz_patches: &mut scratch.epilogue_cbnz_patches,
+        epilogue_cbnz_untrampolined: 0,
         depth_overflow_patches: &mut scratch.depth_overflow_patches,
-        budget_exits: &mut scratch.budget_exits,
         depth_overflow_untrampolined: 0,
-        budget_exits_untrampolined: 0,
         oldest_far_cond: None,
         cold_mem_stubs: &mut scratch.cold_mem_stubs,
         cold_span_words: &mut scratch.cold_span_words,
@@ -2543,8 +2552,9 @@ fn emit_function_pass(
         interpreted_addrs: &mut scratch.interpreted_addrs,
         folded_spans: &mut scratch.folded_spans,
         suppress_vfp_vector_check: false,
-        flags_live: false,
-        flags_dirty: false,
+        hw_nzcv_valid: true,
+        vmla_scratch: None,
+        in_cond_arm: false,
     };
 
     let thumb = func.mode == Mode::Thumb;
@@ -2575,8 +2585,9 @@ fn emit_function_pass(
         let is_label = lbl_cursor < labels.len() && labels[lbl_cursor] == address;
         if is_label {
             lbl_cursor += 1;
-            em.flush_hw_flags();
-            em.flags_live = false;
+            em.restore_vmla_scratch();
+            em.ensure_hw_flags();
+            debug_assert!(em.vmla_scratch.is_none());
             debug_assert!(label_map.last().is_none_or(|&(prev, _)| prev < address));
             label_map.push((address, em.buf.pos() as u32));
             if address == entry {
@@ -2631,6 +2642,7 @@ fn emit_function_pass(
                 }
                 let vec_len = em.cold_vfp_vecs.len() - vec_start;
                 if vec_len >= 2 {
+                    em.restore_vmla_scratch();
                     em.buf.emit(a64::ldr64_uoff(16, 19, offsets::CTX_FPSCR));
                     em.buf.emit(a64::ldr32_uoff(16, 16, 0));
                     em.buf.emit(a64::ubfx32(16, 16, 16, 3));
@@ -2646,13 +2658,13 @@ fn emit_function_pass(
                         }
                     }
                     em.suppress_vfp_vector_check = false;
+                    em.restore_vmla_scratch();
                     let resume_word = em.buf.pos();
                     em.push_cold_mem_stub(ColdMemStub {
-                        branch_patch: cbnz_patch,
-                        branch_kind: ColdBranchKind::Cbnz32(16),
+                        branch_patch: Some((cbnz_patch, ColdBranchKind::Cbnz32(16))),
                         tbnz_patch: None,
                         resume_word,
-                        flags_dirty: em.flags_dirty,
+                        need_msr_nzcv: !em.hw_nzcv_valid,
                         kind: ColdMemKind::VfpVectorRun {
                             start: vec_start as u32,
                             len: vec_len as u32,
@@ -2690,8 +2702,12 @@ fn emit_function_pass(
 
         if !continues {
             debug_assert!(
-                !em.flags_dirty,
-                "non-continuing instruction at {address:#010x} left flags_dirty=true"
+                em.hw_nzcv_valid,
+                "non-continuing instruction at {address:#010x} left hw_nzcv_valid=false"
+            );
+            debug_assert!(
+                em.vmla_scratch.is_none(),
+                "non-continuing instruction at {address:#010x} left vmla_scratch active"
             );
         }
 
@@ -2715,8 +2731,14 @@ fn emit_function_pass(
         i += 1;
     }
 
-    debug_assert!(!em.flags_dirty, "end of function left flags_dirty=true");
-    let est_tail = 32 + em.depth_overflow_patches.len() * 4 + em.budget_exits.len() * 6;
+    em.restore_vmla_scratch();
+    em.ensure_hw_flags();
+    debug_assert!(em.hw_nzcv_valid, "end of function left hw_nzcv_valid=false");
+    debug_assert!(em.vmla_scratch.is_none(), "end of function left vmla_scratch active");
+    let est_tail = 32
+        + em.cold_mem_words_est
+        + em.depth_overflow_patches.len() * 4
+        + em.epilogue_cbnz_patches.len();
     let force_far = em
         .oldest_far_cond
         .is_some_and(|o| em.buf.pos().saturating_add(est_tail).saturating_sub(o) >= 240_000);
@@ -2770,9 +2792,9 @@ fn emit_function_pass(
                 } else {
                     assert!(
                         (-0x3F_FFF..=0x3F_FFF).contains(&delta),
-                        "depth overflow b.hi displacement {delta} words exceeds ±1 MiB"
+                        "depth overflow cbnz displacement {delta} words exceeds ±1 MiB"
                     );
-                    em.buf.patch(p.site, a64::b_cond(cond::HI, delta));
+                    em.buf.patch(p.site, a64::cbnz32(16, delta));
                 }
                 idx += 1;
             }
@@ -2785,48 +2807,23 @@ fn emit_function_pass(
         for j in tail_jumps {
             em.buf.patch(j, a64::b_rel(depth_tail as i32 - j as i32));
         }
-        em.buf.emit(a64::sub32_imm(24, 24, 1, false));
         em.buf.mov_imm32(28, EXIT_UNWIND);
-        let j_epi = em.buf.emit(a64::nop());
-        em.epilogue_patches.push(j_epi);
-    }
-
-    // Cold budget-exhausted stubs at the end of the function (falls straight into epilogue!):
-    if !em.budget_exits.is_empty() {
-        let mut exit_jumps = Vec::with_capacity(em.budget_exits.len());
-        let budget_exits = std::mem::take(em.budget_exits);
-        for be in &budget_exits {
-            let here = em.buf.pos();
-            let delta = here as i32 - be.patch_word as i32;
-            if be.trampolined {
-                em.buf.patch(be.patch_word, a64::b_rel(delta));
-            } else {
-                assert!(
-                    (-0x3F_FFF..=0x3F_FFF).contains(&delta),
-                    "budget exit b.lt displacement {delta} words exceeds ±1 MiB"
-                );
-                em.buf.patch(be.patch_word, a64::b_cond(cond::LT, delta));
-            }
-            em.buf.add_const32(22, 22, be.count, 16);
-            em.buf.mov_imm32(15, be.guest_addr);
-            exit_jumps.push(em.buf.emit(a64::nop()));
-        }
-        *em.budget_exits = budget_exits;
-        let budget_out = em.buf.pos();
-        for j in exit_jumps {
-            em.buf.patch(j, a64::b_rel(budget_out as i32 - j as i32));
-        }
-        em.buf.mov_imm32(28, EXIT_BUDGET);
     }
 
     // Shared function epilogue:
     let epilogue = em.buf.pos();
     for p in em.epilogue_patches.iter() {
         let delta = epilogue as i32 - *p as i32;
-        if (-0x40000..0x40000).contains(&delta) && (em.buf.words[*p] & 0xFF00_0000) == 0x3500_0000 {
-            em.buf.patch(*p, a64::cbnz32(28, delta));
-        } else {
-            em.buf.patch(*p, a64::b_rel(delta));
+        em.buf.patch(*p, a64::b_rel(delta));
+    }
+    for &(site, trampolined) in em.epilogue_cbnz_patches.iter() {
+        if !trampolined {
+            let delta = epilogue as i32 - site as i32;
+            assert!(
+                (-0x3F_FFF..=0x3F_FFF).contains(&delta),
+                "unwind check cbnz displacement {delta} words exceeds ±1 MiB"
+            );
+            em.buf.patch(site, a64::cbnz32(28, delta));
         }
     }
     em.buf.emit(a64::ldp64_post(29, 30, SP, 16));
@@ -2862,32 +2859,61 @@ fn emit_function_pass(
 
 impl FnEmitter<'_> {
     #[inline]
-    fn flush_hw_flags(&mut self) {
-        if self.flags_dirty {
-            self.buf.emit(a64::mrs_nzcv(23));
-            self.flags_dirty = false;
-        }
-    }
-
-    #[inline]
     fn ensure_hw_flags(&mut self) {
-        if !self.flags_live {
-            debug_assert!(!self.flags_dirty);
+        if !self.hw_nzcv_valid {
             self.buf.emit(a64::msr_nzcv(23));
-            self.flags_live = true;
+            self.hw_nzcv_valid = true;
         }
     }
 
     #[inline]
-    fn mark_hw_flags_dirty(&mut self) {
-        self.flags_live = true;
-        self.flags_dirty = true;
+    fn save_hw_flags_to_w23(&mut self) {
+        if self.hw_nzcv_valid {
+            self.buf.emit(a64::mrs_nzcv(23));
+        }
     }
 
     #[inline]
-    fn clobber_hw_flags(&mut self) {
-        self.flush_hw_flags();
-        self.flags_live = false;
+    fn ensure_vmla_scratch(&mut self) -> Option<u8> {
+        if self.in_cond_arm {
+            return None;
+        }
+        let (r0, r1, toggle) = match self.vmla_scratch {
+            Some(state) => state,
+            None => {
+                let free = !self.used_vfp_mask;
+                if free == 0 {
+                    return None;
+                }
+                let r0 = (31 - free.leading_zeros()) as u8;
+                let rem = free & !(1u32 << r0);
+                let r1 = (rem != 0).then(|| (31 - rem.leading_zeros()) as u8);
+                if let Some(r1) = r1 {
+                    self.buf.emit(a64::stp_s_off(r0, r1, 19, offsets::SCRATCH_FP));
+                } else {
+                    self.buf.emit(a64::str_s_uoff(r0, 19, offsets::SCRATCH_FP as u16));
+                }
+                (r0, r1, false)
+            }
+        };
+        if let Some(r1) = r1 {
+            self.vmla_scratch = Some((r0, Some(r1), !toggle));
+            Some(if toggle { r1 } else { r0 })
+        } else {
+            self.vmla_scratch = Some((r0, None, false));
+            Some(r0)
+        }
+    }
+
+    #[inline]
+    fn restore_vmla_scratch(&mut self) {
+        if let Some((r0, r1, _)) = self.vmla_scratch.take() {
+            if let Some(r1) = r1 {
+                self.buf.emit(a64::ldp_s_off(r0, r1, 19, offsets::SCRATCH_FP));
+            } else {
+                self.buf.emit(a64::ldr_s_uoff(r0, 19, offsets::SCRATCH_FP as u16));
+            }
+        }
     }
 
     #[inline]
@@ -2898,50 +2924,50 @@ impl FnEmitter<'_> {
 
     #[inline]
     fn stub_call(&mut self, id: StubId) {
-        self.flush_hw_flags();
+        self.ensure_hw_flags();
         self.stub_call_raw(id);
     }
 
     #[inline]
     fn stub_jump(&mut self, id: StubId) {
-        self.flush_hw_flags();
+        self.ensure_hw_flags();
         let at = self.buf.emit(a64::nop());
         self.relocs.push(Reloc { local_word: at as u32, kind: RelocKind::StubB(id) });
     }
 
     fn emit_epilogue_jump(&mut self) {
-        self.flush_hw_flags();
+        self.restore_vmla_scratch();
+        self.ensure_hw_flags();
         let p = self.buf.emit(a64::nop());
         self.epilogue_patches.push(p);
     }
 
     fn emit_check_unwind(&mut self) {
-        debug_assert!(!self.flags_dirty);
-        // Check `w28 != 0`: if within ±1 MiB of epilogue, patched directly as `cbnz w28, epilogue`;
-        // to be 100% safe even in giant functions, `cbz w28, +2; b epilogue` is 2 words and unlimited!
-        self.buf.emit(a64::cbz32(28, 2));
-        self.emit_epilogue_jump();
+        self.ensure_hw_flags();
+        let p = self.buf.emit(a64::nop());
+        self.record_far_cond(p);
+        self.epilogue_cbnz_untrampolined += 1;
+        self.epilogue_cbnz_patches.push((p, false));
     }
 
     fn emit_block_budget(&mut self, guest_addr: u32, count: u32) {
         if !self.options.emit_budget_checks {
             return;
         }
-        self.clobber_hw_flags();
         if count <= 0xFFF {
-            self.buf.emit(a64::subs32_imm(22, 22, count as u16, false));
+            self.buf.emit(a64::sub64_imm(22, 22, count as u16, false));
         } else {
             self.buf.mov_imm32(16, count);
-            self.buf.emit(a64::subs32_reg(22, 22, 16, Shift::Lsl, 0));
+            self.buf.emit(a64::sub64_reg(22, 22, 16, Shift::Lsl, 0));
         }
-        let patch_word = self.buf.emit(a64::nop());
-        self.record_far_cond(patch_word);
-        self.budget_exits_untrampolined += 1;
-        self.budget_exits.push(BudgetExit {
-            patch_word,
-            guest_addr,
-            count,
-            trampolined: false,
+        let tbnz_patch = self.buf.emit(a64::nop());
+        let resume_word = self.buf.pos();
+        self.push_cold_mem_stub(ColdMemStub {
+            branch_patch: None,
+            tbnz_patch: Some((tbnz_patch, 22, 63)),
+            resume_word,
+            need_msr_nzcv: !self.hw_nzcv_valid,
+            kind: ColdMemKind::BudgetExit { guest_addr, count },
         });
     }
 
@@ -2992,15 +3018,17 @@ impl FnEmitter<'_> {
         let Some(oldest) = self.oldest_far_cond else {
             return false;
         };
-        let pending = self.depth_overflow_untrampolined + self.budget_exits_untrampolined;
+        let pending = self.depth_overflow_untrampolined + self.epilogue_cbnz_untrampolined;
         self.buf.pos().saturating_sub(oldest) + pending >= 180_000
     }
 
     fn push_cold_mem_stub(&mut self, stub: ColdMemStub) {
-        if self.oldest_cold_cbz.is_none() {
-            self.oldest_cold_cbz = Some(stub.branch_patch);
+        if let Some((br_w, _)) = stub.branch_patch {
+            if self.oldest_cold_cbz.is_none() {
+                self.oldest_cold_cbz = Some(br_w);
+            }
         }
-        if let Some((tbnz_w, _)) = stub.tbnz_patch {
+        if let Some((tbnz_w, _, _)) = stub.tbnz_patch {
             if self.oldest_cold_tbnz.is_none() {
                 self.oldest_cold_tbnz = Some(tbnz_w);
             }
@@ -3008,6 +3036,7 @@ impl FnEmitter<'_> {
         let est = match stub.kind {
             ColdMemKind::WordsSpan { len, .. } => 2 + (len as usize) * 4,
             ColdMemKind::VfpVectorRun { len, .. } => 2 + (len as usize) * 3,
+            ColdMemKind::BudgetExit { .. } => 6,
             _ => 5,
         };
         self.cold_mem_words_est += est;
@@ -3019,6 +3048,9 @@ impl FnEmitter<'_> {
         let do_far = far_cutoff.is_some();
         if !do_cold && !do_far {
             return;
+        }
+        if do_cold {
+            self.restore_vmla_scratch();
         }
         let skip_patch = if emit_skip { Some(self.buf.emit(a64::nop())) } else { None };
 
@@ -3047,26 +3079,28 @@ impl FnEmitter<'_> {
                     self.cbz_stubs[i - tbnz_len]
                 };
                 let here = self.buf.pos();
-                let br_delta = here as i32 - stub.branch_patch as i32;
-                assert!(
-                    (-0x3F_FFF..=0x3F_FFF).contains(&br_delta),
-                    "cold memory branch displacement {br_delta} words exceeds ±1 MiB"
-                );
-                let br_insn = match stub.branch_kind {
-                    ColdBranchKind::Cbz64(r) => a64::cbz64(r, br_delta),
-                    ColdBranchKind::Cbnz32(r) => a64::cbnz32(r, br_delta),
-                };
-                self.buf.patch(stub.branch_patch, br_insn);
-                if let Some((tbnz_patch, reg)) = stub.tbnz_patch {
+                if let Some((br_patch, br_kind)) = stub.branch_patch {
+                    let br_delta = here as i32 - br_patch as i32;
+                    assert!(
+                        (-0x3F_FFF..=0x3F_FFF).contains(&br_delta),
+                        "cold memory branch displacement {br_delta} words exceeds ±1 MiB"
+                    );
+                    let br_insn = match br_kind {
+                        ColdBranchKind::Cbz64(r) => a64::cbz64(r, br_delta),
+                        ColdBranchKind::Cbnz32(r) => a64::cbnz32(r, br_delta),
+                    };
+                    self.buf.patch(br_patch, br_insn);
+                }
+                if let Some((tbnz_patch, reg, bit)) = stub.tbnz_patch {
                     let tbnz_delta = here as i32 - tbnz_patch as i32;
                     assert!(
                         (-0x2000..0x2000).contains(&tbnz_delta),
                         "cold memory tbnz displacement {tbnz_delta} words exceeds ±32 KiB"
                     );
-                    self.buf.patch(tbnz_patch, a64::tbnz(reg, 12, tbnz_delta));
+                    self.buf.patch(tbnz_patch, a64::tbnz(reg, bit, tbnz_delta));
                 }
-                if stub.flags_dirty {
-                    self.buf.emit(a64::mrs_nzcv(23));
+                if stub.need_msr_nzcv {
+                    self.buf.emit(a64::msr_nzcv(23));
                 }
                 match stub.kind {
                     ColdMemKind::Read8 { dst, signed } => {
@@ -3169,6 +3203,19 @@ impl FnEmitter<'_> {
                             self.stub_call_raw(StubId::VfpVector);
                         }
                     }
+                    ColdMemKind::BudgetExit { guest_addr, count } => {
+                        if count <= 0xFFF {
+                            self.buf.emit(a64::add64_imm(22, 22, count as u16, false));
+                        } else {
+                            self.buf.mov_imm32(16, count);
+                            self.buf.emit(a64::add64_reg(22, 22, 16, Shift::Lsl, 0));
+                        }
+                        self.buf.mov_imm32(15, guest_addr);
+                        self.buf.mov_imm32(28, EXIT_BUDGET);
+                        let p = self.buf.emit(a64::nop());
+                        self.epilogue_patches.push(p);
+                        continue;
+                    }
                 }
                 let j_back = self.buf.pos();
                 self.buf.emit(a64::b_rel(stub.resume_word as i32 - j_back as i32));
@@ -3190,7 +3237,7 @@ impl FnEmitter<'_> {
                             (-0x3F_FFF..=0x3F_FFF).contains(&delta),
                             "depth overflow trampoline displacement {delta} words exceeds ±1 MiB"
                         );
-                        self.buf.patch(p.site, a64::b_cond(cond::HI, delta));
+                        self.buf.patch(p.site, a64::cbnz32(16, delta));
                         p.site = tramp;
                         p.trampolined = true;
                         self.depth_overflow_untrampolined -= 1;
@@ -3199,21 +3246,22 @@ impl FnEmitter<'_> {
                     }
                 }
             }
-            for be in self.budget_exits.iter_mut() {
-                if !be.trampolined {
-                    if self.buf.pos().saturating_sub(be.patch_word) >= cutoff {
+            for &mut (ref mut site, ref mut trampolined) in self.epilogue_cbnz_patches.iter_mut() {
+                if !*trampolined {
+                    if self.buf.pos().saturating_sub(*site) >= cutoff {
                         let tramp = self.buf.emit(a64::nop());
-                        let delta = tramp as i32 - be.patch_word as i32;
+                        let delta = tramp as i32 - *site as i32;
                         assert!(
                             (-0x3F_FFF..=0x3F_FFF).contains(&delta),
-                            "budget exit trampoline displacement {delta} words exceeds ±1 MiB"
+                            "unwind check trampoline displacement {delta} words exceeds ±1 MiB"
                         );
-                        self.buf.patch(be.patch_word, a64::b_cond(cond::LT, delta));
-                        be.patch_word = tramp;
-                        be.trampolined = true;
-                        self.budget_exits_untrampolined -= 1;
-                    } else if next_oldest.is_none_or(|o| be.patch_word < o) {
-                        next_oldest = Some(be.patch_word);
+                        self.buf.patch(*site, a64::cbnz32(28, delta));
+                        self.epilogue_patches.push(tramp);
+                        *site = tramp;
+                        *trampolined = true;
+                        self.epilogue_cbnz_untrampolined -= 1;
+                    } else if next_oldest.is_none_or(|o| *site < o) {
+                        next_oldest = Some(*site);
                     }
                 }
             }
@@ -3277,11 +3325,10 @@ impl FnEmitter<'_> {
         }
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbz_patch,
-            branch_kind: ColdBranchKind::Cbz64(17),
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch: None,
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::Read8 { dst, signed },
         });
     }
@@ -3310,11 +3357,10 @@ impl FnEmitter<'_> {
         }
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbz_patch,
-            branch_kind: ColdBranchKind::Cbz64(17),
-            tbnz_patch: Some((tbnz_patch, 26)),
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
+            tbnz_patch: Some((tbnz_patch, 26, 12)),
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::Read16 { dst, signed },
         });
     }
@@ -3335,11 +3381,10 @@ impl FnEmitter<'_> {
         self.buf.emit(a64::ldr32_reg_uxtw(dst, 17, 25));
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbz_patch,
-            branch_kind: ColdBranchKind::Cbz64(17),
-            tbnz_patch: Some((tbnz_patch, 26)),
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
+            tbnz_patch: Some((tbnz_patch, 26, 12)),
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::Read32Gpr { dst },
         });
     }
@@ -3360,11 +3405,10 @@ impl FnEmitter<'_> {
         self.buf.emit(a64::ldr_s_reg_uxtw(sd, 17, 25));
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbz_patch,
-            branch_kind: ColdBranchKind::Cbz64(17),
-            tbnz_patch: Some((tbnz_patch, 26)),
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
+            tbnz_patch: Some((tbnz_patch, 26, 12)),
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::Read32Vfp { sd },
         });
     }
@@ -3384,11 +3428,10 @@ impl FnEmitter<'_> {
         self.buf.emit(a64::strb_reg_uxtw(val_reg, 17, 25));
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbz_patch,
-            branch_kind: ColdBranchKind::Cbz64(17),
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch: None,
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::Write8 { val_reg },
         });
     }
@@ -3409,11 +3452,10 @@ impl FnEmitter<'_> {
         self.buf.emit(a64::strh_reg_uxtw(val_reg, 17, 25));
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbz_patch,
-            branch_kind: ColdBranchKind::Cbz64(17),
-            tbnz_patch: Some((tbnz_patch, 17)),
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
+            tbnz_patch: Some((tbnz_patch, 17, 12)),
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::Write16 { val_reg },
         });
     }
@@ -3434,11 +3476,10 @@ impl FnEmitter<'_> {
         self.buf.emit(a64::str32_reg_uxtw(val_reg, 17, 25));
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbz_patch,
-            branch_kind: ColdBranchKind::Cbz64(17),
-            tbnz_patch: Some((tbnz_patch, 17)),
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
+            tbnz_patch: Some((tbnz_patch, 17, 12)),
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::Write32Gpr { val_reg },
         });
     }
@@ -3458,11 +3499,10 @@ impl FnEmitter<'_> {
         self.buf.emit(a64::str_s_reg_uxtw(sn, 17, 25));
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbz_patch,
-            branch_kind: ColdBranchKind::Cbz64(17),
-            tbnz_patch: Some((tbnz_patch, 17)),
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
+            tbnz_patch: Some((tbnz_patch, 17, 12)),
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::Write32Vfp { sn },
         });
     }
@@ -3490,7 +3530,8 @@ impl FnEmitter<'_> {
     }
 
     fn emit_call(&mut self, link: u32, target: u32, callee_thumb: bool) -> bool {
-        self.clobber_hw_flags();
+        self.restore_vmla_scratch();
+        self.ensure_hw_flags();
         let caller_thumb = (link & 1) != 0;
         let t_key = target | (callee_thumb as u32);
         let is_direct = self.known_targets.contains(t_key);
@@ -3512,9 +3553,8 @@ impl FnEmitter<'_> {
         }
         // A6: Skip depth increment/limit-check/decrement on direct calls to pure leaf functions.
         if !is_leaf {
-            // Depth check: `if (++depth > 2048)` — exact match to `++ctx->depth > RECOMP_DEPTH_LIMIT`.
-            self.buf.emit(a64::add32_imm(24, 24, 1, false));
-            self.buf.emit(a64::cmp32_imm(24, RECOMP_DEPTH_LIMIT));
+            // Depth check without clobbering NZCV: `depth >= 2048` iff `depth >> 11 != 0`.
+            self.buf.emit(a64::lsr32_imm(16, 24, 11));
             let p_depth = self.buf.emit(a64::nop());
             self.record_far_cond(p_depth);
             self.depth_overflow_untrampolined += 1;
@@ -3523,6 +3563,7 @@ impl FnEmitter<'_> {
                 target,
                 trampolined: false,
             });
+            self.buf.emit(a64::add32_imm(24, 24, 1, false));
         }
 
         if is_direct {
@@ -3531,7 +3572,7 @@ impl FnEmitter<'_> {
         } else {
             self.stub_call(StubId::IndirectCall);
         }
-        self.flags_live = false;
+        self.hw_nzcv_valid = true;
 
         if !is_leaf {
             self.buf.emit(a64::sub32_imm(24, 24, 1, false));
@@ -3549,7 +3590,8 @@ impl FnEmitter<'_> {
     }
 
     fn emit_jump(&mut self, target: u32, target_thumb: bool) -> bool {
-        self.flush_hw_flags();
+        self.restore_vmla_scratch();
+        self.ensure_hw_flags();
         let same_mode = (target_thumb && self.mode == Mode::Thumb) || (!target_thumb && self.mode == Mode::Arm);
         if same_mode && self.has_label(target) {
             let p = self.buf.emit(a64::nop());
@@ -3577,7 +3619,8 @@ impl FnEmitter<'_> {
 
     /// `RETURN_TO(val_reg)`: updates `ctx.thumb = val & 1`, `w15 = val & (thumb ? ~1 : ~3)`, returns.
     fn emit_return_to_reg(&mut self, val_reg: u8) -> bool {
-        self.flush_hw_flags();
+        self.restore_vmla_scratch();
+        self.ensure_hw_flags();
         if !self.options.verify_return_pc {
             self.buf.emit(a64::ldp64_post(29, 30, SP, 16));
             self.buf.emit(a64::ret());
@@ -3610,7 +3653,8 @@ impl FnEmitter<'_> {
 
     /// `JUMP_TO(val_reg)`: interworking jump through a register (`BX Rm`, `LDR PC, ...`).
     fn emit_jump_to_reg(&mut self, val_reg: u8) -> bool {
-        self.flush_hw_flags();
+        self.restore_vmla_scratch();
+        self.ensure_hw_flags();
         if val_reg != 16 {
             self.buf.emit(a64::mov32(16, val_reg));
         }
@@ -3624,7 +3668,8 @@ impl FnEmitter<'_> {
     }
 
     fn emit_svc(&mut self, next_pc: u32, imm: u32) -> bool {
-        self.flush_hw_flags();
+        self.restore_vmla_scratch();
+        self.ensure_hw_flags();
         self.buf.mov_imm32(15, next_pc);
         self.buf.mov_imm32(16, imm);
         self.buf.emit(a64::str32_uoff(16, 19, offsets::CTX_SVC));
@@ -3634,22 +3679,21 @@ impl FnEmitter<'_> {
     }
 
     fn emit_interpret(&mut self, addr: u32, op: u32) -> bool {
-        self.flush_hw_flags();
+        self.restore_vmla_scratch();
+        self.ensure_hw_flags();
         self.interpreted_addrs.push(addr);
         self.buf.mov_imm32(16, addr);
         self.buf.mov_imm32(26, op);
         self.stub_call_raw(StubId::Interpret);
-        self.flags_live = true; // `sync_in` executes `msr nzcv, x23`!
-        self.flags_dirty = false;
+        self.hw_nzcv_valid = true; // `sync_in` executes `msr nzcv, x23`!
         self.emit_check_unwind();
         true
     }
 
     /// Updates only `N` and `Z` in `w23` from hardware `NZCV` (preserving `C` and `V`),
     /// or also updates `C` from `carry_reg` (`0` or `1`) when `Some(carry_reg)`.
-    /// Callers MUST call `flush_hw_flags()` BEFORE emitting the `ands`/`bics` that sets N/Z!
+    /// Callers MUST call `save_hw_flags_to_w23()` BEFORE emitting the `ands`/`bics` that sets N/Z!
     fn update_logical_flags(&mut self, carry_reg: Option<u8>) {
-        debug_assert!(!self.flags_dirty, "must flush_hw_flags() before logical flag update");
         self.buf.emit(a64::mrs_nzcv(16)); // x16[31:30] = N, Z; [29:28] = 0
         match carry_reg {
             None => {
@@ -3662,15 +3706,16 @@ impl FnEmitter<'_> {
                 self.buf.emit(a64::orr32_reg(23, 23, c_reg, Shift::Lsl, 29));
             }
         }
-        self.flags_live = false;
+        self.hw_nzcv_valid = false;
     }
 
     /// Checks if signed 64-bit value in `x_val` overflows `i32`, setting `ctx.q = 1` if so.
-    /// Clobbers `w17` and hardware `NZCV`.
+    /// Zero `NZCV` clobber; clobbers `x17`.
     fn emit_accumulate_q(&mut self, rd: u8, x_val: u8) {
-        self.clobber_hw_flags();
-        self.buf.emit(a64::cmp64_sxtw(x_val, x_val));
-        self.buf.emit(a64::b_cond(cond::EQ, 3));
+        debug_assert_ne!(x_val, 17);
+        self.buf.emit(a64::sxtw64(17, x_val));
+        self.buf.emit(a64::eor64_reg(17, 17, x_val, Shift::Lsl, 0));
+        self.buf.emit(a64::cbz64(17, 3));
         self.buf.mov_imm32(17, 1);
         self.buf.emit(a64::strb_uoff(17, 19, offsets::CTX_Q));
         if rd != x_val {
@@ -3681,7 +3726,8 @@ impl FnEmitter<'_> {
     /// Saturates signed 64-bit value in `x_val` to `[-(1<<(bits-1)), (1<<(bits-1))-1]` (or
     /// unsigned `[0, (1<<bits)-1]`), setting `ctx.q = 1` on clamp, and writes `rd`.
     fn emit_saturate(&mut self, rd: u8, x_val: u8, bits: u32, unsigned: bool) {
-        self.clobber_hw_flags();
+        self.save_hw_flags_to_w23();
+        self.hw_nzcv_valid = false;
         let (min_v, max_v): (i64, i64) = if unsigned {
             let max = if bits >= 32 { 0xFFFF_FFFF } else { (1i64 << bits) - 1 };
             (0, max)
@@ -3735,28 +3781,26 @@ impl FnEmitter<'_> {
             let off = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
             let target = a.wrapping_add(8).wrapping_add(off << 2);
             if self.mode == Mode::Arm && self.has_label(target) {
-                self.flush_hw_flags();
+                self.restore_vmla_scratch();
                 self.ensure_hw_flags();
                 let p = self.buf.emit(a64::nop());
                 self.local_patches.push(LocalPatch { at_word: p, target_label: target, cond: Some(condition) });
                 return true;
             }
         }
+        self.restore_vmla_scratch();
         self.ensure_hw_flags();
-        let dirty_before = self.flags_dirty;
         let skip_patch = self.buf.emit(a64::nop());
+        self.in_cond_arm = true;
         let body_continues = self.arm_body(a, op);
+        self.in_cond_arm = false;
         if !body_continues {
-            debug_assert!(!self.flags_dirty);
-            // Taken path exited/jumped (and already flushed); only skipped path reaches `end`.
-            self.flags_live = true;
-            self.flags_dirty = dirty_before;
-        } else if dirty_before {
-            // Skipped path reaches `end` with `hw_nzcv == guest_NZCV` and stale `w23`.
-            // Ensure taken path also reaches `end` with `hw_nzcv == guest_NZCV`.
+            debug_assert!(self.hw_nzcv_valid);
+            // Taken path exited/jumped with authoritative hw NZCV; skipped path also had valid hw NZCV.
+            self.hw_nzcv_valid = true;
+        } else {
+            // Both skipped and taken paths must arrive at `end` with authoritative hw NZCV.
             self.ensure_hw_flags();
-            self.flags_live = true;
-            self.flags_dirty = true;
         }
         let end = self.buf.pos();
         let delta = end as i32 - skip_patch as i32;
@@ -3765,6 +3809,7 @@ impl FnEmitter<'_> {
     }
 
     fn arm_unconditional(&mut self, a: u32, op: u32) -> bool {
+        self.restore_vmla_scratch();
         if op & 0xFE00_0000 == 0xFA00_0000 {
             let s24 = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
             let offset = (s24 << 2) | (((op >> 24) & 1) << 1);
@@ -3782,20 +3827,40 @@ impl FnEmitter<'_> {
 
     fn arm_body(&mut self, a: u32, op: u32) -> bool {
         match (op >> 25) & 7 {
-            0b000 => self.arm_register_space(a, op),
+            0b000 => {
+                self.restore_vmla_scratch();
+                self.arm_register_space(a, op)
+            }
             0b001 if (op >> 23) & 3 == 0b10 && (op & (1 << 20)) == 0 => {
+                self.restore_vmla_scratch();
                 if (op & (1 << 21)) != 0 && ((op >> 16) & 0xF) == 0 {
                     true // NOP / yield / hints
                 } else {
                     self.arm_status_register(a, op)
                 }
             }
-            0b001 => self.arm_data_processing(a, op),
-            0b010 => self.arm_single_transfer(a, op),
-            0b011 if (op & 0x10) != 0 => self.arm_media(a, op),
-            0b011 => self.arm_single_transfer(a, op),
-            0b100 => self.arm_block_transfer(a, op),
+            0b001 => {
+                self.restore_vmla_scratch();
+                self.arm_data_processing(a, op)
+            }
+            0b010 => {
+                self.restore_vmla_scratch();
+                self.arm_single_transfer(a, op)
+            }
+            0b011 if (op & 0x10) != 0 => {
+                self.restore_vmla_scratch();
+                self.arm_media(a, op)
+            }
+            0b011 => {
+                self.restore_vmla_scratch();
+                self.arm_single_transfer(a, op)
+            }
+            0b100 => {
+                self.restore_vmla_scratch();
+                self.arm_block_transfer(a, op)
+            }
             0b101 => {
+                self.restore_vmla_scratch();
                 let s24 = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
                 let target = a.wrapping_add(8).wrapping_add(s24 << 2);
                 if (op & (1 << 24)) != 0 {
@@ -3810,6 +3875,7 @@ impl FnEmitter<'_> {
                 self.vfp_register_transfer(a, op)
             }
             0b111 if (op & 0x10) != 0 => {
+                self.restore_vmla_scratch();
                 let rd = (op >> 12) & 0xF;
                 let data_cache = (op & 0x0FFF_0F10) == 0x0E07_0F10 && !matches!(op & 0xF, 5 | 7 | 13);
                 if (op & 0x0FFF_0FFF) == 0x0E1D_0F70 && rd != 15 {
@@ -3874,7 +3940,7 @@ impl FnEmitter<'_> {
             if rd == 15 {
                 return self.emit_interpret(a, op);
             }
-            self.flush_hw_flags();
+            self.save_hw_flags_to_w23();
             let d = rd as u8;
             self.buf.mov_imm32(16, 0x1F);
             self.buf.emit(a64::orr32_reg(16, 16, 23, Shift::Lsl, 0));
@@ -3900,8 +3966,7 @@ impl FnEmitter<'_> {
             self.buf.emit(a64::and32_imm(23, val, 0xF000_0000).unwrap());
             self.buf.emit(a64::ubfx32(17, val, 27, 1));
             self.buf.emit(a64::strb_uoff(17, 19, offsets::CTX_Q));
-            self.flags_dirty = false;
-            self.flags_live = false;
+            self.hw_nzcv_valid = false;
         }
         if (mask & 0b0100) != 0 {
             self.buf.emit(a64::ubfx32(17, val, 16, 4));
@@ -3944,7 +4009,7 @@ impl FnEmitter<'_> {
                 2 => StubId::ShiftAsrC,
                 _ => StubId::ShiftRorC,
             };
-            self.clobber_hw_flags();
+            self.ensure_hw_flags();
             self.stub_call_raw(stub);
             return (16, if need_carry { Some(25) } else { None });
         }
@@ -3990,7 +4055,7 @@ impl FnEmitter<'_> {
             }
             (_, 0) => {
                 // RRX: `(old_c << 31) | (m >> 1)`, carry_out = `m & 1`
-                self.flush_hw_flags();
+                self.save_hw_flags_to_w23();
                 if need_carry {
                     self.buf.emit(a64::and32_imm(25, m, 1).unwrap());
                 }
@@ -4009,6 +4074,17 @@ impl FnEmitter<'_> {
         }
     }
 
+    #[inline]
+    fn encode_addsub_imm12(val: u32) -> Option<(u16, bool)> {
+        if val <= 0xFFF {
+            Some((val as u16, false))
+        } else if (val & 0xFF00_0FFF) == 0 {
+            Some(((val >> 12) as u16, true))
+        } else {
+            None
+        }
+    }
+
     fn arm_data_processing(&mut self, a: u32, op: u32) -> bool {
         let opcode = (op >> 21) & 0xF;
         let set_flags = (op & (1 << 20)) != 0;
@@ -4020,107 +4096,224 @@ impl FnEmitter<'_> {
         }
         let register_shift = (op & (1 << 25)) == 0 && (op & (1 << 4)) != 0;
         let logical = matches!(opcode, 0 | 1 | 8 | 9 | 12..=15);
-
-        let (b_reg, sc_reg) = self.arm_shifter(a, op, set_flags && logical);
-        let a_reg = if !matches!(opcode, 13 | 15) {
-            self.get_reg(rn, if register_shift { a.wrapping_add(12) } else { a.wrapping_add(8) }, 26)
-        } else {
-            ZR
-        };
         let out_reg: u8 = if compare { ZR } else if rd == 15 { 27 } else { rd as u8 };
 
-        if !set_flags {
-            match opcode {
-                0 => { self.buf.emit(a64::and32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
-                1 => { self.buf.emit(a64::eor32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
-                2 => { self.buf.emit(a64::sub32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
-                3 => { self.buf.emit(a64::sub32_reg(out_reg, b_reg, a_reg, Shift::Lsl, 0)); }
-                4 => { self.buf.emit(a64::add32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
-                5 => {
-                    self.ensure_hw_flags();
-                    self.buf.emit(a64::adc32(out_reg, a_reg, b_reg));
-                }
-                6 => {
-                    self.ensure_hw_flags();
-                    self.buf.emit(a64::sbc32(out_reg, a_reg, b_reg));
-                }
-                7 => {
-                    self.ensure_hw_flags();
-                    self.buf.emit(a64::sbc32(out_reg, b_reg, a_reg));
-                }
-                12 => { self.buf.emit(a64::orr32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
-                13 => {
-                    if out_reg != b_reg {
-                        self.buf.emit(a64::mov32(out_reg, b_reg));
+        let mut handled = false;
+        if (op & (1 << 25)) != 0 {
+            let rotate = ((op >> 8) & 0xF) * 2;
+            let value = (op & 0xFF).rotate_right(rotate);
+            if matches!(opcode, 2 | 4 | 10 | 11) {
+                if let Some((imm12, sh12)) = Self::encode_addsub_imm12(value) {
+                    let a_reg = self.get_reg(rn, a.wrapping_add(8), 26);
+                    match (opcode, set_flags) {
+                        (2, false) => { self.buf.emit(a64::sub32_imm(out_reg, a_reg, imm12, sh12)); }
+                        (2, true) | (10, _) => {
+                            self.buf.emit(a64::subs32_imm(out_reg, a_reg, imm12, sh12));
+                            self.hw_nzcv_valid = true;
+                        }
+                        (4, false) => { self.buf.emit(a64::add32_imm(out_reg, a_reg, imm12, sh12)); }
+                        _ => {
+                            self.buf.emit(a64::adds32_imm(out_reg, a_reg, imm12, sh12));
+                            self.hw_nzcv_valid = true;
+                        }
                     }
+                    handled = true;
                 }
-                14 => { self.buf.emit(a64::bic32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
-                _ => { self.buf.emit(a64::mvn32(out_reg, b_reg)); }
+            } else if !set_flags {
+                match opcode {
+                    13 => {
+                        self.buf.mov_imm32(out_reg, value);
+                        handled = true;
+                    }
+                    15 => {
+                        self.buf.mov_imm32(out_reg, !value);
+                        handled = true;
+                    }
+                    0 => {
+                        let a_reg = self.get_reg(rn, a.wrapping_add(8), 26);
+                        if let Some(insn) = a64::and32_imm(out_reg, a_reg, value) {
+                            self.buf.emit(insn);
+                            handled = true;
+                        }
+                    }
+                    1 => {
+                        let a_reg = self.get_reg(rn, a.wrapping_add(8), 26);
+                        if let Some(insn) = a64::eor32_imm(out_reg, a_reg, value) {
+                            self.buf.emit(insn);
+                            handled = true;
+                        }
+                    }
+                    12 => {
+                        let a_reg = self.get_reg(rn, a.wrapping_add(8), 26);
+                        if let Some(insn) = a64::orr32_imm(out_reg, a_reg, value) {
+                            self.buf.emit(insn);
+                            handled = true;
+                        }
+                    }
+                    14 => {
+                        let a_reg = self.get_reg(rn, a.wrapping_add(8), 26);
+                        if let Some(insn) = a64::and32_imm(out_reg, a_reg, !value) {
+                            self.buf.emit(insn);
+                            handled = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if rotate == 0 && matches!(opcode, 0 | 8) {
+                let a_reg = self.get_reg(rn, a.wrapping_add(8), 26);
+                if let Some(insn) = a64::ands32_imm(out_reg, a_reg, value) {
+                    self.save_hw_flags_to_w23();
+                    self.buf.emit(insn);
+                    self.update_logical_flags(None);
+                    handled = true;
+                }
             }
-        } else {
-            if logical {
-                self.flush_hw_flags();
+        } else if !register_shift {
+            let amount = ((op >> 7) & 0x1F) as u8;
+            let kind = (op >> 5) & 3;
+            if amount > 0 && !(set_flags && logical) {
+                let shift = match kind {
+                    0 => Shift::Lsl,
+                    1 => Shift::Lsr,
+                    2 => Shift::Asr,
+                    _ => Shift::Ror,
+                };
+                if !set_flags && matches!(opcode, 0 | 1 | 12 | 14 | 15) {
+                    let m_reg = self.get_reg(op & 0xF, a.wrapping_add(8), 16);
+                    let a_reg = if opcode != 15 {
+                        self.get_reg(rn, a.wrapping_add(8), 26)
+                    } else {
+                        ZR
+                    };
+                    match opcode {
+                        0 => { self.buf.emit(a64::and32_reg(out_reg, a_reg, m_reg, shift, amount)); }
+                        1 => { self.buf.emit(a64::eor32_reg(out_reg, a_reg, m_reg, shift, amount)); }
+                        12 => { self.buf.emit(a64::orr32_reg(out_reg, a_reg, m_reg, shift, amount)); }
+                        14 => { self.buf.emit(a64::bic32_reg(out_reg, a_reg, m_reg, shift, amount)); }
+                        _ => { self.buf.emit(a64::orn32_reg(out_reg, ZR, m_reg, shift, amount)); }
+                    }
+                    handled = true;
+                } else if kind != 3 && matches!(opcode, 2 | 4 | 10 | 11) {
+                    let m_reg = self.get_reg(op & 0xF, a.wrapping_add(8), 16);
+                    let a_reg = self.get_reg(rn, a.wrapping_add(8), 26);
+                    match (opcode, set_flags) {
+                        (2, false) => { self.buf.emit(a64::sub32_reg(out_reg, a_reg, m_reg, shift, amount)); }
+                        (2, true) | (10, _) => {
+                            self.buf.emit(a64::subs32_reg(out_reg, a_reg, m_reg, shift, amount));
+                            self.hw_nzcv_valid = true;
+                        }
+                        (4, false) => { self.buf.emit(a64::add32_reg(out_reg, a_reg, m_reg, shift, amount)); }
+                        _ => {
+                            self.buf.emit(a64::adds32_reg(out_reg, a_reg, m_reg, shift, amount));
+                            self.hw_nzcv_valid = true;
+                        }
+                    }
+                    handled = true;
+                }
             }
-            match opcode {
-                0 | 8 => {
-                    self.buf.emit(a64::ands32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
-                    self.update_logical_flags(sc_reg);
-                }
-                1 | 9 => {
-                    self.buf.emit(a64::eor32_reg(17, a_reg, b_reg, Shift::Lsl, 0));
-                    if !compare {
-                        self.buf.emit(a64::mov32(out_reg, 17));
+        }
+
+        if !handled {
+            let (b_reg, sc_reg) = self.arm_shifter(a, op, set_flags && logical);
+            let a_reg = if !matches!(opcode, 13 | 15) {
+                self.get_reg(rn, if register_shift { a.wrapping_add(12) } else { a.wrapping_add(8) }, 26)
+            } else {
+                ZR
+            };
+
+            if !set_flags {
+                match opcode {
+                    0 => { self.buf.emit(a64::and32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
+                    1 => { self.buf.emit(a64::eor32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
+                    2 => { self.buf.emit(a64::sub32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
+                    3 => { self.buf.emit(a64::sub32_reg(out_reg, b_reg, a_reg, Shift::Lsl, 0)); }
+                    4 => { self.buf.emit(a64::add32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
+                    5 => {
+                        self.ensure_hw_flags();
+                        self.buf.emit(a64::adc32(out_reg, a_reg, b_reg));
                     }
-                    self.buf.emit(a64::ands32_reg(ZR, 17, 17, Shift::Lsl, 0));
-                    self.update_logical_flags(sc_reg);
-                }
-                2 | 10 => {
-                    self.buf.emit(a64::subs32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
-                    self.mark_hw_flags_dirty();
-                }
-                3 => {
-                    self.buf.emit(a64::subs32_reg(out_reg, b_reg, a_reg, Shift::Lsl, 0));
-                    self.mark_hw_flags_dirty();
-                }
-                4 | 11 => {
-                    self.buf.emit(a64::adds32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
-                    self.mark_hw_flags_dirty();
-                }
-                5 => {
-                    self.ensure_hw_flags();
-                    self.buf.emit(a64::adcs32(out_reg, a_reg, b_reg));
-                    self.mark_hw_flags_dirty();
-                }
-                6 => {
-                    self.ensure_hw_flags();
-                    self.buf.emit(a64::sbcs32(out_reg, a_reg, b_reg));
-                    self.mark_hw_flags_dirty();
-                }
-                7 => {
-                    self.ensure_hw_flags();
-                    self.buf.emit(a64::sbcs32(out_reg, b_reg, a_reg));
-                    self.mark_hw_flags_dirty();
-                }
-                12 => {
-                    self.buf.emit(a64::orr32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
-                    self.buf.emit(a64::ands32_reg(ZR, out_reg, out_reg, Shift::Lsl, 0));
-                    self.update_logical_flags(sc_reg);
-                }
-                13 => {
-                    if out_reg != b_reg {
-                        self.buf.emit(a64::mov32(out_reg, b_reg));
+                    6 => {
+                        self.ensure_hw_flags();
+                        self.buf.emit(a64::sbc32(out_reg, a_reg, b_reg));
                     }
-                    self.buf.emit(a64::ands32_reg(ZR, out_reg, out_reg, Shift::Lsl, 0));
-                    self.update_logical_flags(sc_reg);
+                    7 => {
+                        self.ensure_hw_flags();
+                        self.buf.emit(a64::sbc32(out_reg, b_reg, a_reg));
+                    }
+                    12 => { self.buf.emit(a64::orr32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
+                    13 => {
+                        if out_reg != b_reg {
+                            self.buf.emit(a64::mov32(out_reg, b_reg));
+                        }
+                    }
+                    14 => { self.buf.emit(a64::bic32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0)); }
+                    _ => { self.buf.emit(a64::mvn32(out_reg, b_reg)); }
                 }
-                14 => {
-                    self.buf.emit(a64::bics32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
-                    self.update_logical_flags(sc_reg);
+            } else {
+                if logical {
+                    self.save_hw_flags_to_w23();
                 }
-                _ => {
-                    self.buf.emit(a64::mvn32(out_reg, b_reg));
-                    self.buf.emit(a64::ands32_reg(ZR, out_reg, out_reg, Shift::Lsl, 0));
-                    self.update_logical_flags(sc_reg);
+                match opcode {
+                    0 | 8 => {
+                        self.buf.emit(a64::ands32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
+                        self.update_logical_flags(sc_reg);
+                    }
+                    1 | 9 => {
+                        self.buf.emit(a64::eor32_reg(17, a_reg, b_reg, Shift::Lsl, 0));
+                        if !compare {
+                            self.buf.emit(a64::mov32(out_reg, 17));
+                        }
+                        self.buf.emit(a64::ands32_reg(ZR, 17, 17, Shift::Lsl, 0));
+                        self.update_logical_flags(sc_reg);
+                    }
+                    2 | 10 => {
+                        self.buf.emit(a64::subs32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
+                        self.hw_nzcv_valid = true;
+                    }
+                    3 => {
+                        self.buf.emit(a64::subs32_reg(out_reg, b_reg, a_reg, Shift::Lsl, 0));
+                        self.hw_nzcv_valid = true;
+                    }
+                    4 | 11 => {
+                        self.buf.emit(a64::adds32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
+                        self.hw_nzcv_valid = true;
+                    }
+                    5 => {
+                        self.ensure_hw_flags();
+                        self.buf.emit(a64::adcs32(out_reg, a_reg, b_reg));
+                        self.hw_nzcv_valid = true;
+                    }
+                    6 => {
+                        self.ensure_hw_flags();
+                        self.buf.emit(a64::sbcs32(out_reg, a_reg, b_reg));
+                        self.hw_nzcv_valid = true;
+                    }
+                    7 => {
+                        self.ensure_hw_flags();
+                        self.buf.emit(a64::sbcs32(out_reg, b_reg, a_reg));
+                        self.hw_nzcv_valid = true;
+                    }
+                    12 => {
+                        self.buf.emit(a64::orr32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
+                        self.buf.emit(a64::ands32_reg(ZR, out_reg, out_reg, Shift::Lsl, 0));
+                        self.update_logical_flags(sc_reg);
+                    }
+                    13 => {
+                        if out_reg != b_reg {
+                            self.buf.emit(a64::mov32(out_reg, b_reg));
+                        }
+                        self.buf.emit(a64::ands32_reg(ZR, out_reg, out_reg, Shift::Lsl, 0));
+                        self.update_logical_flags(sc_reg);
+                    }
+                    14 => {
+                        self.buf.emit(a64::bics32_reg(out_reg, a_reg, b_reg, Shift::Lsl, 0));
+                        self.update_logical_flags(sc_reg);
+                    }
+                    _ => {
+                        self.buf.emit(a64::mvn32(out_reg, b_reg));
+                        self.buf.emit(a64::ands32_reg(ZR, out_reg, out_reg, Shift::Lsl, 0));
+                        self.update_logical_flags(sc_reg);
+                    }
                 }
             }
         }
@@ -4130,7 +4323,7 @@ impl FnEmitter<'_> {
         } else if opcode == 13 && (op & 0x0200_0FFF) == 14 {
             // `mov pc, lr` returns without mode switch:
             if !self.options.verify_return_pc {
-                self.flush_hw_flags();
+                self.ensure_hw_flags();
                 self.buf.emit(a64::ldp64_post(29, 30, SP, 16));
                 self.buf.emit(a64::ret());
             } else {
@@ -4197,6 +4390,88 @@ impl FnEmitter<'_> {
             }
         }
 
+        // Direct unmasked Fastmem fast paths using `rn` as the index register directly.
+        if matches!(self.options.memory_mode, MemoryMode::Fastmem { mask: None })
+            && (op & (1 << 25)) == 0
+            && rn != 15
+        {
+            let imm = op & 0xFFF;
+            let delta = if up { imm } else { imm.wrapping_neg() };
+            let r = rn as u8;
+            if !pre {
+                // Post-indexed: access [x20, wR, uxtw], then writeback R += delta.
+                if load {
+                    let dst = if rd == 15 { 16 } else { rd as u8 };
+                    if byte {
+                        self.buf.emit(a64::ldrb_reg_uxtw(dst, 20, r));
+                    } else {
+                        self.buf.emit(a64::ldr32_reg_uxtw(dst, 20, r));
+                    }
+                    if rn != rd {
+                        self.buf.add_const32(r, r, delta, 17);
+                    }
+                    if rd == 15 {
+                        let pop = rn == 13 && up && imm == 4;
+                        return if pop {
+                            self.emit_return_to_reg(16)
+                        } else {
+                            self.emit_jump_to_reg(16)
+                        };
+                    }
+                } else {
+                    let val_reg = self.get_reg(rd, a.wrapping_add(12), 26);
+                    if byte {
+                        self.buf.emit(a64::strb_reg_uxtw(val_reg, 20, r));
+                    } else {
+                        self.buf.emit(a64::str32_reg_uxtw(val_reg, 20, r));
+                    }
+                    self.buf.add_const32(r, r, delta, 17);
+                }
+                return true;
+            } else if !writeback && imm == 0 {
+                if load {
+                    let dst = if rd == 15 { 16 } else { rd as u8 };
+                    if byte {
+                        self.buf.emit(a64::ldrb_reg_uxtw(dst, 20, r));
+                    } else {
+                        self.buf.emit(a64::ldr32_reg_uxtw(dst, 20, r));
+                    }
+                    if rd == 15 {
+                        return self.emit_jump_to_reg(16);
+                    }
+                } else {
+                    let val_reg = self.get_reg(rd, a.wrapping_add(12), 26);
+                    if byte {
+                        self.buf.emit(a64::strb_reg_uxtw(val_reg, 20, r));
+                    } else {
+                        self.buf.emit(a64::str32_reg_uxtw(val_reg, 20, r));
+                    }
+                }
+                return true;
+            } else if writeback && rd != rn {
+                self.buf.add_const32(r, r, delta, 17);
+                if load {
+                    let dst = if rd == 15 { 16 } else { rd as u8 };
+                    if byte {
+                        self.buf.emit(a64::ldrb_reg_uxtw(dst, 20, r));
+                    } else {
+                        self.buf.emit(a64::ldr32_reg_uxtw(dst, 20, r));
+                    }
+                    if rd == 15 {
+                        return self.emit_jump_to_reg(16);
+                    }
+                } else {
+                    let val_reg = self.get_reg(rd, a.wrapping_add(12), 26);
+                    if byte {
+                        self.buf.emit(a64::strb_reg_uxtw(val_reg, 20, r));
+                    } else {
+                        self.buf.emit(a64::str32_reg_uxtw(val_reg, 20, r));
+                    }
+                }
+                return true;
+            }
+        }
+
         // Compute `base` and `oa` (`w27 = oa` if writeback, `w16 = effective address`):
         let base_reg = self.get_reg(rn, a.wrapping_add(8), 25);
         if (op & (1 << 25)) != 0 {
@@ -4210,7 +4485,7 @@ impl FnEmitter<'_> {
                 (2, 0) => { self.buf.emit(a64::asr32_imm(17, m, 31)); }
                 (2, n) => { self.buf.emit(a64::asr32_imm(17, m, n)); }
                 (_, 0) => {
-                    self.flush_hw_flags();
+                    self.save_hw_flags_to_w23();
                     self.buf.emit(a64::lsr32_imm(17, m, 1));
                     self.buf.emit(a64::ubfx32(26, 23, 29, 1));
                     self.buf.emit(a64::orr32_reg(17, 17, 26, Shift::Lsl, 31));
@@ -4508,11 +4783,10 @@ impl FnEmitter<'_> {
         self.emit_words_span_body(load, start, len);
         let resume_word = self.buf.pos();
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbz_patch,
-            branch_kind: ColdBranchKind::Cbz64(17),
-            tbnz_patch: Some((tbnz_patch, 17)),
+            branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
+            tbnz_patch: Some((tbnz_patch, 17, 12)),
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::WordsSpan { load, start: start as u32, len: len as u32 },
         });
     }
@@ -4535,6 +4809,54 @@ impl FnEmitter<'_> {
             (false, true) => span.wrapping_neg(),
         };
         let fin_delta: u32 = if up { span } else { span.wrapping_neg() };
+
+        // Clean unmasked Fastmem PUSH/POP/LDMIA/STMDB without copying through `w27`.
+        if matches!(self.options.memory_mode, MemoryMode::Fastmem { mask: None })
+            && (list & (1 << rn)) == 0
+        {
+            if load && p_delta == 0 {
+                let start = self.cold_span_words.len();
+                self.buf.emit(a64::add64_uxtw(17, 20, rn as u8, 0));
+                if writeback {
+                    self.buf.add_const32(rn as u8, rn as u8, fin_delta, 16);
+                }
+                for r in 0..16u32 {
+                    if (list & (1 << r)) != 0 {
+                        self.cold_span_words.push(SpanWord::Gpr(r as u8));
+                    }
+                }
+                let len = self.cold_span_words.len() - start;
+                self.emit_words_span_body(true, start, len);
+                self.cold_span_words.truncate(start);
+                if (list & (1 << 15)) != 0 {
+                    return if rn == 13 {
+                        self.emit_return_to_reg(15)
+                    } else {
+                        self.emit_jump_to_reg(15)
+                    };
+                }
+                return true;
+            }
+            if !load && writeback && p_delta == fin_delta {
+                let start = self.cold_span_words.len();
+                self.buf.add_const32(rn as u8, rn as u8, fin_delta, 16);
+                self.buf.emit(a64::add64_uxtw(17, 20, rn as u8, 0));
+                for r in 0..16u32 {
+                    if (list & (1 << r)) != 0 {
+                        let word = if r == 15 {
+                            SpanWord::Const(a.wrapping_add(12))
+                        } else {
+                            SpanWord::Gpr(r as u8)
+                        };
+                        self.cold_span_words.push(word);
+                    }
+                }
+                let len = self.cold_span_words.len() - start;
+                self.emit_words_span_body(false, start, len);
+                self.cold_span_words.truncate(start);
+                return true;
+            }
+        }
 
         // Put `p` in `w27`!
         self.buf.add_const32(27, rn as u8, p_delta, 16);
@@ -4692,7 +5014,7 @@ impl FnEmitter<'_> {
             self.buf.emit(a64::mul32(rd as u8, m, s));
         }
         if (op & (1 << 20)) != 0 {
-            self.flush_hw_flags();
+            self.save_hw_flags_to_w23();
             self.buf.emit(a64::ands32_reg(ZR, rd as u8, rd as u8, Shift::Lsl, 0));
             self.update_logical_flags(None);
         }
@@ -4736,7 +5058,7 @@ impl FnEmitter<'_> {
         self.buf.emit(a64::lsr64_imm(hi as u8, 25, 32));
         if kind != 0b010 && (op & (1 << 20)) != 0 {
             // 64-bit N and Z (`tst x25, x25` clears C=0, V=0 for `update_logical_flags`):
-            self.flush_hw_flags();
+            self.save_hw_flags_to_w23();
             self.buf.emit(a64::ands64_reg(ZR, 25, 25, Shift::Lsl, 0));
             self.update_logical_flags(None);
         }
@@ -4836,7 +5158,7 @@ impl FnEmitter<'_> {
         let rm = op & 0xF;
         if ((op >> 4) & 0xF) == 0b0011 {
             // BLX Rm
-            self.clobber_hw_flags();
+            self.ensure_hw_flags();
             let v = self.get_reg(rm, a.wrapping_add(8), 16);
             if v != 16 {
                 self.buf.emit(a64::mov32(16, v));
@@ -4849,15 +5171,16 @@ impl FnEmitter<'_> {
             self.buf.emit(a64::cbz32(17, 2));
             self.buf.emit(a64::and32_imm(15, 16, !1u32).unwrap());
 
-            self.buf.emit(a64::add32_imm(24, 24, 1, false));
-            self.buf.emit(a64::cmp32_imm(24, RECOMP_DEPTH_LIMIT));
-            self.buf.emit(a64::b_cond(cond::LS, 4));
-            self.buf.emit(a64::sub32_imm(24, 24, 1, false));
+            self.buf.emit(a64::lsr32_imm(17, 24, 11));
+            let j_ok = self.buf.emit(a64::nop());
             self.buf.mov_imm32(28, EXIT_UNWIND);
             self.emit_epilogue_jump();
+            let ok_pos = self.buf.pos();
+            self.buf.patch(j_ok, a64::cbz32(17, ok_pos as i32 - j_ok as i32));
+            self.buf.emit(a64::add32_imm(24, 24, 1, false));
 
             self.stub_call(StubId::IndirectCall);
-            self.flags_live = false;
+            self.hw_nzcv_valid = true;
             self.buf.emit(a64::sub32_imm(24, 24, 1, false));
             self.emit_post_call_guard(link_addr, false, false);
             if !self.options.verify_return_pc {
@@ -4937,10 +5260,9 @@ impl FnEmitter<'_> {
             self.buf.emit(a64::mov32(26, m));
         }
         self.buf.mov_imm32(16, packed);
-        self.flush_hw_flags();
+        self.ensure_hw_flags();
         self.stub_call_raw(StubId::MediaParallel);
-        self.flags_live = true;
-        self.flags_dirty = false;
+        self.hw_nzcv_valid = true;
         if rd as u8 != 26 {
             self.buf.emit(a64::mov32(rd as u8, 26));
         }
@@ -5177,7 +5499,8 @@ impl FnEmitter<'_> {
         if rd == 15 {
             return self.emit_interpret(a, op);
         }
-        self.clobber_hw_flags();
+        self.save_hw_flags_to_w23();
+        self.hw_nzcv_valid = false;
         let m = self.get_reg(op & 0xF, a.wrapping_add(8), 16);
         let s = self.get_reg((op >> 8) & 0xF, a.wrapping_add(8), 17);
         self.buf.mov_imm32(25, 0);
@@ -5313,11 +5636,13 @@ impl FnEmitter<'_> {
             return true;
         }
         // B1: Move VfpVector slow path out of inline hot path into `cold_mem_stubs`.
+        self.restore_vmla_scratch();
         self.buf.emit(a64::ldr64_uoff(16, 19, offsets::CTX_FPSCR));
         self.buf.emit(a64::ldr32_uoff(16, 16, 0));
         self.buf.emit(a64::ubfx32(16, 16, 16, 3));
         let cbnz_patch = self.buf.emit(a64::nop());
         scalar_body(self);
+        self.restore_vmla_scratch();
         let resume_word = self.buf.pos();
         let packed = ((double as u32) << 20)
             | ((op_code & 0xF) << 16)
@@ -5325,11 +5650,10 @@ impl FnEmitter<'_> {
             | (((rn as u32) & 31) << 5)
             | ((rm as u32) & 31);
         self.push_cold_mem_stub(ColdMemStub {
-            branch_patch: cbnz_patch,
-            branch_kind: ColdBranchKind::Cbnz32(16),
+            branch_patch: Some((cbnz_patch, ColdBranchKind::Cbnz32(16))),
             tbnz_patch: None,
             resume_word,
-            flags_dirty: self.flags_dirty,
+            need_msr_nzcv: !self.hw_nzcv_valid,
             kind: ColdMemKind::VfpVector { packed },
         });
         true
@@ -5363,6 +5687,9 @@ impl FnEmitter<'_> {
             _ => return self.emit_interpret(a, op),
         };
 
+        if double {
+            self.restore_vmla_scratch();
+        }
         self.vfp_maybe_vector(double, vop, rd, rn, rm, |em| {
             if !double {
                 match vop {
@@ -5373,30 +5700,47 @@ impl FnEmitter<'_> {
                     8 => { em.buf.emit(a64::fdiv_s(rd, rn, rm)); }
                     0..=3 => {
                         // Chained VFPv2 multiply-accumulate (rounds product FIRST, then adds/subs!).
-                        // B1: Prefer an unused `s` register from `used_vfp_mask` and preserve it
-                        // across `w16` instead of spilling/reloading `s31` via `[x19, #SCRATCH_FP]`.
-                        let free_mask =
-                            !(em.used_vfp_mask | (1u32 << rd) | (1u32 << rn) | (1u32 << rm));
-                        let tmp = if free_mask != 0 {
-                            (31 - free_mask.leading_zeros()) as u8
-                        } else if rd != 31 {
-                            31
-                        } else {
-                            30
-                        };
-                        em.buf.emit(a64::fmov_w_from_s(16, tmp));
-                        if vop == 3 {
-                            em.buf.emit(a64::fnmul_s(tmp, rn, rm)); // tmp = -(a * b)
-                            em.buf.emit(a64::fsub_s(rd, tmp, rd));  // rd  = -(a * b) - acc
-                        } else {
-                            em.buf.emit(a64::fmul_s(tmp, rn, rm));  // tmp = a * b
-                            match vop {
-                                0 => { em.buf.emit(a64::fadd_s(rd, rd, tmp)); }
-                                1 => { em.buf.emit(a64::fsub_s(rd, rd, tmp)); }
-                                _ => { em.buf.emit(a64::fsub_s(rd, tmp, rd)); } // (a * b) - acc
+                        if let Some(tmp) = em.ensure_vmla_scratch() {
+                            if vop == 3 {
+                                em.buf.emit(a64::fnmul_s(tmp, rn, rm));
+                                em.buf.emit(a64::fsub_s(rd, tmp, rd));
+                            } else {
+                                em.buf.emit(a64::fmul_s(tmp, rn, rm));
+                                match vop {
+                                    0 => { em.buf.emit(a64::fadd_s(rd, rd, tmp)); }
+                                    1 => { em.buf.emit(a64::fsub_s(rd, rd, tmp)); }
+                                    _ => { em.buf.emit(a64::fsub_s(rd, tmp, rd)); }
+                                }
                             }
+                        } else {
+                            // Fallback when conditional or all 32 `s` regs are referenced.
+                            let free_mask =
+                                !(em.used_vfp_mask | (1u32 << rd) | (1u32 << rn) | (1u32 << rm));
+                            let tmp = if free_mask != 0 {
+                                (31 - free_mask.leading_zeros()) as u8
+                            } else if rd != 31 && rn != 31 && rm != 31 {
+                                31
+                            } else if rd != 30 && rn != 30 && rm != 30 {
+                                30
+                            } else if rd != 29 && rn != 29 && rm != 29 {
+                                29
+                            } else {
+                                28
+                            };
+                            em.buf.emit(a64::fmov_w_from_s(16, tmp));
+                            if vop == 3 {
+                                em.buf.emit(a64::fnmul_s(tmp, rn, rm));
+                                em.buf.emit(a64::fsub_s(rd, tmp, rd));
+                            } else {
+                                em.buf.emit(a64::fmul_s(tmp, rn, rm));
+                                match vop {
+                                    0 => { em.buf.emit(a64::fadd_s(rd, rd, tmp)); }
+                                    1 => { em.buf.emit(a64::fsub_s(rd, rd, tmp)); }
+                                    _ => { em.buf.emit(a64::fsub_s(rd, tmp, rd)); }
+                                }
+                            }
+                            em.buf.emit(a64::fmov_s_from_w(tmp, 16));
                         }
-                        em.buf.emit(a64::fmov_s_from_w(tmp, 16));
                     }
                     _ => unreachable!(),
                 }
@@ -5452,6 +5796,7 @@ impl FnEmitter<'_> {
                             (true, true) => { em.buf.emit(a64::fsqrt_s(rd, rm)); }
                         }
                     } else if second && top {
+                        em.restore_vmla_scratch();
                         em.buf.emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
                         em.emit_load_vfp_d(30, rm);
                         em.buf.emit(a64::fsqrt_d(30, 30));
@@ -5475,7 +5820,9 @@ impl FnEmitter<'_> {
                 })
             }
             (0b0100 | 0b0101, _) => {
-                self.clobber_hw_flags();
+                self.restore_vmla_scratch();
+                self.save_hw_flags_to_w23();
+                self.hw_nzcv_valid = false;
                 let cmp_zero = ((op >> 16) & 0xF) == 0b0101;
                 if !double {
                     if cmp_zero {
@@ -5504,6 +5851,7 @@ impl FnEmitter<'_> {
             }
             (0b0111, true) => {
                 // VCVT.F32.F64 / VCVT.F64.F32
+                self.restore_vmla_scratch();
                 let (vd, vm) = ((op >> 12) & 0xF, op & 0xF);
                 let (d_bit, m_bit) = ((op & (1 << 22)) != 0, (op & (1 << 5)) != 0);
                 self.buf.emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
@@ -5542,6 +5890,7 @@ impl FnEmitter<'_> {
                         self.buf.emit(a64::ucvtf_s_asimd(rd, src));
                     }
                 } else {
+                    self.restore_vmla_scratch();
                     self.buf.emit(a64::fmov_w_from_s(16, src));
                     self.buf.emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
                     if top {
@@ -5571,6 +5920,7 @@ impl FnEmitter<'_> {
                         self.buf.emit(a64::fcvtzu_s_asimd(dst, src));
                     }
                 } else {
+                    self.restore_vmla_scratch();
                     self.buf.emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
                     self.emit_load_vfp_d(30, rm);
                     if !round_zero {
@@ -5596,6 +5946,7 @@ impl FnEmitter<'_> {
         let rt = (op >> 12) & 0xF;
         match (coproc, (op >> 21) & 7) {
             (10 | 11, 7) if ((op >> 16) & 0xF) == 1 => {
+                self.restore_vmla_scratch();
                 if !load {
                     // VMSR FPSCR, Rt — also sync hardware FPCR [25:22]!
                     let v = self.get_reg(rt, a.wrapping_add(8), 16);
@@ -5613,8 +5964,7 @@ impl FnEmitter<'_> {
                     self.buf.emit(a64::ldr32_uoff(16, 17, 0));
                     self.buf.emit(a64::and32_imm(23, 16, 0xF000_0000).unwrap());
                     self.buf.emit(a64::msr_nzcv(23));
-                    self.flags_live = true;
-                    self.flags_dirty = false;
+                    self.hw_nzcv_valid = true;
                 } else {
                     self.buf.emit(a64::ldr64_uoff(17, 19, offsets::CTX_FPSCR));
                     self.buf.emit(a64::ldr32_uoff(rt as u8, 17, 0));
@@ -5643,6 +5993,9 @@ impl FnEmitter<'_> {
             return self.emit_interpret(a, op);
         }
         let double = coproc == 11;
+        if double || !matches!(self.options.memory_mode, MemoryMode::Fastmem { .. }) {
+            self.restore_vmla_scratch();
+        }
         if ((op >> 21) & 0x7F) == 0b110_0010 {
             return self.vfp_move_pair(a, op, double);
         }
@@ -5774,6 +6127,7 @@ impl FnEmitter<'_> {
     // -----------------------------------------------------------------------
 
     fn lower_thumb(&mut self, a: u32, op: u32, second: u32) -> bool {
+        self.restore_vmla_scratch();
         match op >> 13 {
             0b000 if ((op >> 11) & 3) == 0b11 => {
                 // ADD / SUB 3-reg or 3-bit imm
@@ -5792,7 +6146,7 @@ impl FnEmitter<'_> {
                 } else {
                     self.buf.emit(a64::adds32_reg(rd, rn, field, Shift::Lsl, 0));
                 }
-                self.mark_hw_flags_dirty();
+                self.hw_nzcv_valid = true;
                 true
             }
             0b000 => {
@@ -5833,7 +6187,7 @@ impl FnEmitter<'_> {
                         Some(25)
                     }
                 };
-                self.flush_hw_flags();
+                self.save_hw_flags_to_w23();
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(carry);
                 true
@@ -5844,22 +6198,22 @@ impl FnEmitter<'_> {
                 let imm = (op & 0xFF) as u16;
                 match (op >> 11) & 3 {
                     0 => {
-                        self.flush_hw_flags();
+                        self.save_hw_flags_to_w23();
                         self.buf.mov_imm32(rd, imm as u32);
                         self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                         self.update_logical_flags(None);
                     }
                     1 => {
                         self.buf.emit(a64::subs32_imm(ZR, rd, imm, false));
-                        self.mark_hw_flags_dirty();
+                        self.hw_nzcv_valid = true;
                     }
                     2 => {
                         self.buf.emit(a64::adds32_imm(rd, rd, imm, false));
-                        self.mark_hw_flags_dirty();
+                        self.hw_nzcv_valid = true;
                     }
                     _ => {
                         self.buf.emit(a64::subs32_imm(rd, rd, imm, false));
-                        self.mark_hw_flags_dirty();
+                        self.hw_nzcv_valid = true;
                     }
                 }
                 true
@@ -5958,7 +6312,6 @@ impl FnEmitter<'_> {
                     c => {
                         let s8 = (((op & 0xFF) << 24) as i32 >> 24) as u32;
                         let target = a.wrapping_add(4).wrapping_add(s8 << 1);
-                        self.flush_hw_flags();
                         self.ensure_hw_flags();
                         if self.mode == Mode::Thumb && self.has_label(target) {
                             let p = self.buf.emit(a64::nop());
@@ -6021,18 +6374,18 @@ impl FnEmitter<'_> {
         let rs = ((op >> 3) & 7) as u8;
         match (op >> 6) & 0xF {
             0x0 => {
-                self.flush_hw_flags();
+                self.save_hw_flags_to_w23();
                 self.buf.emit(a64::ands32_reg(rd, rd, rs, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             0x1 => {
-                self.flush_hw_flags();
+                self.save_hw_flags_to_w23();
                 self.buf.emit(a64::eor32_reg(rd, rd, rs, Shift::Lsl, 0));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             kind @ (0x2 | 0x3 | 0x4 | 0x7) => {
-                self.clobber_hw_flags();
+                self.ensure_hw_flags();
                 self.buf.emit(a64::mov32(16, rd));
                 self.buf.emit(a64::mov32(17, rs));
                 let stub = match kind {
@@ -6042,6 +6395,7 @@ impl FnEmitter<'_> {
                     _ => StubId::ShiftRorC,
                 };
                 self.stub_call_raw(stub);
+                self.save_hw_flags_to_w23();
                 self.buf.emit(a64::mov32(rd, 16));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(Some(25));
@@ -6049,49 +6403,49 @@ impl FnEmitter<'_> {
             0x5 => {
                 self.ensure_hw_flags();
                 self.buf.emit(a64::adcs32(rd, rd, rs));
-                self.mark_hw_flags_dirty();
+                self.hw_nzcv_valid = true;
             }
             0x6 => {
                 self.ensure_hw_flags();
                 self.buf.emit(a64::sbcs32(rd, rd, rs));
-                self.mark_hw_flags_dirty();
+                self.hw_nzcv_valid = true;
             }
             0x8 => {
-                self.flush_hw_flags();
+                self.save_hw_flags_to_w23();
                 self.buf.emit(a64::ands32_reg(ZR, rd, rs, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             0x9 => {
                 self.buf.emit(a64::subs32_reg(rd, ZR, rs, Shift::Lsl, 0));
-                self.mark_hw_flags_dirty();
+                self.hw_nzcv_valid = true;
             }
             0xA => {
                 self.buf.emit(a64::subs32_reg(ZR, rd, rs, Shift::Lsl, 0));
-                self.mark_hw_flags_dirty();
+                self.hw_nzcv_valid = true;
             }
             0xB => {
                 self.buf.emit(a64::adds32_reg(ZR, rd, rs, Shift::Lsl, 0));
-                self.mark_hw_flags_dirty();
+                self.hw_nzcv_valid = true;
             }
             0xC => {
-                self.flush_hw_flags();
+                self.save_hw_flags_to_w23();
                 self.buf.emit(a64::orr32_reg(rd, rd, rs, Shift::Lsl, 0));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             0xD => {
-                self.flush_hw_flags();
+                self.save_hw_flags_to_w23();
                 self.buf.emit(a64::mul32(rd, rd, rs));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             0xE => {
-                self.flush_hw_flags();
+                self.save_hw_flags_to_w23();
                 self.buf.emit(a64::bics32_reg(rd, rd, rs, Shift::Lsl, 0));
                 self.update_logical_flags(None);
             }
             _ => {
-                self.flush_hw_flags();
+                self.save_hw_flags_to_w23();
                 self.buf.emit(a64::mvn32(rd, rs));
                 self.buf.emit(a64::ands32_reg(ZR, rd, rd, Shift::Lsl, 0));
                 self.update_logical_flags(None);
@@ -6120,12 +6474,12 @@ impl FnEmitter<'_> {
             1 => {
                 let d_val = self.get_reg(rd, pc4, 17);
                 self.buf.emit(a64::subs32_reg(ZR, d_val, src, Shift::Lsl, 0));
-                self.mark_hw_flags_dirty();
+                self.hw_nzcv_valid = true;
                 true
             }
             2 if rd == 15 && rs == 14 => {
                 if !self.options.verify_return_pc {
-                    self.flush_hw_flags();
+                    self.ensure_hw_flags();
                     self.buf.emit(a64::ldp64_post(29, 30, SP, 16));
                     self.buf.emit(a64::ret());
                 } else {
@@ -6147,7 +6501,7 @@ impl FnEmitter<'_> {
             }
             _ if (op & (1 << 7)) != 0 => {
                 // Thumb BLX Rm
-                self.clobber_hw_flags();
+                self.ensure_hw_flags();
                 if src != 16 {
                     self.buf.emit(a64::mov32(16, src));
                 }
@@ -6159,15 +6513,16 @@ impl FnEmitter<'_> {
                 self.buf.emit(a64::cbz32(17, 2));
                 self.buf.emit(a64::and32_imm(15, 16, !1u32).unwrap());
 
-                self.buf.emit(a64::add32_imm(24, 24, 1, false));
-                self.buf.emit(a64::cmp32_imm(24, RECOMP_DEPTH_LIMIT));
-                self.buf.emit(a64::b_cond(cond::LS, 4));
-                self.buf.emit(a64::sub32_imm(24, 24, 1, false));
+                self.buf.emit(a64::lsr32_imm(17, 24, 11));
+                let j_ok = self.buf.emit(a64::nop());
                 self.buf.mov_imm32(28, EXIT_UNWIND);
                 self.emit_epilogue_jump();
+                let ok_pos = self.buf.pos();
+                self.buf.patch(j_ok, a64::cbz32(17, ok_pos as i32 - j_ok as i32));
+                self.buf.emit(a64::add32_imm(24, 24, 1, false));
 
                 self.stub_call(StubId::IndirectCall);
-                self.flags_live = false;
+                self.hw_nzcv_valid = true;
                 self.buf.emit(a64::sub32_imm(24, 24, 1, false));
                 self.emit_post_call_guard(next | 1, true, false);
                 if !self.options.verify_return_pc {
@@ -6332,7 +6687,7 @@ mod size_tests {
         ]);
         let mrs_count = cf.buf.words.iter().filter(|&&w| w == a64::mrs_nzcv(23)).count();
         let msr_count = cf.buf.words.iter().filter(|&&w| w == a64::msr_nzcv(23)).count();
-        assert_eq!(mrs_count, 1, "expected only 1 final mrs x23, nzcv at BX lr, got {mrs_count}");
+        assert_eq!(mrs_count, 0, "expected 0 mrs x23, nzcv with live hw NZCV, got {mrs_count}");
         assert_eq!(msr_count, 0, "expected 0 msr nzcv, x23 across ADDS->ADCS, got {msr_count}");
     }
 
@@ -6344,23 +6699,20 @@ mod size_tests {
         code.extend(std::iter::repeat_n(0xE593_2000, 2500)); // LDR r2, [r3, #0]
         code.push(0xE12F_FF1E); // BX lr
         let cf = compile_arm_snippet(&code);
-        // Must have flushed cold stubs cleanly with mrs x23, nzcv in each cold stub + 1 at BX lr.
         let mrs_count = cf.buf.words.iter().filter(|&&w| w == a64::mrs_nzcv(23)).count();
-        assert_eq!(mrs_count, 2501, "expected 2500 cold-stub mrs + 1 at BX lr, got {mrs_count}");
+        assert_eq!(mrs_count, 0, "expected 0 mrs x23, nzcv with live hw NZCV, got {mrs_count}");
     }
 
     #[test]
     fn giant_ldrb_run_before_ldr_respects_tbnz_range() {
         // BUG A64-1 regression: >2,100 cbz-only byte accesses (`LDRB`/`STRB`, `tbnz_patch: None`)
         // preceding a `tbnz`-bearing 32-bit `LDR`/`STR` must never push the `tbnz` stub past ±32 KiB.
-        // Case 1: 2,800 x LDRB r2, [r3, #0] + 1 x LDR r2, [r3, #0] + BX lr
         let mut code1 = vec![0xE5D3_2000; 2800]; // LDRB r2, [r3, #0]
         code1.push(0xE593_2000); // LDR r2, [r3, #0]
         code1.push(0xE12F_FF1E); // BX lr
         let cf1 = compile_arm_snippet(&code1);
         assert!(!cf1.buf.words.is_empty());
 
-        // Case 2: CMP r0, r1 + 2,100 x LDRB r2, [r3, #0] + 1 x LDR r2, [r3, #0] + BX lr
         let mut code2 = Vec::with_capacity(2103);
         code2.push(0xE150_0001); // CMP r0, r1
         code2.extend(std::iter::repeat_n(0xE5D3_2000, 2100)); // LDRB r2, [r3, #0]
@@ -6368,7 +6720,7 @@ mod size_tests {
         code2.push(0xE12F_FF1E); // BX lr
         let cf2 = compile_arm_snippet(&code2);
         let mrs_count = cf2.buf.words.iter().filter(|&&w| w == a64::mrs_nzcv(23)).count();
-        assert_eq!(mrs_count, 2102, "expected 2101 cold-stub mrs + 1 at BX lr, got {mrs_count}");
+        assert_eq!(mrs_count, 0, "expected 0 mrs x23, nzcv with live hw NZCV, got {mrs_count}");
     }
 
     #[test]
@@ -6398,6 +6750,27 @@ mod size_tests {
 
     #[test]
     fn fastmem_unmasked_and_no_budget_checks() {
+        let cf_default = compile_arm_snippet(&[
+            0xE593_2000, // LDR r2, [r3, #0]
+            0xE12F_FF1E, // BX lr
+        ]);
+        assert!(
+            cf_default
+                .buf
+                .words
+                .iter()
+                .any(|&w| w == a64::sub64_imm(22, 22, 2, false)),
+            "default mode must emit 64-bit budget decrement sub x22, x22, #2"
+        );
+        assert!(
+            cf_default
+                .buf
+                .words
+                .iter()
+                .any(|&w| (w & 0xFFF8_001F) == a64::tbnz(22, 63, 0)),
+            "default mode must emit tbnz x22, #63 budget check"
+        );
+
         let opts = CompileOptions {
             memory_mode: MemoryMode::Fastmem { mask: None },
             emit_budget_checks: false,
@@ -6414,9 +6787,9 @@ mod size_tests {
             .buf
             .words
             .iter()
-            .filter(|&&w| w == a64::ldr32_reg_uxtw(2, 20, 16))
+            .filter(|&&w| w == a64::ldr32_reg_uxtw(2, 20, 3))
             .count();
-        assert_eq!(ldr_fastmem_count, 1, "expected single ldr w2, [x20, w16, uxtw]");
+        assert_eq!(ldr_fastmem_count, 1, "expected single ldr w2, [x20, w3, uxtw]");
         assert!(
             !cf.buf.words.iter().any(|&w| w == a64::ldr64_reg_lsl3(17, 20, 17)),
             "fastmem must not emit page-table lookup"
@@ -6431,8 +6804,204 @@ mod size_tests {
         );
         assert!(cf.relocs.is_empty(), "fastmem unmasked must emit zero cold stubs");
         assert!(
-            !cf.buf.words.iter().any(|&w| (w & 0xFF80_03FF) == a64::subs32_imm(22, 22, 0, false)),
-            "emit_budget_checks: false must remove budget decrement"
+            !cf.buf.words.iter().any(|&w| w == a64::sub64_imm(22, 22, 2, false)),
+            "emit_budget_checks: false must remove 64-bit budget decrement"
         );
+    }
+
+    #[test]
+    fn bench_kernels_a64_codegen_invariants() {
+        let turbo = CompileOptions {
+            target: HostArch::AArch64,
+            emit_vfp_vectors: false,
+            memory_mode: MemoryMode::Fastmem { mask: None },
+            emit_budget_checks: false,
+            verify_return_pc: false,
+            emit_stale_checks: false,
+            ..CompileOptions::default()
+        };
+
+        // ALU loop: EOR r3, r3, r3, LSR #13; MUL r1, r3, r2; EOR r3, r0, r1, LSL #5; ADD r3, r1, r3; SUBS r0, r0, #1; BNE loop
+        let alu_cf = compile_arm_snippet_with_opts(
+            &[
+                0xE023_36A3, // eor r3, r3, r3, lsr #13
+                0xE001_0293, // mul r1, r3, r2
+                0xE020_3281, // eor r3, r0, r1, lsl #5
+                0xE081_3003, // add r3, r1, r3
+                0xE250_0001, // subs r0, r0, #1
+                0x1AFF_FFF9, // bne loop
+                0xE12F_FF1E, // bx lr
+            ],
+            turbo,
+        );
+        assert!(alu_cf.buf.words.contains(&a64::eor32_reg(3, 3, 3, Shift::Lsr, 13)));
+        assert!(alu_cf.buf.words.contains(&a64::eor32_reg(3, 0, 1, Shift::Lsl, 5)));
+        assert!(alu_cf.buf.words.contains(&a64::subs32_imm(0, 0, 1, false)));
+        assert!(!alu_cf.buf.words.contains(&a64::mrs_nzcv(23)));
+        assert!(!alu_cf.buf.words.contains(&a64::msr_nzcv(23)));
+
+        // Mem stride loop: LDR r6, [r4], #4; ADD r3, r3, r6; SUBS r5, r5, #1; BNE loop
+        let mem_cf = compile_arm_snippet_with_opts(
+            &[
+                0xE494_6004, // ldr r6, [r4], #4
+                0xE083_3006, // add r3, r3, r6
+                0xE255_5001, // subs r5, r5, #1
+                0x1AFF_FFFB, // bne loop
+                0xE12F_FF1E, // bx lr
+            ],
+            turbo,
+        );
+        assert!(mem_cf.buf.words.contains(&a64::ldr32_reg_uxtw(6, 20, 4)));
+        assert!(mem_cf.buf.words.contains(&a64::add32_imm(4, 4, 4, false)));
+        assert!(mem_cf.buf.words.contains(&a64::subs32_imm(5, 5, 1, false)));
+        assert!(!mem_cf.buf.words.contains(&a64::mrs_nzcv(23)));
+        assert!(!mem_cf.buf.words.contains(&a64::msr_nzcv(23)));
+
+        // Matvec loop: 4x (VMUL + 3x VMLA) + 4x VADD + 4x VMOV + SUBS + BNE
+        let vfp_dp = |base: u32, sd: u32, sn: u32, sm: u32| -> u32 {
+            0xE000_0A00
+                | base
+                | ((sd & 1) << 22)
+                | ((sn >> 1) << 16)
+                | ((sd >> 1) << 12)
+                | ((sn & 1) << 7)
+                | ((sm & 1) << 5)
+                | (sm >> 1)
+        };
+        let mut mv = Vec::new();
+        for row in 0u32..4 {
+            let dst = 24 + row;
+            let m = row * 4;
+            mv.push(vfp_dp(0x0E20_0000, dst, m, 16));
+            mv.push(vfp_dp(0x0E00_0000, dst, m + 1, 17));
+            mv.push(vfp_dp(0x0E00_0000, dst, m + 2, 18));
+            mv.push(vfp_dp(0x0E00_0000, dst, m + 3, 19));
+        }
+        for row in 0u32..4 {
+            mv.push(vfp_dp(0x0E30_0000, 20 + row, 20 + row, 24 + row));
+        }
+        for row in 0u32..4 {
+            let sd = 16 + row;
+            let sm = 24 + row;
+            mv.push(0xEEB0_0A40 | ((sd & 1) << 22) | ((sd >> 1) << 12) | ((sm & 1) << 5) | (sm >> 1));
+        }
+        mv.push(0xE252_2001); // subs r2, r2, #1
+        mv.push(0x1AFF_FFE5); // bne loop
+        mv.push(0xE12F_FF1E); // bx lr
+        let mv_cf = compile_arm_snippet_with_opts(&mv, turbo);
+        let fmov_ws_count = mv_cf
+            .buf
+            .words
+            .iter()
+            .filter(|&&w| (w & 0xFFFF_FC00) == 0x1E26_0000 || (w & 0xFFFF_FC00) == 0x1E27_0000)
+            .count();
+        assert_eq!(fmov_ws_count, 0, "expected 0 FP<->INT fmov in matvec loop, got {fmov_ws_count}");
+        assert_eq!(
+            mv_cf.buf.words.iter().filter(|&&w| w == a64::stp_s_off(31, 30, 19, offsets::SCRATCH_FP)).count(),
+            1
+        );
+        assert_eq!(
+            mv_cf.buf.words.iter().filter(|&&w| w == a64::ldp_s_off(31, 30, 19, offsets::SCRATCH_FP)).count(),
+            1
+        );
+        assert!(!mv_cf.buf.words.contains(&a64::mrs_nzcv(23)));
+
+        // Direct recursive call check: single not-taken `cbnz w28, epilogue` unwind check & no `cmp w24, #2048`.
+        let fib_cf = compile_arm_snippet_with_opts(
+            &[
+                0xE350_0001, // cmp r0, #1
+                0xD12F_FF1E, // bxle lr
+                0xE92D_4070, // push {r4-r6, lr}
+                0xE240_0001, // sub r0, r0, #1
+                0xEBFF_FFFA, // bl fib (self)
+                0xE8BD_8070, // pop {r4-r6, pc}
+            ],
+            CompileOptions {
+                target: HostArch::AArch64,
+                memory_mode: MemoryMode::Fastmem { mask: None },
+                emit_budget_checks: false,
+                verify_return_pc: false,
+                emit_stale_checks: false,
+                ..CompileOptions::default()
+            },
+        );
+        assert!(fib_cf.buf.words.contains(&a64::lsr32_imm(16, 24, 11)));
+        assert!(!fib_cf.buf.words.contains(&a64::cmp32_imm(24, RECOMP_DEPTH_LIMIT)));
+        assert!(fib_cf.buf.words.iter().any(|&w| (w & 0xFF00_001F) == a64::cbnz32(28, 0)));
+        assert!(!fib_cf.buf.words.iter().any(|&w| (w & 0xFF00_001F) == a64::cbz32(28, 0)));
+    }
+
+    #[test]
+    fn vmla_scratch_safety_boundaries() {
+        let vmla = |sd: u32, sn: u32, sm: u32| -> u32 {
+            0xEE00_0A00
+                | ((sd & 1) << 22)
+                | ((sn >> 1) << 16)
+                | ((sd >> 1) << 12)
+                | ((sn & 1) << 7)
+                | ((sm & 1) << 5)
+                | (sm >> 1)
+        };
+        // 1. VMLA inside VfpVectorRun (rd >= 8, >= 2 ops) saves/restores cleanly around run.
+        let vec_cf = compile_arm_snippet(&[
+            vmla(8, 0, 1),
+            vmla(9, 2, 3),
+            0xE12F_FF1E,
+        ]);
+        assert!(vec_cf.buf.words.iter().any(|&w| w == a64::stp_s_off(31, 30, 19, offsets::SCRATCH_FP)));
+        assert!(vec_cf.buf.words.iter().any(|&w| w == a64::ldp_s_off(31, 30, 19, offsets::SCRATCH_FP)));
+
+        // 2. Conditional VMLAEQ falls back to inline fmov (never touches vmla_scratch).
+        let cond_vmla = vmla(0, 1, 2) & 0x0FFF_FFFF; // cond = EQ (0)
+        let cond_cf = compile_arm_snippet(&[cond_vmla, 0xE12F_FF1E]);
+        assert!(!cond_cf.buf.words.iter().any(|&w| (w & 0xFFC0_0000) == 0x2D00_0000));
+        assert!(cond_cf.buf.words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E26_0000));
+
+        // 3. VMLA followed by PageTable VLDR restores before cold stub check.
+        let pt_cf = compile_arm_snippet(&[
+            vmla(0, 1, 2),
+            0xED90_2A00, // vldr s4, [r0, #0]
+            0xE12F_FF1E,
+        ]);
+        let stp_pos = pt_cf.buf.words.iter().position(|&w| w == a64::stp_s_off(31, 30, 19, offsets::SCRATCH_FP)).unwrap();
+        let ldp_pos = pt_cf.buf.words.iter().position(|&w| w == a64::ldp_s_off(31, 30, 19, offsets::SCRATCH_FP)).unwrap();
+        assert!(stp_pos < ldp_pos);
+
+        // 4. VMLA followed by VCMP/VMRS restores and emits no extra msr between VCMP and VMRS.
+        let cmp_cf = compile_arm_snippet(&[
+            vmla(0, 1, 2),
+            0xEEB4_0A41, // vcmp.f32 s0, s2
+            0xEEF1_FA10, // vmrs apsr_nzcv, fpscr
+            0xE12F_FF1E,
+        ]);
+        assert!(cmp_cf.buf.words.contains(&a64::ldp_s_off(31, 30, 19, offsets::SCRATCH_FP)));
+        let fcmp_pos = cmp_cf.buf.words.iter().position(|&w| w == a64::fcmp_s(0, 2)).unwrap();
+        let vmrs_msr = cmp_cf.buf.words[fcmp_pos..].iter().filter(|&&w| w == a64::msr_nzcv(23)).count();
+        assert_eq!(vmrs_msr, 1, "expected only VMRS's own msr nzcv, x23, got {vmrs_msr}");
+
+        // 5. All 32 s regs used (`used_vfp_mask == u32::MAX`) falls back safely without touching SCRATCH_FP.
+        let mut all32: Vec<u32> = (0u32..16).map(|i| vmla(i * 2, i * 2, i * 2 + 1)).collect();
+        all32.push(0xE12F_FF1E);
+        let full_cf = compile_arm_snippet_with_opts(
+            &all32,
+            CompileOptions {
+                emit_vfp_vectors: false,
+                ..CompileOptions::default()
+            },
+        );
+        assert!(!full_cf.buf.words.is_empty());
+        assert!(full_cf.buf.words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1E26_0000));
+    }
+
+    #[test]
+    fn logical_s_cold_stub_emits_msr_nzcv() {
+        let cf = compile_arm_snippet(&[
+            0xE3B0_0000, // movs r0, #0 (sets hw_nzcv_valid = false)
+            0xE592_1000, // ldr r1, [r2, #0] (PageTable cold stub must msr nzcv, x23)
+            0xE12F_FF1E,
+        ]);
+        let msr_count = cf.buf.words.iter().filter(|&&w| w == a64::msr_nzcv(23)).count();
+        // 1 at BX lr + 1 at start of the PageTable cold stub.
+        assert_eq!(msr_count, 2, "expected 2 msr nzcv, x23 (cold stub + bx lr), got {msr_count}");
     }
 }

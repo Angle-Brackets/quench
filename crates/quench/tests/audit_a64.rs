@@ -228,6 +228,17 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
     let vfp_fn = b.addr();
     b.arm(0xEE30_2A01); // vadd.f32 s4, s0, s1
     b.arm(0xEE22_2A03); // vmul.f32 s4, s4, s3
+    b.arm(0xEE00_2A01); // vmla.f32 s4, s0, s1
+    b.arm(0xEE00_2A41); // vmls.f32 s4, s0, s1
+    b.arm(0xEE10_2A01); // vnmls.f32 s4, s0, s1
+    b.arm(0xEE10_2A41); // vnmla.f32 s4, s0, s1
+    b.arm(0xE100_4051); // qadd r4, r1, r0
+    b.arm(0xE784_F110); // usad8 r4, r0, r1
+    b.arm(0xE104_0182); // smlabb r4, r2, r1, r0
+    b.arm(0xE3B0_5000); // movs r5, #0
+    b.arm(0xE023_36A3); // eor r3, r3, r3, lsr #13
+    b.arm(0xE1A0_6314); // lsl r6, r4, r3
+    b.arm(0xE494_6004); // ldr r6, [r4], #4
     b.arm(0xEEB1_2AC2); // vsqrt.f32 s4, s2
     b.arm(0xEEB4_2A40); // vcmp.f32 s4, s0
     b.arm(0xEEF1_FA10); // vmrs apsr_nzcv, fpscr

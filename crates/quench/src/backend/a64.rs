@@ -892,6 +892,11 @@ pub const fn ldr32_uoff(wt: u8, xn: u8, byte_off: u16) -> u32 {
     ls_uoff(0b10, 0, 0b01, wt, xn, (byte_off / 4) as u32)
 }
 #[inline(always)]
+pub const fn ldrsw_uoff(xt: u8, xn: u8, byte_off: u16) -> u32 {
+    debug_assert!(byte_off.is_multiple_of(4));
+    ls_uoff(0b10, 0, 0b10, xt, xn, (byte_off / 4) as u32)
+}
+#[inline(always)]
 pub const fn str32_uoff(wt: u8, xn: u8, byte_off: u16) -> u32 {
     debug_assert!(byte_off.is_multiple_of(4));
     ls_uoff(0b10, 0, 0b00, wt, xn, (byte_off / 4) as u32)
@@ -1394,6 +1399,8 @@ mod tests {
             (msr_fpcr(16), "msr\tfpcr, x16"),
             (ldrb_uoff(16, 19, 69), "ldrb\tw16, [x19, #69]"),
             (ldr32_uoff(22, 19, 72), "ldr\tw22, [x19, #72]"),
+            (ldrsw_uoff(22, 19, 72), "ldrsw\tx22, [x19, #72]"),
+            (tbnz(22, 63, 4), "tbnz\tx22, #63"),
             (ldr64_uoff(20, 19, 96), "ldr\tx20, [x19, #96]"),
             (ldr64_reg_lsl3(17, 20, 17), "ldr\tx17, [x20, x17, lsl #3]"),
             (ldr32_reg_uxtw(0, 17, 25), "ldr\tw0, [x17, w25, uxtw]"),
