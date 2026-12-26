@@ -239,16 +239,19 @@ impl FnEmitter<'_> {
                     self.buf.ldr_r64_mem(RCX, RBX, offsets::CTX_FPSCR as i32);
                     self.buf.str_r32_mem(RAX, RCX, 0);
                     super::emit_sync_mxcsr_from_eax(&mut self.buf);
+                    self.vfp_ptr_live = false;
                 } else if rt == 15 {
                     // VMRS APSR_nzcv, FPSCR (`FMSTAT`)
                     self.buf.ldr_r64_mem(RCX, RBX, offsets::CTX_FPSCR as i32);
                     self.buf.ldr_r32_mem(RAX, RCX, 0);
                     self.buf.alu_r32_imm32(AluOp::And, RAX, 0xF000_0000u32 as i32);
                     self.buf.mov_r32_r32(R15, RAX);
+                    self.vfp_ptr_live = false;
                 } else {
                     self.buf.ldr_r64_mem(RCX, RBX, offsets::CTX_FPSCR as i32);
                     self.buf.ldr_r32_mem(RAX, RCX, 0);
                     self.store_gpr(rt, RAX);
+                    self.vfp_ptr_live = false;
                 }
                 true
             }
@@ -265,6 +268,7 @@ impl FnEmitter<'_> {
                     } else {
                         self.buf.movd_r32_xmm(RAX, x_n);
                         self.store_gpr(rt, RAX);
+                        self.vfp_ptr_live = false;
                     }
                 } else {
                     let x_n = self.vfp_write(VfpReg::S(sn), 0);
@@ -272,6 +276,8 @@ impl FnEmitter<'_> {
                     self.buf.movd_xmm_r32(x_n, r_src);
                     if r_src != RAX {
                         self.mark_vfp_ptr_live();
+                    } else {
+                        self.vfp_ptr_live = false;
                     }
                 }
                 true
@@ -389,10 +395,12 @@ impl FnEmitter<'_> {
                 let x_d = self.vfp_write(reg_s, 0);
                 self.emit_read32(addr_reg, RAX);
                 self.buf.movd_xmm_r32(x_d, RAX);
+                self.vfp_ptr_live = false;
             } else {
                 let x_s = self.vfp_read(reg_s, 0);
                 self.buf.movd_r32_xmm(R11, x_s);
                 self.emit_write32(addr_reg, R11);
+                self.vfp_ptr_live = false;
             }
             return true;
         }
@@ -1150,6 +1158,8 @@ fn vfp_extension(em: &mut FnEmitter<'_>, a: u32, op: u32, double: bool, rd: u8, 
             em.buf.alu_r32_imm32(AluOp::And, RDX, 0x0FFF_FFFF);
             em.buf.alu_r32_r32(AluOp::Or, RDX, RAX);
             em.buf.str_r32_mem(RDX, RCX, 0);
+            em.vfp_ptr_live = false;
+            em.fwd_gpr = None;
             true
         }
         (0b0111, true) => {

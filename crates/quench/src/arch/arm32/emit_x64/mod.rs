@@ -4633,6 +4633,7 @@ fn emit_function_pass(
         }
 
         if continues && insns.get(i + 1) != Some(&next_addr) {
+            em.vfp_ptr_live = em.next_vfp_ptr_live;
             em.emit_jump(next_addr, thumb);
             em.next_vfp_ptr_live = false;
             em.next_fwd_gpr = None;
@@ -5268,7 +5269,10 @@ impl FnEmitter<'_> {
     /// scratch (ONLY clobbers `ptr_reg` if at least one slot is dirty; NEVER touches EFLAGS),
     /// and clears all 13 cache slots.
     pub(crate) fn flush_vfp_cache_using(&mut self, ptr_reg: u8) {
-        let mut ptr_loaded = ptr_reg == RAX && self.vfp_ptr_live;
+        let mut ptr_loaded = false;
+        if ptr_reg == RAX {
+            self.vfp_ptr_live = false;
+        }
         for i in 0..VFP_SLOTS {
             if let Some(slot) = self.vfp_cache.slots[i] {
                 if slot.dirty {
@@ -5844,6 +5848,7 @@ impl FnEmitter<'_> {
 
     fn emit_read_impl(&mut self, addr_r32: u8, dst_r32: u8, size_bytes: u32, signed: bool) {
         self.clear_fwd_gpr();
+        self.vfp_ptr_live = false;
         if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
             let idx = if let Some(m) = mask {
                 self.buf.mov_r32_r32(RAX, addr_r32);
@@ -5905,6 +5910,7 @@ impl FnEmitter<'_> {
 
     fn emit_write_impl(&mut self, addr_r32: u8, val_r32: u8, size_bytes: u32) {
         self.clear_fwd_gpr();
+        self.vfp_ptr_live = false;
         if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
             let (idx, val) = if let Some(m) = mask {
                 let val = if val_r32 == RAX {
@@ -6317,6 +6323,7 @@ impl FnEmitter<'_> {
         self.vfp_ptr_live = false;
         self.fwd_gpr = None;
         let _ = self.arm_body(a, op);
+        self.vfp_ptr_live = false;
         self.flush_vfp_cache();
         self.next_vfp_ptr_live = false;
         self.next_fwd_gpr = None;

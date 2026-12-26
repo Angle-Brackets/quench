@@ -5508,7 +5508,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             IrOp::Select { dst, cond, true_val, false_val, width } => {
-                if cond == IrCond::Al {
+                if cond == IrCond::Al || true_val == false_val {
                     let r = self.load_vreg_owned(true_val, width, 0, cg);
                     self.bind_def_temp(dst, r, width, cg);
                     return;
@@ -5678,7 +5678,9 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     ((1u64 << width) - 1) << lsb
                 };
-                let r_dst = self.load_vreg_owned(dst_in, IrWidth::W64, 0, cg);
+                let r_dst = self
+                    .load_vreg_owned_opt(dst_in, IrWidth::W64, 0, dst_in != src, cg)
+                    .0;
                 let r_src = self.load_vreg_owned(src, IrWidth::W64, 1 << r_dst, cg);
                 let r_m = self.alloc_temp_or_spill((1 << r_dst) | (1 << r_src), cg);
                 if lsb > 0 {
@@ -7082,7 +7084,15 @@ impl<'a> FnEmitter<'a> {
             self.invalidate_gpr_mask(m & !(1 << RAX));
             m
         };
-        let d = self.load_vreg_owned(src, width, (1 << RCX) | (1 << RDX) | flag_clobber, cg);
+        let d = self
+            .load_vreg_owned_opt(
+                src,
+                width,
+                (1 << RCX) | (1 << RDX) | flag_clobber,
+                src != amount,
+                cg,
+            )
+            .0;
         self.load_vreg_into(RCX, amount, IrWidth::W32, cg);
         self.buf.alu_r32_imm32(X64Alu::And, RCX, 0xFF);
 
@@ -9326,5 +9336,90 @@ mod tests {
         assert_eq!(img.host_arch, HostArch::X86_64);
         assert!(!img.code.is_empty());
         assert!(!img.entries.is_empty());
+    }
+
+    #[test]
+    fn self_aliased_dying_temps_in_select_bitinsert_and_shift_do_not_panic() {
+        // Regression test for Kid Icarus IR compile panic (`read_vreg on non-integer VLoc Unassigned`)
+        // plus sibling self-aliasing sites in `BitInsert` and `emit_shift_reg`.
+        let mut func = IrFunction::new();
+        func.entry_guest_pc = 0x8000_0000;
+        let b0 = func.begin_block(0x8000_0000, false);
+
+        let a0 = func.alloc_vreg();
+        let a1 = func.alloc_vreg();
+        let t_sel = func.alloc_vreg();
+        let r_sel = func.alloc_vreg();
+        let t_bfi = func.alloc_vreg();
+        let r_bfi = func.alloc_vreg();
+        let t_sh = func.alloc_vreg();
+        let r_sh = func.alloc_vreg();
+        let lr = func.alloc_vreg();
+
+        func.push_op(IrOp::ReadGuestGpr { dst: a0, reg: GuestReg(0) });
+        func.push_op(IrOp::ReadGuestGpr { dst: a1, reg: GuestReg(1) });
+        func.push_op(IrOp::Alu {
+            dst: t_sel,
+            op: AluOp::Add,
+            lhs: a0,
+            rhs: a1,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        func.push_op(IrOp::Select {
+            dst: r_sel,
+            cond: IrCond::Eq,
+            true_val: t_sel,
+            false_val: t_sel,
+            width: IrWidth::W32,
+        });
+        func.push_op(IrOp::WriteGuestGpr { reg: GuestReg(2), src: r_sel });
+
+        func.push_op(IrOp::AluImm {
+            dst: t_bfi,
+            op: AluOp::Add,
+            lhs: a0,
+            imm: 3,
+            width: IrWidth::W64,
+            set_flags: FlagMask::NONE,
+        });
+        func.push_op(IrOp::BitInsert {
+            dst: r_bfi,
+            dst_in: t_bfi,
+            src: t_bfi,
+            lsb: 4,
+            width: 8,
+        });
+        func.push_op(IrOp::WriteGuestGpr { reg: GuestReg(3), src: r_bfi });
+
+        func.push_op(IrOp::AluImm {
+            dst: t_sh,
+            op: AluOp::Add,
+            lhs: a1,
+            imm: 1,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        func.push_op(IrOp::Shift {
+            dst: r_sh,
+            kind: ShiftKind::Lsl,
+            src: t_sh,
+            amount: t_sh,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        func.push_op(IrOp::WriteGuestGpr { reg: GuestReg(4), src: r_sh });
+
+        func.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(14) });
+        func.push_op(IrOp::Return { target: lr });
+        func.end_block(b0);
+
+        let img = compile_ir_function_x64(
+            &func,
+            CompileOptions::ir_default(),
+            RegCacheConfig::x86_64_arm32(),
+        );
+        assert_eq!(img.host_arch, HostArch::X86_64);
+        assert!(!img.code.is_empty());
     }
 }

@@ -3417,3 +3417,62 @@ fn ir_x64_slow_vstr_preserves_dirty_r11_cached_gpr() {
     );
     assert_eq!(snap.r[9], 0x0000_0080, "slow VSTR must not clobber dirty cached r9 in R11");
 }
+
+#[test]
+fn emit_x64_vfp_ptr_live_clobber_after_vcmp_vmrs_and_ldr_jump() {
+    // Regression test for Kid Icarus Direct SIGSEGV:
+    // 1. Dirty VFP reg (`vfp_ptr_live == true`) -> conditional `VCMP.F32` clobbers `RAX`
+    //    with FPSCR flags before `lower_arm`'s `flush_vfp_cache()`.
+    // 2. Dirty VFP reg -> conditional `VMRS apsr_nzcv, fpscr` clobbers `RAX`.
+    // 3. Dirty VFP reg -> `LDR` + non-fallthrough branch calls `emit_jump -> flush_vfp_cache()`.
+    let mut b = Builder::new(BASE);
+    let entry = b.addr();
+    b.arm(dp_imm(AL, OP_CMP, true, 0, 0, 0, 0)); // Z=0 when r0 != 0 -> NE taken
+    // Dirty s1 via VADD.F32 s1, s2, s3 (sets vfp_ptr_live = true).
+    b.arm(0xEE31_0A21); // vadd.f32 s0, s2, s3
+    b.arm(0xEE71_0A21); // vadd.f32 s1, s2, s3
+    // Conditional VCMPNE.F32 s0, s1 (previously clobbered RAX then flushed s1 to [0x20000004]!).
+    b.arm(vfp_ext_sd(NE, false, 4, false, 0, 1));
+    // Dirty s1 again, then conditional VMRSNE apsr_nzcv, fpscr.
+    b.arm(0xEE71_0A21); // vadd.f32 s1, s2, s3
+    b.arm(0x1EF1_FA10); // vmrsne apsr_nzcv, fpscr
+    // Dirty s1 again, then LDR (clobbers RAX in PageTable mode) + jump over literal gap.
+    b.arm(0xEE71_0A21); // vadd.f32 s1, s2, s3
+    b.arm(ldr_str_imm(AL, true, false, true, true, false, 1, 2, 0)); // ldr r2, [r1, #0]
+    let j_skip = b.arm(0);
+    b.arm(0x0000_0000); // dead gap forces non-fallthrough emit_jump after LDR
+    let after = b.addr();
+    b.patch_arm(j_skip, b_cond(AL, j_skip, after));
+    // Self-aliased register-shifted LSL r5, r5, r5.
+    b.arm(dp_imm(AL, OP_ADD, false, 0, 5, 2, 0));
+    b.arm(dp_reg_reg(AL, OP_MOV, false, 0, 5, 5, LSL, 5));
+    b.arm(bx(AL, 14));
+
+    let program = Program::new(Segment::new(BASE, b.bytes), vec![(entry, SeedSource::Entry)]);
+    let mut ram = RamInit::default();
+    ram.write_heap_u32(HEAP, 0xCAFE_BABE);
+    let mut init = InitState::default();
+    init.r[0] = 1;
+    init.r[1] = HEAP;
+    init.vfp[2] = 1.5f32.to_bits();
+    init.vfp[3] = 2.5f32.to_bits();
+
+    let snap = assert_direct_eq_ir(
+        "emit_x64_vfp_ptr_live_clobber/default",
+        &program,
+        entry,
+        &init,
+        &ram,
+        CompileOptions::default(),
+    );
+    assert_eq!(f32::from_bits(snap.vfp[1]), 4.0);
+    assert_eq!(snap.r[2], 0xCAFE_BABE);
+    assert_eq!(snap.r[5], 3u32 << 3);
+    assert_direct_eq_ir_all_modes(
+        "emit_x64_vfp_ptr_live_clobber",
+        &program,
+        entry,
+        &init,
+        &ram,
+    );
+}
