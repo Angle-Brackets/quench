@@ -227,6 +227,10 @@ Shared GitHub-hosted ARM64 VMs (`macos-latest` Apple Silicon and `ubuntu-24.04-a
   - MIPS I/III frontend (PS1 / N64 class targets)
   - PowerPC 32-bit frontend (GameCube class targets)
 
+## Related Projects
+
+- **UprisingRecompiled** uses recompilation technology derived from an earlier stage of Quench (Quench has since advanced further with its shared micro-IR pipeline, optimizer, hot-register cache, and lazy on-demand fallback).
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
