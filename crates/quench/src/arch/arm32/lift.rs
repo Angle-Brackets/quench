@@ -160,6 +160,27 @@ pub fn lift_function(
     );
 }
 
+/// Reusable scratch buffers for [`lift_function_with_scratch`] to avoid per-function heap churn.
+#[derive(Default)]
+pub(crate) struct LiftScratch {
+    labels: Vec<u32>,
+    label_to_block: Vec<(u32, u32)>,
+    patches: Vec<PendingPatch>,
+}
+
+impl LiftScratch {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.labels.clear();
+        self.label_to_block.clear();
+        self.patches.clear();
+    }
+}
+
 /// Like [`lift_function`], but marks direct calls whose callees unconditionally overwrite
 /// `NZCV` on entry before reading flags so callers skip dead flag packing.
 #[allow(clippy::too_many_arguments)]
@@ -173,7 +194,35 @@ pub fn lift_function_with_kills_flags(
     options: CompileOptions,
     arena: &mut IrArena,
 ) {
+    let mut scratch = LiftScratch::new();
+    lift_function_with_scratch(
+        entry,
+        func,
+        func_idx,
+        text,
+        known_entries,
+        callee_kills_flags,
+        options,
+        arena,
+        &mut scratch,
+    );
+}
+
+/// Like [`lift_function_with_kills_flags`], reusing caller-owned [`LiftScratch`] buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lift_function_with_scratch(
+    entry: u32,
+    func: &discover::Function,
+    func_idx: u32,
+    text: &Segment,
+    known_entries: &impl Fn(u32) -> bool,
+    callee_kills_flags: &impl Fn(u32) -> bool,
+    options: CompileOptions,
+    arena: &mut IrArena,
+    scratch: &mut LiftScratch,
+) {
     arena.clear();
+    scratch.clear();
     let thumb = func.mode == Mode::Thumb;
     arena.entry_guest_pc = entry;
     arena.entry_thumb = thumb;
@@ -198,14 +247,14 @@ pub fn lift_function_with_kills_flags(
 
     // Only treat a label as an internal branch target if it actually appears in `insns`,
     // ensuring every deferred `Branch`/`BranchCond` patch resolves cleanly.
-    let mut labels: Vec<u32> = Vec::with_capacity(func.labels.len());
     let mut ci = 0usize;
+    scratch.labels.reserve(func.labels.len());
     for &lbl in &func.labels {
         while ci < insns.len() && insns[ci] < lbl {
             ci += 1;
         }
         if ci < insns.len() && insns[ci] == lbl {
-            labels.push(lbl);
+            scratch.labels.push(lbl);
             ci += 1;
         }
     }
@@ -217,9 +266,9 @@ pub fn lift_function_with_kills_flags(
         known_entries,
         callee_kills_flags,
         options,
-        labels,
-        label_to_block: Vec::new(),
-        patches: Vec::new(),
+        labels: &mut scratch.labels,
+        label_to_block: &mut scratch.label_to_block,
+        patches: &mut scratch.patches,
         cur_block: 0,
         block_open: false,
         cur_budget_op: None,
@@ -339,7 +388,7 @@ pub fn lift_function_with_kills_flags(
     lifter.finalize_budget(arena);
 
     // Resolve all deferred guest-label branch targets.
-    for patch in &lifter.patches {
+    for patch in lifter.patches.iter() {
         let Ok(pos) = lifter
             .label_to_block
             .binary_search_by_key(&patch.target_pc, |&(pc, _)| pc)
@@ -373,16 +422,16 @@ struct PendingPatch {
     is_fallthrough: bool,
 }
 
-struct Lifter<'a, F, K> {
+struct Lifter<'a, 's, F, K> {
     mode: Mode,
     thumb: bool,
     text: &'a Segment,
     known_entries: &'a F,
     callee_kills_flags: &'a K,
     options: CompileOptions,
-    labels: Vec<u32>,
-    label_to_block: Vec<(u32, u32)>,
-    patches: Vec<PendingPatch>,
+    labels: &'s mut Vec<u32>,
+    label_to_block: &'s mut Vec<(u32, u32)>,
+    patches: &'s mut Vec<PendingPatch>,
     cur_block: u32,
     block_open: bool,
     cur_budget_op: Option<usize>,
@@ -390,7 +439,7 @@ struct Lifter<'a, F, K> {
     last_was_interpret: bool,
 }
 
-impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, F, K> {
+impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, '_, F, K> {
     #[inline]
     fn has_label(&self, addr: u32) -> bool {
         self.labels.binary_search(&addr).is_ok()
@@ -1042,6 +1091,201 @@ impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, F, K> {
         true
     }
 
+    fn arm_exclusive(&mut self, arena: &mut IrArena, a: u32, op: u32) -> bool {
+        let rd = (op >> 12) & 0xF;
+        let rm = op & 0xF;
+        let rn = (op >> 16) & 0xF;
+        let size = (op >> 21) & 3;
+        let load = (op & (1 << 20)) != 0;
+        if rd == 15 || (size == 0b01 && (if load { rd } else { rm }) >= 14) {
+            return self.emit_interpret(arena, a, op);
+        }
+
+        let pc8 = a.wrapping_add(8);
+        if load {
+            let addr = self.read_gpr(arena, rn, pc8);
+            arena.push_op(IrOp::SetExclusive { addr });
+            match size {
+                0b00 => {
+                    let v = arena.alloc_vreg();
+                    arena.push_op(IrOp::Load {
+                        dst: v,
+                        base: addr,
+                        disp: 0,
+                        width: IrWidth::W32,
+                        signed: false,
+                        big_endian: false,
+                        page_group: NO_PAGE_GROUP,
+                    });
+                    self.write_gpr(arena, rd, v);
+                }
+                0b01 => {
+                    let v0 = arena.alloc_vreg();
+                    arena.push_op(IrOp::Load {
+                        dst: v0,
+                        base: addr,
+                        disp: 0,
+                        width: IrWidth::W32,
+                        signed: false,
+                        big_endian: false,
+                        page_group: NO_PAGE_GROUP,
+                    });
+                    self.write_gpr(arena, rd, v0);
+                    let addr4 = arena.alloc_vreg();
+                    arena.push_op(IrOp::AluImm {
+                        dst: addr4,
+                        op: AluOp::Add,
+                        lhs: addr,
+                        imm: 4,
+                        width: IrWidth::W32,
+                        set_flags: FlagMask::NONE,
+                    });
+                    let v1 = arena.alloc_vreg();
+                    arena.push_op(IrOp::Load {
+                        dst: v1,
+                        base: addr4,
+                        disp: 0,
+                        width: IrWidth::W32,
+                        signed: false,
+                        big_endian: false,
+                        page_group: NO_PAGE_GROUP,
+                    });
+                    self.write_gpr(arena, rd + 1, v1);
+                }
+                0b10 => {
+                    let v = arena.alloc_vreg();
+                    arena.push_op(IrOp::Load {
+                        dst: v,
+                        base: addr,
+                        disp: 0,
+                        width: IrWidth::W8,
+                        signed: false,
+                        big_endian: false,
+                        page_group: NO_PAGE_GROUP,
+                    });
+                    self.write_gpr(arena, rd, v);
+                }
+                _ => {
+                    let v = arena.alloc_vreg();
+                    arena.push_op(IrOp::Load {
+                        dst: v,
+                        base: addr,
+                        disp: 0,
+                        width: IrWidth::W16,
+                        signed: false,
+                        big_endian: false,
+                        page_group: NO_PAGE_GROUP,
+                    });
+                    self.write_gpr(arena, rd, v);
+                }
+            }
+            return true;
+        }
+
+        // STREX* / STREXD / STREXB / STREXH: check-and-clear monitor without touching CPSR.NZCV.
+        let addr = self.read_gpr(arena, rn, pc8);
+        let ok = arena.alloc_vreg();
+        arena.push_op(IrOp::CheckAndClearExclusive { dst: ok, addr });
+        let br_idx = arena.ops.len();
+        arena.push_op(IrOp::BranchZero {
+            src: ok,
+            invert: false,
+            width: IrWidth::W32,
+            target_block: 0,
+            fallthrough_block: 0,
+        });
+        self.close_block(arena);
+
+        let store_bb = self.begin_synthetic_block(arena, a);
+        self.cur_block = store_bb;
+        self.block_open = true;
+        let s_addr = self.read_gpr(arena, rn, pc8);
+        let val0 = self.read_gpr(arena, rm, pc8);
+        match size {
+            0b00 => arena.push_op(IrOp::Store {
+                base: s_addr,
+                disp: 0,
+                src: val0,
+                width: IrWidth::W32,
+                big_endian: false,
+                page_group: NO_PAGE_GROUP,
+            }),
+            0b01 => {
+                let val1 = self.read_gpr(arena, rm + 1, pc8);
+                arena.push_op(IrOp::Store {
+                    base: s_addr,
+                    disp: 0,
+                    src: val0,
+                    width: IrWidth::W32,
+                    big_endian: false,
+                    page_group: NO_PAGE_GROUP,
+                });
+                let addr4 = arena.alloc_vreg();
+                arena.push_op(IrOp::AluImm {
+                    dst: addr4,
+                    op: AluOp::Add,
+                    lhs: s_addr,
+                    imm: 4,
+                    width: IrWidth::W32,
+                    set_flags: FlagMask::NONE,
+                });
+                arena.push_op(IrOp::Store {
+                    base: addr4,
+                    disp: 0,
+                    src: val1,
+                    width: IrWidth::W32,
+                    big_endian: false,
+                    page_group: NO_PAGE_GROUP,
+                });
+            }
+            0b10 => arena.push_op(IrOp::Store {
+                base: s_addr,
+                disp: 0,
+                src: val0,
+                width: IrWidth::W8,
+                big_endian: false,
+                page_group: NO_PAGE_GROUP,
+            }),
+            _ => arena.push_op(IrOp::Store {
+                base: s_addr,
+                disp: 0,
+                src: val0,
+                width: IrWidth::W16,
+                big_endian: false,
+                page_group: NO_PAGE_GROUP,
+            }),
+        }
+        let zero = self.emit_const32(arena, 0);
+        self.write_gpr(arena, rd, zero);
+        let store_br_idx = arena.ops.len();
+        arena.push_op(IrOp::Branch { target_block: 0 });
+        self.close_block(arena);
+
+        let fail_bb = self.begin_synthetic_block(arena, a);
+        self.cur_block = fail_bb;
+        self.block_open = true;
+        let one = self.emit_const32(arena, 1);
+        self.write_gpr(arena, rd, one);
+        let fail_br_idx = arena.ops.len();
+        arena.push_op(IrOp::Branch { target_block: 0 });
+        self.close_block(arena);
+
+        let done_bb = self.begin_synthetic_block(arena, a);
+        self.cur_block = done_bb;
+        self.block_open = true;
+        if let IrOp::BranchZero { target_block, fallthrough_block, .. } = &mut arena.ops[br_idx] {
+            *target_block = fail_bb;
+            *fallthrough_block = store_bb;
+        }
+        if let IrOp::Branch { target_block } = &mut arena.ops[store_br_idx] {
+            *target_block = done_bb;
+        }
+        if let IrOp::Branch { target_block } = &mut arena.ops[fail_br_idx] {
+            *target_block = done_bb;
+        }
+        true
+    }
+
     fn arm_unconditional(&mut self, arena: &mut IrArena, a: u32, op: u32) -> bool {
         if op & 0xFE00_0000 == 0xFA00_0000 {
             let s24 = (((op & 0x00FF_FFFF) << 8) as i32 >> 8) as u32;
@@ -1050,8 +1294,8 @@ impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, F, K> {
             return true;
         }
         if op & 0xFFF0_00F0 == 0xF570_0010 {
-            // CLREX: IrOp has no exclusive-monitor state, so delegate soundly to Interpret.
-            return self.emit_interpret(arena, a, op);
+            arena.push_op(IrOp::ClearExclusive);
+            return true;
         }
         if matches!((op >> 25) & 7, 0b010 | 0b011) {
             return true; // PLD / memory barriers (matches Stage 1)
@@ -1114,8 +1358,7 @@ impl<F: Fn(u32) -> bool, K: Fn(u32) -> bool> Lifter<'_, F, K> {
             }
             if (op & (1 << 24)) != 0 {
                 return if (op & (1 << 23)) != 0 {
-                    // LDREX* / STREX*: IrOp has no exclusive monitor state -> Interpret.
-                    self.emit_interpret(arena, a, op)
+                    self.arm_exclusive(arena, a, op)
                 } else {
                     self.arm_swap(arena, a, op)
                 };

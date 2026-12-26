@@ -39,10 +39,16 @@ pub struct IrOptScratch {
     guest_val: [VReg; MAX_GUEST_REGS],
     guest_val_gen: [u32; MAX_GUEST_REGS],
     guest_epoch: u32,
+    use_epoch: u32,
+    any_alias: bool,
     gen: u32,
     scratch_ops: Vec<IrOp>,
     live_in_flags: Vec<FlagMask>,
     live_out_flags: Vec<FlagMask>,
+    block_gen: Vec<FlagMask>,
+    block_kill: Vec<FlagMask>,
+    block_succ0: Vec<u32>,
+    block_succ1: Vec<u32>,
     run_indices: Vec<usize>,
 }
 
@@ -65,20 +71,32 @@ impl Default for IrOptScratch {
             guest_val: [VReg::NONE; MAX_GUEST_REGS],
             guest_val_gen: [0; MAX_GUEST_REGS],
             guest_epoch: 0,
+            use_epoch: 0,
+            any_alias: false,
             gen: 0,
             scratch_ops: Vec::new(),
             live_in_flags: Vec::new(),
             live_out_flags: Vec::new(),
+            block_gen: Vec::new(),
+            block_kill: Vec::new(),
+            block_succ0: Vec::new(),
+            block_succ1: Vec::new(),
             run_indices: Vec::new(),
         }
     }
 }
 
 impl IrOptScratch {
+    #[inline]
+    pub(crate) fn live_in_flags(&self) -> &[FlagMask] {
+        &self.live_in_flags
+    }
+
     pub fn new() -> Self {
         Self {
             gen: 1,
             guest_epoch: 1,
+            use_epoch: 1,
             ..Self::default()
         }
     }
@@ -108,11 +126,33 @@ impl IrOptScratch {
             self.vreg_width_gen.fill(0);
             self.vreg_gpr_gen.fill(0);
             self.alias_gen.fill(0);
-            self.use_gen.fill(0);
             self.addr_gen.fill(0);
             self.gen = 1;
         }
         self.gen
+    }
+
+    #[inline(always)]
+    fn next_use_epoch(&mut self) -> u32 {
+        self.use_epoch = self.use_epoch.wrapping_add(1);
+        if self.use_epoch == 0 {
+            self.use_gen.fill(0);
+            self.use_epoch = 1;
+        }
+        self.use_epoch
+    }
+
+    #[inline(always)]
+    fn inc_use(&mut self, v: VReg, use_gen: u32) {
+        if v.is_some() {
+            let idx = v.index();
+            if self.use_gen[idx] != use_gen {
+                self.use_gen[idx] = use_gen;
+                self.use_count[idx] = 1;
+            } else {
+                self.use_count[idx] = self.use_count[idx].saturating_add(1);
+            }
+        }
     }
 
     #[inline(always)]
@@ -222,6 +262,7 @@ impl IrOptScratch {
             let idx = dst.index();
             self.alias[idx] = src;
             self.alias_gen[idx] = g;
+            self.any_alias = true;
         }
     }
 
@@ -244,8 +285,9 @@ impl IrOptScratch {
         }
     }
 
+    #[allow(dead_code)]
     fn count_uses(&mut self, func: &IrFunction) -> u32 {
-        let g = self.next_gen();
+        let g = self.next_use_epoch();
         for b in &func.blocks {
             let start = b.op_start as usize;
             let end = start + b.op_len as usize;
@@ -254,15 +296,7 @@ impl IrOptScratch {
                     continue;
                 }
                 for v in op.use_vregs() {
-                    if v.is_some() {
-                        let idx = v.index();
-                        if self.use_gen[idx] != g {
-                            self.use_gen[idx] = g;
-                            self.use_count[idx] = 1;
-                        } else {
-                            self.use_count[idx] = self.use_count[idx].saturating_add(1);
-                        }
-                    }
+                    self.inc_use(v, g);
                 }
             }
         }
@@ -297,8 +331,8 @@ pub fn optimize_function(
     }
     scratch.ensure_vregs(func.next_vreg as usize);
 
-    let mut has_nops = pass1_forward_local(func, options.memory_mode, scratch);
-    let (use_gen, p3_nops) = pass3_liveness_and_dce(func, options, scratch);
+    let (mut has_nops, use_gen) = pass1_forward_local(func, options.memory_mode, scratch);
+    let p3_nops = pass3_liveness_and_dce(func, options, use_gen, scratch);
     has_nops |= p3_nops;
     has_nops |= pass2_fuse_load_alu(func, options.memory_mode, use_gen, scratch);
     if has_nops {
@@ -383,13 +417,19 @@ fn imm32_for_width(imm: i32, width: IrWidth) -> u64 {
     (imm as i64 as u64) & width.mask()
 }
 
-fn pass1_forward_local(func: &mut IrFunction, memory_mode: MemoryMode, scratch: &mut IrOptScratch) -> bool {
+fn pass1_forward_local(
+    func: &mut IrFunction,
+    memory_mode: MemoryMode,
+    scratch: &mut IrOptScratch,
+) -> (bool, u32) {
     let fold_disp = memory_mode == MemoryMode::PageTable;
+    let use_gen = scratch.next_use_epoch();
     let mut has_nops = false;
 
     for b_idx in 0..func.blocks.len() {
         let g = scratch.next_gen();
         let mut ge = scratch.next_guest_epoch();
+        scratch.any_alias = false;
         let start = func.blocks[b_idx].op_start as usize;
         let end = start + func.blocks[b_idx].op_len as usize;
 
@@ -401,7 +441,9 @@ fn pass1_forward_local(func: &mut IrFunction, memory_mode: MemoryMode, scratch: 
             }
 
             // Rewrite source operands through copy aliases first.
-            op.map_uses(|v| scratch.resolve_alias(v, g));
+            if scratch.any_alias {
+                op.map_uses(|v| scratch.resolve_alias(v, g));
+            }
 
             match op {
                 IrOp::ReadGuestGpr { dst, reg } => {
@@ -833,9 +875,14 @@ fn pass1_forward_local(func: &mut IrFunction, memory_mode: MemoryMode, scratch: 
             }
 
             func.ops[idx] = op;
+            if !matches!(op, IrOp::Nop) {
+                for v in op.use_vregs() {
+                    scratch.inc_use(v, use_gen);
+                }
+            }
         }
     }
-    has_nops
+    (has_nops, use_gen)
 }
 
 fn pass2_fuse_load_alu(
@@ -955,64 +1002,96 @@ fn op_flags_read(op: IrOp, verify_return_pc: bool) -> FlagMask {
     }
 }
 
+const SUCC_NONE: u32 = u32::MAX;
+const SUCC_EXT_NZCV: u32 = u32::MAX - 1;
+const SUCC_EXT_EMPTY: u32 = u32::MAX - 2;
+
+#[inline(always)]
+fn succ_live_in(succ: u32, live_in: &[FlagMask]) -> FlagMask {
+    match succ {
+        SUCC_NONE | SUCC_EXT_EMPTY => FlagMask::NONE,
+        SUCC_EXT_NZCV => FlagMask::NZCV,
+        idx => live_in.get(idx as usize).copied().unwrap_or(FlagMask::NZCV),
+    }
+}
+
 fn compute_flag_liveness(func: &IrFunction, options: CompileOptions, scratch: &mut IrOptScratch) {
     let n = func.blocks.len();
     scratch.live_in_flags.clear();
     scratch.live_in_flags.resize(n, FlagMask::NONE);
     scratch.live_out_flags.clear();
     scratch.live_out_flags.resize(n, FlagMask::NONE);
+    scratch.block_gen.clear();
+    scratch.block_gen.resize(n, FlagMask::NONE);
+    scratch.block_kill.clear();
+    scratch.block_kill.resize(n, FlagMask::NONE);
+    scratch.block_succ0.clear();
+    scratch.block_succ0.resize(n, SUCC_EXT_NZCV);
+    scratch.block_succ1.clear();
+    scratch.block_succ1.resize(n, SUCC_NONE);
 
-    let mut converged = false;
-    for iter in 0..MAX_FLAG_LIVENESS_ITERS {
-        let mut changed = false;
-        let mut is_dag = true;
-        for b_idx in (0..n).rev() {
-            let start = func.blocks[b_idx].op_start as usize;
-            let end = start + func.blocks[b_idx].op_len as usize;
-            let last = func.ops[start..end].iter().rev().find(|op| !matches!(op, IrOp::Nop));
+    // Iteration 0: summarize each block's `(gen, kill)` and successors in one backward scan.
+    let mut is_dag = true;
+    for b_idx in (0..n).rev() {
+        let start = func.blocks[b_idx].op_start as usize;
+        let end = start + func.blocks[b_idx].op_len as usize;
+        let last = func.ops[start..end].iter().rev().find(|op| !matches!(op, IrOp::Nop));
 
-            let live_out = match last {
-                Some(&IrOp::Branch { target_block }) => {
-                    if (target_block as usize) <= b_idx {
-                        is_dag = false;
-                    }
-                    scratch
-                        .live_in_flags
-                        .get(target_block as usize)
-                        .copied()
-                        .unwrap_or(FlagMask::NZCV)
+        let (s0, s1) = match last {
+            Some(&IrOp::Branch { target_block }) => {
+                if (target_block as usize) <= b_idx {
+                    is_dag = false;
                 }
-                Some(&IrOp::BranchCond { target_block, fallthrough_block, .. }) => {
-                    if (target_block as usize) <= b_idx || (fallthrough_block as usize) <= b_idx {
-                        is_dag = false;
-                    }
-                    let t = scratch
-                        .live_in_flags
-                        .get(target_block as usize)
-                        .copied()
-                        .unwrap_or(FlagMask::NZCV);
-                    let f = scratch
-                        .live_in_flags
-                        .get(fallthrough_block as usize)
-                        .copied()
-                        .unwrap_or(FlagMask::NZCV);
-                    t.union(f)
-                }
-                Some(&IrOp::Return { .. }) if !options.verify_return_pc => FlagMask::NONE,
-                _ => FlagMask::NZCV,
-            };
-
-            let mut live = live_out;
-            for idx in (start..end).rev() {
-                let op = func.ops[idx];
-                if matches!(op, IrOp::Nop) {
-                    continue;
-                }
-                live = live
-                    .remove(op.flags_written())
-                    .union(op_flags_read(op, options.verify_return_pc));
+                (target_block, SUCC_NONE)
             }
+            Some(&IrOp::BranchCond { target_block, fallthrough_block, .. })
+            | Some(&IrOp::BranchZero { target_block, fallthrough_block, .. }) => {
+                if (target_block as usize) <= b_idx || (fallthrough_block as usize) <= b_idx {
+                    is_dag = false;
+                }
+                (target_block, fallthrough_block)
+            }
+            Some(&IrOp::Return { .. }) if !options.verify_return_pc => (SUCC_EXT_EMPTY, SUCC_NONE),
+            _ => (SUCC_EXT_NZCV, SUCC_NONE),
+        };
+        scratch.block_succ0[b_idx] = s0;
+        scratch.block_succ1[b_idx] = s1;
 
+        let mut gen = FlagMask::NONE;
+        let mut kill = FlagMask::NONE;
+        for idx in (start..end).rev() {
+            let op = func.ops[idx];
+            if matches!(op, IrOp::Nop) {
+                continue;
+            }
+            let w = op.flags_written();
+            let r = op_flags_read(op, options.verify_return_pc);
+            kill = kill.union(w);
+            gen = gen.remove(w).union(r);
+        }
+        scratch.block_gen[b_idx] = gen;
+        scratch.block_kill[b_idx] = kill;
+
+        let live_out = succ_live_in(s0, &scratch.live_in_flags)
+            .union(succ_live_in(s1, &scratch.live_in_flags));
+        scratch.live_out_flags[b_idx] = live_out;
+        scratch.live_in_flags[b_idx] = live_out.remove(kill).union(gen);
+    }
+
+    if is_dag {
+        return;
+    }
+
+    // Subsequent iterations (cyclic CFGs only) operate purely on per-block summaries.
+    let mut converged = false;
+    for _ in 1..MAX_FLAG_LIVENESS_ITERS {
+        let mut changed = false;
+        for b_idx in (0..n).rev() {
+            let live_out = succ_live_in(scratch.block_succ0[b_idx], &scratch.live_in_flags)
+                .union(succ_live_in(scratch.block_succ1[b_idx], &scratch.live_in_flags));
+            let live = live_out
+                .remove(scratch.block_kill[b_idx])
+                .union(scratch.block_gen[b_idx]);
             if scratch.live_out_flags[b_idx] != live_out {
                 scratch.live_out_flags[b_idx] = live_out;
                 changed = true;
@@ -1022,7 +1101,7 @@ fn compute_flag_liveness(func: &IrFunction, options: CompileOptions, scratch: &m
                 changed = true;
             }
         }
-        if (iter == 0 && is_dag) || !changed {
+        if !changed {
             converged = true;
             break;
         }
@@ -1057,10 +1136,10 @@ fn mask_op_set_flags(op: &mut IrOp, live: FlagMask) {
 fn pass3_liveness_and_dce(
     func: &mut IrFunction,
     options: CompileOptions,
+    use_gen: u32,
     scratch: &mut IrOptScratch,
-) -> (u32, bool) {
+) -> bool {
     compute_flag_liveness(func, options, scratch);
-    let use_gen = scratch.count_uses(func);
     let mut has_nops = false;
 
     for b_idx in (0..func.blocks.len()).rev() {
@@ -1133,7 +1212,8 @@ fn pass3_liveness_and_dce(
                 | IrOp::BudgetCheck { .. }
                 | IrOp::StaleCheck { .. }
                 | IrOp::Branch { .. }
-                | IrOp::BranchCond { .. } => {
+                | IrOp::BranchCond { .. }
+                | IrOp::BranchZero { .. } => {
                     dead_gpr_mask = 0;
                 }
                 _ => {}
@@ -1159,7 +1239,7 @@ fn pass3_liveness_and_dce(
         }
     }
 
-    (use_gen, has_nops)
+    has_nops
 }
 
 fn compact_nops(func: &mut IrFunction, scratch: &mut IrOptScratch) {
@@ -1179,8 +1259,7 @@ fn compact_nops(func: &mut IrFunction, scratch: &mut IrOptScratch) {
         b.op_len = (scratch.scratch_ops.len() as u32) - new_start;
     }
 
-    func.ops.clear();
-    func.ops.extend_from_slice(&scratch.scratch_ops);
+    std::mem::swap(&mut func.ops, &mut scratch.scratch_ops);
 }
 
 #[inline]
@@ -1210,14 +1289,16 @@ fn flush_page_run(func: &mut IrFunction, scratch: &mut IrOptScratch, base: VReg,
 }
 
 fn pass4_page_groups(func: &mut IrFunction, memory_mode: MemoryMode, scratch: &mut IrOptScratch) {
-    func.page_groups.clear();
-    for op in &mut func.ops {
-        match op {
-            IrOp::Load { page_group, .. }
-            | IrOp::Store { page_group, .. }
-            | IrOp::LoadFp { page_group, .. }
-            | IrOp::StoreFp { page_group, .. } => *page_group = NO_PAGE_GROUP,
-            _ => {}
+    if !func.page_groups.is_empty() {
+        func.page_groups.clear();
+        for op in &mut func.ops {
+            match op {
+                IrOp::Load { page_group, .. }
+                | IrOp::Store { page_group, .. }
+                | IrOp::LoadFp { page_group, .. }
+                | IrOp::StoreFp { page_group, .. } => *page_group = NO_PAGE_GROUP,
+                _ => {}
+            }
         }
     }
     if memory_mode != MemoryMode::PageTable {

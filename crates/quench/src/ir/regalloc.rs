@@ -170,8 +170,11 @@ impl HotRegCache {
 
     #[inline]
     pub fn reset(&mut self) {
-        self.slots = [None; MAX_CACHE_SLOTS];
         self.clock = 0;
+        if self.resident_mask == 0 {
+            return;
+        }
+        self.slots = [None; MAX_CACHE_SLOTS];
         self.resident_mask = 0;
         self.dirty_mask = 0;
         self.host_used_mask = 0;
@@ -384,6 +387,9 @@ impl HotRegCache {
 
     /// Spills and clears all unlocked slots while leaving locked loop-hot slots intact.
     pub fn flush_dirty_unlocked(&mut self, out: &mut [(GuestReg, u8); MAX_CACHE_SLOTS]) -> usize {
+        if self.resident_mask == 0 {
+            return 0;
+        }
         let mut n = 0usize;
         for entry in &mut self.slots {
             let Some(slot) = *entry else {
@@ -408,6 +414,9 @@ impl HotRegCache {
 
     /// Spills all dirty slots (including locked ones) and empties the dynamic cache.
     pub fn flush_all(&mut self, out: &mut [(GuestReg, u8); MAX_CACHE_SLOTS]) -> usize {
+        if self.resident_mask == 0 {
+            return 0;
+        }
         let mut n = 0usize;
         for entry in &mut self.slots {
             if let Some(slot) = entry.take() {

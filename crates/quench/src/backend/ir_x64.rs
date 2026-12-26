@@ -37,7 +37,9 @@ use crate::arch::arm32::emit_x64::{
     emit_sync_mxcsr_from_eax, finalize_entries_and_origins, patch_relocs, AddrBitSet, FxU32Map,
     Reloc, RelocKind, RuntimeStubs, StubId, UnpatchedX64Fn, VFP_BASE_XMM, VFP_SLOTS,
 };
-use crate::arch::arm32::lift::{fn_kills_flags_on_entry, lift_function_with_kills_flags};
+use crate::arch::arm32::lift::{
+    fn_kills_flags_on_entry, lift_function_with_scratch, LiftScratch,
+};
 use crate::arch::GuestArch;
 use crate::backend::x64::{
     cc, AluOp as X64Alu, ShiftOp, X64Buf, R10, R11, R12, R14, R15, R8, R9, RAX, RBX, RCX, RDI,
@@ -242,7 +244,7 @@ pub fn compile_program(
         for (i, (entry, func)) in slice.iter().enumerate() {
             let f_idx = (base_idx + i) as u32;
             scratch.arena.clear();
-            lift_function_with_kills_flags(
+            lift_function_with_scratch(
                 *entry,
                 func,
                 f_idx,
@@ -251,6 +253,7 @@ pub fn compile_program(
                 &kills_fn,
                 options,
                 &mut scratch.arena,
+                &mut scratch.lift,
             );
             optimize_function(&mut scratch.arena, options, &mut scratch.opt);
             scratch.arena.compute_preds_and_loops();
@@ -265,6 +268,7 @@ pub fn compile_program(
                 reg_cfg,
                 false,
                 true,
+                Some(scratch.opt.live_in_flags()),
                 &mut scratch.reg_alloc,
                 &mut scratch.cg,
                 &mut chunk,
@@ -399,24 +403,46 @@ pub fn compile_program(
     }
 }
 
+/// Persistent reusable scratch buffers for lazy IR-to-x86_64 single-function compilation.
+pub(crate) struct LazyIrScratch(WorkerScratch);
+
+impl LazyIrScratch {
+    pub(crate) fn new() -> Self {
+        Self(WorkerScratch::new())
+    }
+}
+
 /// Compiles a single discovered ARM32 function into an unpatched, relocatable
 /// [`UnpatchedX64Fn`] for Quench's lazy on-demand JIT slab runtime.
+#[allow(dead_code)]
 pub(crate) fn compile_single_unpatched(
     entry: u32,
     func: &discover::Function,
     text: &Segment,
     options: CompileOptions,
 ) -> UnpatchedX64Fn {
+    let mut scratch = LazyIrScratch::new();
+    compile_single_unpatched_with_scratch(entry, func, text, options, &mut scratch)
+}
+
+/// Like [`compile_single_unpatched`], reusing persistent [`LazyIrScratch`] buffers and
+/// avoiding the intermediate `CompiledChunk` copy and full-segment `AddrBitSet` allocation.
+pub(crate) fn compile_single_unpatched_with_scratch(
+    entry: u32,
+    func: &discover::Function,
+    text: &Segment,
+    options: CompileOptions,
+    scratch: &mut LazyIrScratch,
+) -> UnpatchedX64Fn {
     let entry_aligned = entry & !1;
     let self_key = key(entry_aligned, func.mode);
-    let mut known_targets = AddrBitSet::for_segment(text);
-    known_targets.insert(self_key);
+    let known_targets = AddrBitSet::single(self_key);
 
-    let mut scratch = WorkerScratch::new();
-    let known_fn = |k: u32| known_targets.contains(k);
+    let ws = &mut scratch.0;
+    let known_fn = |k: u32| k == self_key;
     let self_kills = fn_kills_flags_on_entry(text, entry_aligned, func.mode, &func.instructions);
     let kills_fn = |k: u32| k == self_key && self_kills;
-    lift_function_with_kills_flags(
+    lift_function_with_scratch(
         entry_aligned,
         func,
         u32::MAX,
@@ -424,45 +450,46 @@ pub(crate) fn compile_single_unpatched(
         &known_fn,
         &kills_fn,
         options,
-        &mut scratch.arena,
+        &mut ws.arena,
+        &mut ws.lift,
     );
-    optimize_function(&mut scratch.arena, options, &mut scratch.opt);
-    scratch.arena.compute_preds_and_loops();
+    optimize_function(&mut ws.arena, options, &mut ws.opt);
+    ws.arena.compute_preds_and_loops();
 
-    let mut chunk = CompiledChunk {
-        code: Vec::with_capacity(func.instructions.len() * 16 + 32),
-        funcs: Vec::with_capacity(1),
-        labels: Vec::with_capacity(func.labels.len() + 2),
-        relocs: Vec::with_capacity(4),
-        spans: Vec::with_capacity(2),
-    };
-    compile_ir_into_chunk(
-        &scratch.arena,
-        entry_aligned,
-        func,
-        text,
+    let (entry_local_raw, _has_loop) = emit_ir_function(
+        &ws.arena,
         &known_targets,
         options,
         false,
         RegCacheConfig::x86_64_arm32(),
         false,
         true,
-        &mut scratch.reg_alloc,
-        &mut scratch.cg,
-        &mut chunk,
+        Some(ws.opt.live_in_flags()),
+        &mut ws.reg_alloc,
+        &mut ws.cg,
     );
 
-    let fm = chunk.funcs.pop().expect("compile_ir_into_chunk always pushes one function");
-    debug_assert_eq!(fm.base_off, 0);
-    let entry_local = if fm.entry_local == u32::MAX { 0 } else { fm.entry_local };
+    let code = ws.cg.buf.bytes().to_vec();
+    let mut labels = Vec::with_capacity(ws.cg.labels.len());
+    for &(g_addr, local_off) in &ws.cg.labels {
+        labels.push((key(g_addr, func.mode), local_off));
+    }
+    let mut relocs = Vec::with_capacity(ws.cg.relocs.len());
+    for rel in &ws.cg.relocs {
+        relocs.push((rel.local_disp_pos, rel.kind));
+    }
+    let mut spans = Vec::with_capacity(func.instructions.len().min(4) + 1);
+    collect_func_spans(func, text, options.fold_text_literals, &mut spans);
+
+    let entry_local = if entry_local_raw == u32::MAX { 0 } else { entry_local_raw };
     UnpatchedX64Fn {
-        code: chunk.code,
+        code,
         align: 32,
         entry_key: self_key,
         entry_local,
-        labels: chunk.labels,
-        spans: chunk.spans,
-        relocs: chunk.relocs,
+        labels,
+        spans,
+        relocs,
     }
 }
 
@@ -520,6 +547,7 @@ pub fn compile_ir_function_x64(
         reg_cfg,
         true,
         sync_arm32_pins,
+        Some(opt_scratch.live_in_flags()),
         &mut reg_scratch,
         &mut cg_scratch,
     );
@@ -591,6 +619,7 @@ struct CompiledChunk {
 }
 
 struct WorkerScratch {
+    lift: LiftScratch,
     arena: IrArena,
     opt: IrOptScratch,
     reg_alloc: RegAllocScratch,
@@ -600,6 +629,7 @@ struct WorkerScratch {
 impl WorkerScratch {
     fn new() -> Self {
         Self {
+            lift: LiftScratch::new(),
             arena: IrArena::new(),
             opt: IrOptScratch::new(),
             reg_alloc: RegAllocScratch::new(),
@@ -676,14 +706,19 @@ struct VfpSlot {
 #[derive(Default)]
 struct VfpCache {
     slots: [Option<VfpSlot>; VFP_SLOTS],
+    occupied_mask: u16,
     clock: u32,
 }
 
 impl VfpCache {
     #[inline(always)]
     fn clear(&mut self) {
-        self.slots = [None; VFP_SLOTS];
         self.clock = 0;
+        if self.occupied_mask == 0 {
+            return;
+        }
+        self.slots = [None; VFP_SLOTS];
+        self.occupied_mask = 0;
     }
 
     #[inline(always)]
@@ -703,8 +738,10 @@ struct BudgetExit {
     disp_pos: usize,
     guest_pc: u32,
     count: u32,
-    gpr_flushes: Vec<(GuestReg, u8)>,
-    vfp_flushes: Vec<(u8, VfpReg)>,
+    gpr_start: u32,
+    gpr_len: u16,
+    vfp_start: u32,
+    vfp_len: u16,
 }
 
 struct CodegenScratch {
@@ -718,9 +755,12 @@ struct CodegenScratch {
     cold_mem: Vec<ColdSlowMem>,
     cold_fp: Vec<ColdSlowFp>,
     cold_groups: Vec<ColdPageGroup>,
+    cold_group_ops_pool: Vec<ColdGroupOp>,
     cold_vfp_vec: Vec<ColdVfpVec>,
     cold_loop_exits: Vec<ColdLoopExit>,
     cold_vfp_loops: Vec<ColdVfpLoop>,
+    flush_gpr_pool: Vec<(GuestReg, u8)>,
+    flush_vfp_pool: Vec<(u8, VfpReg)>,
     block_offsets: Vec<u32>,
     block_preload_offsets: Vec<u32>,
     block_live_in_flags: Vec<FlagMask>,
@@ -729,6 +769,7 @@ struct CodegenScratch {
     vloc_gen: Vec<u32>,
     last_use: Vec<u32>,
     last_use_gen: Vec<u32>,
+    next_call: Vec<u32>,
     cur_gen: u32,
     temp_vreg: [u32; 16],
     reclaimed_up_to: u32,
@@ -767,9 +808,12 @@ impl CodegenScratch {
             cold_mem: Vec::new(),
             cold_fp: Vec::new(),
             cold_groups: Vec::new(),
+            cold_group_ops_pool: Vec::new(),
             cold_vfp_vec: Vec::new(),
             cold_loop_exits: Vec::new(),
             cold_vfp_loops: Vec::new(),
+            flush_gpr_pool: Vec::new(),
+            flush_vfp_pool: Vec::new(),
             block_offsets: Vec::new(),
             block_preload_offsets: Vec::new(),
             block_live_in_flags: Vec::new(),
@@ -778,6 +822,7 @@ impl CodegenScratch {
             vloc_gen: Vec::new(),
             last_use: Vec::new(),
             last_use_gen: Vec::new(),
+            next_call: Vec::new(),
             cur_gen: 1,
             temp_vreg: [u32::MAX; 16],
             reclaimed_up_to: 0,
@@ -815,9 +860,12 @@ impl CodegenScratch {
         self.cold_mem.clear();
         self.cold_fp.clear();
         self.cold_groups.clear();
+        self.cold_group_ops_pool.clear();
         self.cold_vfp_vec.clear();
         self.cold_loop_exits.clear();
         self.cold_vfp_loops.clear();
+        self.flush_gpr_pool.clear();
+        self.flush_vfp_pool.clear();
         self.block_offsets.clear();
         self.block_offsets.resize(block_count, u32::MAX);
         self.block_preload_offsets.clear();
@@ -990,6 +1038,7 @@ fn compile_ir_into_chunk(
     reg_cfg: RegCacheConfig,
     allow_ext_gprs: bool,
     sync_arm32_pins: bool,
+    precomputed_live_in: Option<&[FlagMask]>,
     reg_alloc: &mut RegAllocScratch,
     cg: &mut CodegenScratch,
     chunk: &mut CompiledChunk,
@@ -1002,6 +1051,7 @@ fn compile_ir_into_chunk(
         reg_cfg,
         allow_ext_gprs,
         sync_arm32_pins,
+        precomputed_live_in,
         reg_alloc,
         cg,
     );
@@ -1169,6 +1219,7 @@ fn emit_ir_function(
     reg_cfg: RegCacheConfig,
     allow_ext_gprs: bool,
     sync_arm32_pins: bool,
+    precomputed_live_in: Option<&[FlagMask]>,
     reg_alloc: &mut RegAllocScratch,
     cg: &mut CodegenScratch,
 ) -> (u32, bool) {
@@ -1189,12 +1240,17 @@ fn emit_ir_function(
     let mut spill_slots_reserved: u32 = 0;
     let mut force_rsp_spill = false;
 
-    compute_block_live_in_flags(
-        ir,
-        options.verify_return_pc,
-        &mut cg.block_live_in_flags,
-        &mut cg.block_live_in_flags_tmp,
-    );
+    if let Some(live_in) = precomputed_live_in.filter(|s| s.len() == ir.blocks.len()) {
+        cg.block_live_in_flags.clear();
+        cg.block_live_in_flags.extend_from_slice(live_in);
+    } else {
+        compute_block_live_in_flags(
+            ir,
+            options.verify_return_pc,
+            &mut cg.block_live_in_flags,
+            &mut cg.block_live_in_flags_tmp,
+        );
+    }
 
     // Emit with `spill_slots_reserved = 0` first so ARM32 functions with `<= 8` spills
     // use `ExecContext::ir_spill` (`frame_bytes == 0`, exact `sub rsp, 8` / `add rsp, 8; ret`
@@ -1263,7 +1319,8 @@ fn compute_block_live_in_flags(
                 Some(&IrOp::Branch { target_block }) => {
                     live_in.get(target_block as usize).copied().unwrap_or(FlagMask::NZCV)
                 }
-                Some(&IrOp::BranchCond { target_block, fallthrough_block, .. }) => live_in
+                Some(&IrOp::BranchCond { target_block, fallthrough_block, .. })
+                | Some(&IrOp::BranchZero { target_block, fallthrough_block, .. }) => live_in
                     .get(target_block as usize)
                     .copied()
                     .unwrap_or(FlagMask::NZCV)
@@ -1804,9 +1861,11 @@ struct ColdPageGroup {
     j_cross: usize,
     j_null: usize,
     resume_pos: usize,
-    entries: Vec<ColdGroupOp>,
+    ops_start: u32,
+    ops_len: u16,
 }
 
+#[derive(Clone, Copy)]
 enum ColdGroupOp {
     LoadInt { rel_disp: u32, width: IrWidth, signed: bool, big_endian: bool, dst: GroupIntDst },
     StoreInt { rel_disp: u32, width: IrWidth, big_endian: bool, src: GroupIntSrc },
@@ -1842,7 +1901,8 @@ struct ColdVfpVec {
     packed: u32,
     pre_slots: [Option<VfpSlot>; VFP_SLOTS],
     post_slots: [Option<VfpSlot>; VFP_SLOTS],
-    gpr_flushes: Vec<(GuestReg, u8)>,
+    gpr_start: u32,
+    gpr_len: u16,
     copy_rd_to_spill: Option<(VfpReg, u16)>,
 }
 
@@ -1855,8 +1915,10 @@ struct ColdLoopExit {
     j_exit: usize,
     target_block: u32,
     preload: bool,
-    gpr_flushes: Vec<(GuestReg, u8)>,
-    vfp_flushes: Vec<(u8, VfpReg)>,
+    gpr_start: u32,
+    gpr_len: u16,
+    vfp_start: u32,
+    vfp_len: u16,
 }
 
 struct FnEmitter<'a> {
@@ -1882,10 +1944,13 @@ struct FnEmitter<'a> {
     cold_mem: Vec<ColdSlowMem>,
     cold_fp: Vec<ColdSlowFp>,
     cold_groups: Vec<ColdPageGroup>,
+    cold_group_ops_pool: Vec<ColdGroupOp>,
     cold_stale: Option<ColdStaleCheck>,
     cold_vfp_vec: Vec<ColdVfpVec>,
     cold_loop_exits: Vec<ColdLoopExit>,
     cold_vfp_loops: Vec<ColdVfpLoop>,
+    flush_gpr_pool: Vec<(GuestReg, u8)>,
+    flush_vfp_pool: Vec<(u8, VfpReg)>,
     gpr_cache: HotRegCache,
     vfp_cache: VfpCache,
     locked_gpr_mask: u32,
@@ -1947,10 +2012,13 @@ fn emit_ir_function_attempt(
         cold_mem: std::mem::take(&mut cg.cold_mem),
         cold_fp: std::mem::take(&mut cg.cold_fp),
         cold_groups: std::mem::take(&mut cg.cold_groups),
+        cold_group_ops_pool: std::mem::take(&mut cg.cold_group_ops_pool),
         cold_stale: None,
         cold_vfp_vec: std::mem::take(&mut cg.cold_vfp_vec),
         cold_loop_exits: std::mem::take(&mut cg.cold_loop_exits),
         cold_vfp_loops: std::mem::take(&mut cg.cold_vfp_loops),
+        flush_gpr_pool: std::mem::take(&mut cg.flush_gpr_pool),
+        flush_vfp_pool: std::mem::take(&mut cg.flush_vfp_pool),
         gpr_cache: HotRegCache::new(reg_cfg),
         vfp_cache: VfpCache::default(),
         locked_gpr_mask: 0,
@@ -2040,17 +2108,12 @@ fn emit_ir_function_attempt(
         let ops_slice = &ir.ops[em.block_ops_start..em.block_ops_end];
         cg.reset_block_tracking(ops_slice.len());
         let mut last_call_rel: Option<u32> = None;
-        let mut first_call_rel = u32::MAX;
         for (rel, op) in ops_slice.iter().enumerate() {
             if matches!(op, IrOp::Nop) {
                 continue;
             }
             if matches!(op, IrOp::CallDirect { .. } | IrOp::CallIndirect { .. }) {
-                let r = rel as u32;
-                if r < first_call_rel {
-                    first_call_rel = r;
-                }
-                last_call_rel = Some(r);
+                last_call_rel = Some(rel as u32);
             }
             for u in op.use_vregs() {
                 if u.is_some() {
@@ -2060,26 +2123,31 @@ fn emit_ir_function_attempt(
         }
         if !allow_ext_gprs && !em.force_rsp_spill {
             if let Some(last_c) = last_call_rel {
+                let len = ops_slice.len();
+                cg.next_call.clear();
+                cg.next_call.resize(len, u32::MAX);
+                let mut cur_next = u32::MAX;
+                for rel in (0..len).rev() {
+                    cg.next_call[rel] = cur_next;
+                    if matches!(
+                        ops_slice[rel],
+                        IrOp::CallDirect { .. } | IrOp::CallIndirect { .. }
+                    ) {
+                        cur_next = rel as u32;
+                    }
+                }
                 for (rel, op) in ops_slice.iter().enumerate() {
                     if rel as u32 >= last_c {
                         break;
                     }
+                    let nc = cg.next_call[rel];
+                    if nc == u32::MAX {
+                        break;
+                    }
                     for d in op.def_vregs() {
-                        if d.is_some() {
-                            let lu = cg.get_last_use(d, em.block_gen);
-                            if lu > first_call_rel
-                                && ops_slice[(rel + 1)..(lu as usize).min(ops_slice.len())]
-                                    .iter()
-                                    .any(|o| {
-                                        matches!(
-                                            o,
-                                            IrOp::CallDirect { .. } | IrOp::CallIndirect { .. }
-                                        )
-                                    })
-                            {
-                                em.force_rsp_spill = true;
-                                break;
-                            }
+                        if d.is_some() && cg.get_last_use(d, em.block_gen) > nc {
+                            em.force_rsp_spill = true;
+                            break;
                         }
                     }
                     if em.force_rsp_spill {
@@ -2237,9 +2305,12 @@ fn emit_ir_function_attempt(
     cg.cold_mem = em.cold_mem;
     cg.cold_fp = em.cold_fp;
     cg.cold_groups = em.cold_groups;
+    cg.cold_group_ops_pool = em.cold_group_ops_pool;
     cg.cold_vfp_vec = em.cold_vfp_vec;
     cg.cold_loop_exits = em.cold_loop_exits;
     cg.cold_vfp_loops = em.cold_vfp_loops;
+    cg.flush_gpr_pool = em.flush_gpr_pool;
+    cg.flush_vfp_pool = em.flush_vfp_pool;
 
     (entry_local, needed, has_loop, saw_cross_call)
 }
@@ -2450,29 +2521,35 @@ impl<'a> FnEmitter<'a> {
         self.apply_spills(&out, n);
     }
 
-    fn snapshot_dirty_gprs(&self) -> Vec<(GuestReg, u8)> {
-        let mut out = Vec::new();
-        for g in 0..MAX_GUEST_REGS as u8 {
+    fn snapshot_dirty_gprs(&mut self) -> (u32, u16) {
+        let start = self.flush_gpr_pool.len();
+        let mut mask = self.gpr_cache.dirty_mask();
+        while mask != 0 {
+            let g = mask.trailing_zeros() as u8;
+            mask &= mask - 1;
             let gr = GuestReg(g);
-            if self.gpr_cache.pinned_host(gr).is_none() && self.gpr_cache.is_dirty(gr) {
+            if self.gpr_cache.pinned_host(gr).is_none() {
                 if let Some(h) = self.gpr_cache.lookup(gr) {
-                    out.push((gr, h));
+                    self.flush_gpr_pool.push((gr, h));
                 }
             }
         }
-        out
+        (start as u32, (self.flush_gpr_pool.len() - start) as u16)
     }
 
-    fn snapshot_dirty_vfp(&self) -> Vec<(u8, VfpReg)> {
-        let mut out = Vec::new();
-        for (i, slot) in self.vfp_cache.slots.iter().enumerate() {
-            if let Some(s) = *slot {
+    fn snapshot_dirty_vfp(&mut self) -> (u32, u16) {
+        let start = self.flush_vfp_pool.len();
+        let mut occ = self.vfp_cache.occupied_mask;
+        while occ != 0 {
+            let i = occ.trailing_zeros() as usize;
+            occ &= occ - 1;
+            if let Some(s) = self.vfp_cache.slots[i] {
                 if s.dirty {
-                    out.push((i as u8, s.reg));
+                    self.flush_vfp_pool.push((i as u8, s.reg));
                 }
             }
         }
-        out
+        (start as u32, (self.flush_vfp_pool.len() - start) as u16)
     }
 
     fn invalidate_gpr_mask(&mut self, host_mask: u32) {
@@ -2535,16 +2612,23 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn flush_vfp_unlocked(&mut self) {
+        let mut occ = self.vfp_cache.occupied_mask;
+        if occ == 0 {
+            return;
+        }
         let (ptr_reg, mut ptr_loaded) = match self.vfp_ptr_reg {
             Some(vp) => (vp, true),
             None => (RAX, false),
         };
-        for i in 0..VFP_SLOTS {
+        while occ != 0 {
+            let i = occ.trailing_zeros() as usize;
+            occ &= occ - 1;
             let xmm = VFP_BASE_XMM + i as u8;
             if (self.locked_vfp_mask & (1u16 << xmm)) != 0 {
                 continue;
             }
             if let Some(slot) = self.vfp_cache.slots[i].take() {
+                self.vfp_cache.occupied_mask &= !(1u16 << i);
                 if slot.dirty {
                     if !ptr_loaded {
                         self.buf.ldr_r64_mem(ptr_reg, RBX, offsets::CTX_VFP as i32);
@@ -2561,8 +2645,14 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn flush_vfp_all_using(&mut self, ptr_reg: u8, already_loaded: bool) {
+        let mut occ = self.vfp_cache.occupied_mask;
+        if occ == 0 {
+            return;
+        }
         let mut ptr_loaded = already_loaded;
-        for i in 0..VFP_SLOTS {
+        while occ != 0 {
+            let i = occ.trailing_zeros() as usize;
+            occ &= occ - 1;
             if let Some(slot) = self.vfp_cache.slots[i].take() {
                 if slot.dirty {
                     if !ptr_loaded {
@@ -2578,6 +2668,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
         }
+        self.vfp_cache.occupied_mask = 0;
     }
 
     fn flush_vfp_all(&mut self) {
@@ -2614,6 +2705,7 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                     self.vfp_cache.slots[i] = None;
+                    self.vfp_cache.occupied_mask &= !(1u16 << i);
                 }
             }
         }
@@ -2682,6 +2774,7 @@ impl<'a> FnEmitter<'a> {
         }
         let tick = self.vfp_cache.next_tick();
         self.vfp_cache.slots[idx] = Some(VfpSlot { reg, dirty: mark_dirty, last_use: tick });
+        self.vfp_cache.occupied_mask |= 1u16 << idx;
         xmm
     }
 
@@ -3747,27 +3840,44 @@ impl<'a> FnEmitter<'a> {
             }
 
             // Try in-place `FpUnary::Mov` / `FpBin` + `WriteGuestFp` folding.
-            if let Some(next_idx) = self.try_emit_fp_op_in_place(idx, end, cg) {
-                idx = next_idx;
-                continue;
+            if matches!(op, IrOp::FpUnary { op: FpUnaryOp::Mov, .. } | IrOp::FpBin { .. }) {
+                if let Some(next_idx) = self.try_emit_fp_op_in_place(idx, end, cg) {
+                    idx = next_idx;
+                    continue;
+                }
             }
 
             // Try in-place `FpMla + WriteGuestFp` folding (non-FMA round-then-add).
-            if let Some(next_idx) = self.try_emit_fp_mla_in_place(idx, end, cg) {
-                idx = next_idx;
-                continue;
+            if matches!(op, IrOp::FpMla { .. }) {
+                if let Some(next_idx) = self.try_emit_fp_mla_in_place(idx, end, cg) {
+                    idx = next_idx;
+                    continue;
+                }
             }
 
             // Try `EFLAGS` `Jcc` fusion for flag-setting ALU / LoadFusedAlu feeding BranchCond.
-            if let Some(next_idx) = self.try_emit_fused_branch_cond(b_idx, idx, end, cg) {
-                idx = next_idx;
-                continue;
+            if matches!(
+                op,
+                IrOp::Alu { set_flags, .. }
+                    | IrOp::AluImm { set_flags, .. }
+                    | IrOp::LoadFusedAlu { set_flags, .. }
+                    if !set_flags.is_empty()
+            ) {
+                if let Some(next_idx) = self.try_emit_fused_branch_cond(b_idx, idx, end, cg) {
+                    idx = next_idx;
+                    continue;
+                }
             }
 
             // Try direct-to-pinned/locked-GPR lowering for ALU / Load / post-index Load writes.
-            if let Some(next_idx) = self.try_emit_direct_write_gpr(idx, end, cg) {
-                idx = next_idx;
-                continue;
+            if matches!(
+                op,
+                IrOp::Alu { .. } | IrOp::AluImm { .. } | IrOp::Load { .. } | IrOp::LoadFusedAlu { .. }
+            ) {
+                if let Some(next_idx) = self.try_emit_direct_write_gpr(idx, end, cg) {
+                    idx = next_idx;
+                    continue;
+                }
             }
 
             // Fast paths for WriteGuestGpr: direct immediate store & uncached write before flush.
@@ -3898,7 +4008,7 @@ impl<'a> FnEmitter<'a> {
             self.vacate_temps(clobber, cg);
             self.invalidate_gpr_mask((1 << RCX) | (1 << RDX) | (1 << R10) | (1 << R11));
             let pre_slots = self.vfp_cache.slots;
-            let gpr_flushes = self.snapshot_dirty_gprs();
+            let (gpr_start, gpr_len) = self.snapshot_dirty_gprs();
             self.buf.ldr_r64_mem(RCX, RBX, offsets::CTX_FPSCR as i32);
             emit_test_mem32_imm(&mut self.buf, RCX, 0x0007_0000);
             let j_vec = self.buf.jcc_rel32(cc::NZ);
@@ -3909,7 +4019,8 @@ impl<'a> FnEmitter<'a> {
                 packed,
                 pre_slots,
                 post_slots: pre_slots,
-                gpr_flushes,
+                gpr_start,
+                gpr_len,
                 copy_rd_to_spill: None,
             });
             return Some(idx + 1);
@@ -3922,7 +4033,7 @@ impl<'a> FnEmitter<'a> {
         self.vacate_temps(clobber, cg);
         self.invalidate_gpr_mask((1 << RCX) | (1 << RDX) | (1 << R10) | (1 << R11));
         let pre_slots = self.vfp_cache.slots;
-        let gpr_flushes = self.snapshot_dirty_gprs();
+        let (gpr_start, gpr_len) = self.snapshot_dirty_gprs();
         self.buf.ldr_r64_mem(RCX, RBX, offsets::CTX_FPSCR as i32);
         emit_test_mem32_imm(&mut self.buf, RCX, 0x0007_0000);
         let j_vec = self.buf.jcc_rel32(cc::NZ);
@@ -3963,7 +4074,8 @@ impl<'a> FnEmitter<'a> {
             packed,
             pre_slots,
             post_slots,
-            gpr_flushes,
+            gpr_start,
+            gpr_len,
             copy_rd_to_spill,
         });
         Some(seq_end)
@@ -4270,7 +4382,8 @@ impl<'a> FnEmitter<'a> {
         // `R10 = host_ptr` pointing directly to guest address `base + min_disp`.
         self.buf.lea_r64_sib(R10, RDX, RAX, 1, 0);
 
-        let mut cold_entries = Vec::with_capacity(member_count as usize);
+        let ops_start = self.cold_group_ops_pool.len();
+        self.cold_group_ops_pool.reserve(member_count as usize);
         let mut k = g_start;
         while k <= g_last {
             let off = k - g_start;
@@ -4320,14 +4433,14 @@ impl<'a> FnEmitter<'a> {
                                             RBX,
                                             (offsets::CTX_R0 as i32) + (gr.0 as i32) * 4,
                                         );
-                                        cold_entries.push(ColdGroupOp::LoadInt {
+                                        self.cold_group_ops_pool.push(ColdGroupOp::LoadInt {
                                             rel_disp: rel_disp as u32,
                                             width: IrWidth::W32,
                                             signed: false,
                                             big_endian: false,
                                             dst: GroupIntDst::GuestMem(gr),
                                         });
-                                        cold_entries.push(ColdGroupOp::LoadInt {
+                                        self.cold_group_ops_pool.push(ColdGroupOp::LoadInt {
                                             rel_disp: rel_disp2 as u32,
                                             width: IrWidth::W32,
                                             signed: false,
@@ -4343,7 +4456,7 @@ impl<'a> FnEmitter<'a> {
                             }
                             if let Some(p) = self.gpr_cache.pinned_host(gr) {
                                 emit_mem_load(&mut self.buf, p, R10, rel_disp, width, signed, big_endian);
-                                cold_entries.push(ColdGroupOp::LoadInt {
+                                self.cold_group_ops_pool.push(ColdGroupOp::LoadInt {
                                     rel_disp: rel_disp as u32,
                                     width,
                                     signed,
@@ -4353,7 +4466,7 @@ impl<'a> FnEmitter<'a> {
                             } else {
                                 emit_mem_load(&mut self.buf, RAX, R10, rel_disp, width, signed, big_endian);
                                 self.store_guest_to_backing(gr, RAX);
-                                cold_entries.push(ColdGroupOp::LoadInt {
+                                self.cold_group_ops_pool.push(ColdGroupOp::LoadInt {
                                     rel_disp: rel_disp as u32,
                                     width,
                                     signed,
@@ -4372,7 +4485,7 @@ impl<'a> FnEmitter<'a> {
                         self.store_spill_r32(s, RAX);
                         cg.set_vloc(dst, VLoc::Spill { slot: s, width }, self.block_gen);
                         cg.schedule_release(dst, self.block_gen);
-                        cold_entries.push(ColdGroupOp::LoadInt {
+                        self.cold_group_ops_pool.push(ColdGroupOp::LoadInt {
                             rel_disp: rel_disp as u32,
                             width,
                             signed,
@@ -4382,7 +4495,7 @@ impl<'a> FnEmitter<'a> {
                     } else {
                         // Dead load (still executed for MMIO consistency).
                         emit_mem_load(&mut self.buf, RAX, R10, rel_disp, width, signed, big_endian);
-                        cold_entries.push(ColdGroupOp::LoadInt {
+                        self.cold_group_ops_pool.push(ColdGroupOp::LoadInt {
                             rel_disp: rel_disp as u32,
                             width,
                             signed,
@@ -4428,13 +4541,13 @@ impl<'a> FnEmitter<'a> {
                                                 (offsets::CTX_R0 as i32) + (gr.0 as i32) * 4,
                                             );
                                             self.buf.str_r64_mem(RAX, R10, rel_disp);
-                                            cold_entries.push(ColdGroupOp::StoreInt {
+                                            self.cold_group_ops_pool.push(ColdGroupOp::StoreInt {
                                                 rel_disp: rel_disp as u32,
                                                 width: IrWidth::W32,
                                                 big_endian: false,
                                                 src: GroupIntSrc::GuestMem(gr),
                                             });
-                                            cold_entries.push(ColdGroupOp::StoreInt {
+                                            self.cold_group_ops_pool.push(ColdGroupOp::StoreInt {
                                                 rel_disp: rel_disp2 as u32,
                                                 width: IrWidth::W32,
                                                 big_endian: false,
@@ -4475,7 +4588,7 @@ impl<'a> FnEmitter<'a> {
                         }
                         other => panic!("unexpected Store src in page_group: {other:?}"),
                     };
-                    cold_entries.push(ColdGroupOp::StoreInt {
+                    self.cold_group_ops_pool.push(ColdGroupOp::StoreInt {
                         rel_disp: rel_disp as u32,
                         width,
                         big_endian,
@@ -4491,7 +4604,7 @@ impl<'a> FnEmitter<'a> {
                         None => (XMM0, false),
                     };
                     emit_fp_load_from_ptr(&mut self.buf, xmm, R10, rel_disp, double, big_endian, RAX);
-                    cold_entries.push(ColdGroupOp::LoadFp {
+                    self.cold_group_ops_pool.push(ColdGroupOp::LoadFp {
                         rel_disp: rel_disp as u32,
                         double,
                         big_endian,
@@ -4510,7 +4623,7 @@ impl<'a> FnEmitter<'a> {
                     let rel_disp = disp.wrapping_sub(info.min_disp);
                     let xmm = cg.pg_fp_xmm[off].expect("StoreFp XMM must be preloaded");
                     emit_fp_store_to_ptr(&mut self.buf, R10, rel_disp, xmm, double, big_endian, RAX);
-                    cold_entries.push(ColdGroupOp::StoreFp {
+                    self.cold_group_ops_pool.push(ColdGroupOp::StoreFp {
                         rel_disp: rel_disp as u32,
                         double,
                         big_endian,
@@ -4534,13 +4647,15 @@ impl<'a> FnEmitter<'a> {
             k += 1;
         }
 
+        let ops_len = (self.cold_group_ops_pool.len() - ops_start) as u16;
         self.free_temp_gpr(R10);
         let resume_pos = self.buf.pos();
         self.cold_groups.push(ColdPageGroup {
             j_cross,
             j_null,
             resume_pos,
-            entries: cold_entries,
+            ops_start: ops_start as u32,
+            ops_len,
         });
         Some(g_last + 1)
     }
@@ -4751,15 +4866,17 @@ impl<'a> FnEmitter<'a> {
             // Taken exits the loop via cold tail (flags are dead on taken_blk!).
             self.flush_gpr_unlocked();
             self.flush_vfp_unlocked();
-            let gpr_flushes = self.snapshot_dirty_gprs();
-            let vfp_flushes = self.snapshot_dirty_vfp();
+            let (gpr_start, gpr_len) = self.snapshot_dirty_gprs();
+            let (vfp_start, vfp_len) = self.snapshot_dirty_vfp();
             let j_exit = self.buf.jcc_rel32(take_cc);
             self.cold_loop_exits.push(ColdLoopExit {
                 j_exit,
                 target_block: taken_blk,
                 preload: true,
-                gpr_flushes,
-                vfp_flushes,
+                gpr_start,
+                gpr_len,
+                vfp_start,
+                vfp_len,
             });
             let body_pos = self.active_loop.as_ref().unwrap().body_pos;
             self.buf.jmp_to(body_pos);
@@ -5132,6 +5249,7 @@ impl<'a> FnEmitter<'a> {
                 | IrOp::Return { .. }
                 | IrOp::Branch { .. }
                 | IrOp::BranchCond { .. }
+                | IrOp::BranchZero { .. }
                 | IrOp::Svc { .. }
                 | IrOp::Interpret { .. }
         )
@@ -5937,49 +6055,53 @@ impl<'a> FnEmitter<'a> {
             }
             IrOp::BudgetCheck { guest_pc, count } => {
                 if self.options.emit_budget_checks {
-                    let gpr_flushes = if self.active_loop.is_some() {
-                        let mut out = self.snapshot_dirty_gprs();
+                    let (gpr_start, _) = self.snapshot_dirty_gprs();
+                    let gpr_start = gpr_start as usize;
+                    if self.active_loop.is_some() {
                         let mut mask = self.gpr_cache.resident_mask();
                         while mask != 0 {
                             let g = mask.trailing_zeros() as u8;
                             mask &= mask - 1;
                             let gr = GuestReg(g);
                             if self.gpr_cache.pinned_host(gr).is_none()
-                                && !out.iter().any(|&(eg, _)| eg == gr)
+                                && !self.flush_gpr_pool[gpr_start..].iter().any(|&(eg, _)| eg == gr)
                             {
                                 if let Some(h) = self.gpr_cache.lookup(gr) {
                                     if (self.locked_gpr_mask & (1u32 << h)) != 0 {
-                                        out.push((gr, h));
+                                        self.flush_gpr_pool.push((gr, h));
                                     }
                                 }
                             }
                         }
-                        out
-                    } else {
-                        self.snapshot_dirty_gprs()
-                    };
-                    let vfp_flushes = if self.active_loop.is_some() {
-                        let mut out = Vec::new();
-                        for (i, slot) in self.vfp_cache.slots.iter().enumerate() {
-                            if let Some(s) = *slot {
+                    }
+                    let gpr_len = (self.flush_gpr_pool.len() - gpr_start) as u16;
+                    let vfp_start = self.flush_vfp_pool.len();
+                    if self.active_loop.is_some() {
+                        let mut occ = self.vfp_cache.occupied_mask;
+                        while occ != 0 {
+                            let i = occ.trailing_zeros() as usize;
+                            occ &= occ - 1;
+                            if let Some(s) = self.vfp_cache.slots[i] {
                                 let xmm = VFP_BASE_XMM + i as u8;
                                 if s.dirty || (self.locked_vfp_mask & (1u16 << xmm)) != 0 {
-                                    out.push((i as u8, s.reg));
+                                    self.flush_vfp_pool.push((i as u8, s.reg));
                                 }
                             }
                         }
-                        out
                     } else {
-                        self.snapshot_dirty_vfp()
-                    };
+                        let _ = self.snapshot_dirty_vfp();
+                    }
+                    let vfp_len = (self.flush_vfp_pool.len() - vfp_start) as u16;
                     self.buf.alu_r32_imm32(X64Alu::Sub, R14, count as i32);
                     let disp_pos = self.buf.jcc_rel32(cc::L);
                     self.budget_exits.push(BudgetExit {
                         disp_pos,
                         guest_pc,
                         count,
-                        gpr_flushes,
-                        vfp_flushes,
+                        gpr_start: gpr_start as u32,
+                        gpr_len,
+                        vfp_start: vfp_start as u32,
+                        vfp_len,
                     });
                 }
             }
@@ -6103,16 +6225,18 @@ impl<'a> FnEmitter<'a> {
                 } else if fall_is_back {
                     self.flush_gpr_unlocked();
                     self.flush_vfp_unlocked();
-                    let gpr_flushes = self.snapshot_dirty_gprs();
-                    let vfp_flushes = self.snapshot_dirty_vfp();
+                    let (gpr_start, gpr_len) = self.snapshot_dirty_gprs();
+                    let (vfp_start, vfp_len) = self.snapshot_dirty_vfp();
                     let x86_cc = self.emit_cond_test(cond);
                     let j_exit = self.buf.jcc_rel32(x86_cc);
                     self.cold_loop_exits.push(ColdLoopExit {
                         j_exit,
                         target_block,
                         preload: true,
-                        gpr_flushes,
-                        vfp_flushes,
+                        gpr_start,
+                        gpr_len,
+                        vfp_start,
+                        vfp_len,
                     });
                     let body_pos = self.active_loop.as_ref().unwrap().body_pos;
                     self.buf.jmp_to(body_pos);
@@ -6138,6 +6262,79 @@ impl<'a> FnEmitter<'a> {
                     self.flush_gpr_all();
                     self.flush_vfp_all();
                     let x86_cc = self.emit_cond_test(cond);
+                    let p = self.buf.jcc_rel32(x86_cc);
+                    self.block_patches.push(BlockPatch {
+                        disp_pos: p,
+                        target_block,
+                        preload: true,
+                    });
+                    self.emit_fallthrough_jump(b_idx, fallthrough_block, true);
+                }
+            }
+            IrOp::ClearExclusive => {
+                self.buf.str_imm8_mem(RBX, offsets::CTX_EXCLUSIVE as i32, 0);
+            }
+            IrOp::SetExclusive { addr } => {
+                let (r_addr, owned) = self.read_vreg(addr, IrWidth::W32, 0, cg);
+                self.buf.str_imm8_mem(RBX, offsets::CTX_EXCLUSIVE as i32, 1);
+                self.buf.str_r32_mem(r_addr, RBX, offsets::CTX_EXCL_ADDR as i32);
+                if owned {
+                    self.free_temp_gpr(r_addr);
+                }
+            }
+            IrOp::CheckAndClearExclusive { dst, addr } => {
+                self.vacate_temps(1 << RAX, cg);
+                let (r_addr, addr_owned) = self.read_vreg(addr, IrWidth::W32, 1 << RAX, cg);
+                let r_tmp = self.alloc_temp_or_spill((1 << RAX) | (1 << r_addr), cg);
+                self.buf.ldr_u8_mem(RAX, RBX, offsets::CTX_EXCLUSIVE as i32);
+                self.buf.str_imm8_mem(RBX, offsets::CTX_EXCLUSIVE as i32, 0);
+                self.buf.test_r32_r32(RAX, RAX);
+                self.buf.mov_r32_imm32(RAX, 0);
+                let j_done = self.buf.jcc_rel32(cc::Z);
+                self.buf.ldr_r32_mem(r_tmp, RBX, offsets::CTX_EXCL_ADDR as i32);
+                self.buf.alu_r32_r32(X64Alu::Cmp, r_tmp, r_addr);
+                self.buf.mov_r32_imm32(r_tmp, 1);
+                self.buf.cmovcc_r32_r32(cc::E, RAX, r_tmp);
+                let done_pos = self.buf.pos();
+                self.buf.patch_rel32(j_done, done_pos);
+                self.free_temp_gpr(r_tmp);
+                if addr_owned {
+                    self.free_temp_gpr(r_addr);
+                }
+                self.bind_def_temp(dst, RAX, IrWidth::W32, cg);
+            }
+            IrOp::BranchZero { src, invert, width, target_block, fallthrough_block } => {
+                self.flush_gpr_all();
+                self.vacate_temps(1 << RAX, cg);
+                self.flush_vfp_all();
+                self.load_vreg_into(RAX, src, width, cg);
+                if width == IrWidth::W64 {
+                    self.buf.test_r64_r64(RAX, RAX);
+                } else {
+                    self.buf.test_r32_r32(RAX, RAX);
+                }
+                let x86_cc = if invert { cc::NZ } else { cc::Z };
+                if self.loop_back_override.is_some() && target_block as usize == b_idx {
+                    let p = self.buf.jcc_rel32(x86_cc);
+                    self.buf.patch_rel32(p, self.loop_back_override.unwrap());
+                    self.emit_fallthrough_jump(b_idx, fallthrough_block, true);
+                } else if self.loop_back_override.is_some() && fallthrough_block as usize == b_idx {
+                    let p = self.buf.jcc_rel32(x86_cc);
+                    self.block_patches.push(BlockPatch {
+                        disp_pos: p,
+                        target_block,
+                        preload: true,
+                    });
+                    self.buf.jmp_to(self.loop_back_override.unwrap());
+                } else if target_block as usize == b_idx + 1 && fallthrough_block != target_block {
+                    let inv_cc = if invert { cc::Z } else { cc::NZ };
+                    let p = self.buf.jcc_rel32(inv_cc);
+                    self.block_patches.push(BlockPatch {
+                        disp_pos: p,
+                        target_block: fallthrough_block,
+                        preload: true,
+                    });
+                } else {
                     let p = self.buf.jcc_rel32(x86_cc);
                     self.block_patches.push(BlockPatch {
                         disp_pos: p,
@@ -8636,12 +8833,15 @@ impl<'a> FnEmitter<'a> {
 
         // 3. Coalesced PageTable `page_group` cold fallbacks (exact guest order).
         let cold_groups = std::mem::take(&mut self.cold_groups);
-        for grp in cold_groups {
+        let group_ops_pool = std::mem::take(&mut self.cold_group_ops_pool);
+        for grp in &cold_groups {
             let slow_pos = self.buf.pos();
             self.buf.patch_rel32(grp.j_cross, slow_pos);
             self.buf.patch_rel32(grp.j_null, slow_pos);
             let mut cur_off = 0i64;
-            for entry in grp.entries {
+            let gs = grp.ops_start as usize;
+            let ge = gs + grp.ops_len as usize;
+            for &entry in &group_ops_pool[gs..ge] {
                 match entry {
                     ColdGroupOp::LoadInt { rel_disp, width, signed, big_endian, dst } => {
                         let delta = (rel_disp as i64) - cur_off;
@@ -8742,10 +8942,14 @@ impl<'a> FnEmitter<'a> {
         }
 
         // 4. Cold VFP short-vector helper tails.
+        let flush_gpr_pool = std::mem::take(&mut self.flush_gpr_pool);
+        let flush_vfp_pool = std::mem::take(&mut self.flush_vfp_pool);
         let cold_vfp_vec = std::mem::take(&mut self.cold_vfp_vec);
         for cv in cold_vfp_vec {
             self.buf.patch_rel32(cv.j_vec, self.buf.pos());
-            for (g, h) in cv.gpr_flushes {
+            let gs = cv.gpr_start as usize;
+            let ge = gs + cv.gpr_len as usize;
+            for &(g, h) in &flush_gpr_pool[gs..ge] {
                 self.store_guest_to_backing(g, h);
             }
             let mut ptr_loaded = false;
@@ -8800,12 +9004,16 @@ impl<'a> FnEmitter<'a> {
         let cold_exits = std::mem::take(&mut self.cold_loop_exits);
         for ce in cold_exits {
             self.buf.patch_rel32(ce.j_exit, self.buf.pos());
-            for (g, h) in ce.gpr_flushes {
+            let gs = ce.gpr_start as usize;
+            let ge = gs + ce.gpr_len as usize;
+            for &(g, h) in &flush_gpr_pool[gs..ge] {
                 self.store_guest_to_backing(g, h);
             }
-            if !ce.vfp_flushes.is_empty() {
+            let vs = ce.vfp_start as usize;
+            let ve = vs + ce.vfp_len as usize;
+            if vs < ve {
                 self.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
-                for (slot_idx, reg) in ce.vfp_flushes {
+                for &(slot_idx, reg) in &flush_vfp_pool[vs..ve] {
                     let xmm = VFP_BASE_XMM + slot_idx;
                     if reg.is_double() {
                         self.buf.movsd_store(RAX, reg.byte_offset(), xmm);
@@ -8880,12 +9088,16 @@ impl<'a> FnEmitter<'a> {
             let exits = std::mem::take(&mut self.budget_exits);
             for be in exits {
                 self.buf.patch_rel32(be.disp_pos, self.buf.pos());
-                for (g, h) in be.gpr_flushes {
+                let gs = be.gpr_start as usize;
+                let ge = gs + be.gpr_len as usize;
+                for &(g, h) in &flush_gpr_pool[gs..ge] {
                     self.store_guest_to_backing(g, h);
                 }
-                if !be.vfp_flushes.is_empty() {
+                let vs = be.vfp_start as usize;
+                let ve = vs + be.vfp_len as usize;
+                if vs < ve {
                     self.buf.ldr_r64_mem(RAX, RBX, offsets::CTX_VFP as i32);
-                    for (slot_idx, reg) in be.vfp_flushes {
+                    for &(slot_idx, reg) in &flush_vfp_pool[vs..ve] {
                         let xmm = VFP_BASE_XMM + slot_idx;
                         if reg.is_double() {
                             self.buf.movsd_store(RAX, reg.byte_offset(), xmm);
@@ -8904,6 +9116,14 @@ impl<'a> FnEmitter<'a> {
             }
             self.buf.str_imm32_mem(RBX, offsets::CTX_EXIT as i32, EXIT_BUDGET);
         }
+        self.cold_groups = cold_groups;
+        self.cold_group_ops_pool = group_ops_pool;
+        self.flush_gpr_pool = flush_gpr_pool;
+        self.flush_vfp_pool = flush_vfp_pool;
+        self.cold_groups.clear();
+        self.cold_group_ops_pool.clear();
+        self.flush_gpr_pool.clear();
+        self.flush_vfp_pool.clear();
     }
 }
 

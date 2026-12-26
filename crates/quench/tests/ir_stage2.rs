@@ -3476,3 +3476,368 @@ fn emit_x64_vfp_ptr_live_clobber_after_vcmp_vmrs_and_ldr_jump() {
         &ram,
     );
 }
+
+// ---------------------------------------------------------------------------
+// 11. Native Exclusive-Monitor Ops (CLREX / LDREX* / STREX*) & Lazy Reuse
+// ---------------------------------------------------------------------------
+
+const fn clrex() -> u32 {
+    0xF57F_F01F
+}
+
+const fn ldrex(cond: u32, size: u32, rn: u32, rd: u32) -> u32 {
+    (cond << 28) | 0x0190_0F9F | ((size & 3) << 21) | (rn << 16) | (rd << 12)
+}
+
+const fn strex(cond: u32, size: u32, rn: u32, rd: u32, rm: u32) -> u32 {
+    (cond << 28) | 0x0180_0F90 | ((size & 3) << 21) | (rn << 16) | (rd << 12) | rm
+}
+
+const fn mrs_cpsr(cond: u32, rd: u32) -> u32 {
+    (cond << 28) | 0x010F_0000 | (rd << 12)
+}
+
+#[test]
+fn diff_exclusive_monitor_all_widths_aliasing_flags_and_modes() {
+    let mut b = Builder::new(BASE);
+
+    // 1. All widths (W32, W8, W16, D) success + back-to-back fail + mismatch clears monitor + CLREX.
+    let fn_all = b.addr();
+    // W32: LDREX r2, [r0]; STREX r3, r4, [r0] (expect ok=0), then STREX r5, r6, [r0] (expect fail=1).
+    b.arm(ldrex(AL, 0b00, 0, 2));
+    b.arm(strex(AL, 0b00, 0, 3, 4));
+    b.arm(strex(AL, 0b00, 0, 5, 6));
+    // Mismatch clears monitor: LDREX r7, [r0]; STREX r8, r6, [r1] (fail=1, clears);
+    // subsequent STREX r9, r6, [r0] MUST also fail (1) and leave [r0] == r4!
+    b.arm(ldrex(AL, 0b00, 0, 7));
+    b.arm(strex(AL, 0b00, 1, 8, 6));
+    b.arm(strex(AL, 0b00, 0, 9, 6));
+    // CLREX clears monitor: LDREX r7, [r0]; CLREX; STREX r10, r6, [r0] (fail=1).
+    b.arm(ldrex(AL, 0b00, 0, 7));
+    b.arm(clrex());
+    b.arm(strex(AL, 0b00, 0, 10, 6));
+    // W8: LDREXB r11, [r1]; STREXB r12, r4, [r1] (ok=0).
+    b.arm(ldrex(AL, 0b10, 1, 11));
+    b.arm(strex(AL, 0b10, 1, 12, 4));
+    b.arm(bx(AL, 14));
+
+    // 2. Halfword + Doubleword + aliasing edge cases (LDREXD rd==rn, rd+1==rn; STREX rd==rn, rd==rm; STREXD rd==rm, rd==rm+1).
+    let fn_alias = b.addr();
+    // W16: LDREXH r2, [r0]; STREXH r2, r3, [r0] (rd unused for src).
+    b.arm(ldrex(AL, 0b11, 0, 2));
+    b.arm(strex(AL, 0b11, 0, 4, 3));
+    // STREX with rd == rm == rn (must still read addr/val before storing status 0 to r5!).
+    b.arm(ldrex(AL, 0b00, 5, 6));
+    b.arm(strex(AL, 0b00, 5, 5, 5));
+    // LDREXD r8, r9, [r8] (rd == rn) and STREXD r10, r10, r11, [r1] (rd == rm).
+    b.arm(ldrex(AL, 0b01, 8, 8));
+    b.arm(strex(AL, 0b01, 1, 10, 10));
+    // LDREXD r6, r7, [r7] (rd + 1 == rn) and STREXD r11, r10, r11, [r12] (rd == rm + 1).
+    b.arm(ldrex(AL, 0b01, 7, 6));
+    b.arm(strex(AL, 0b01, 12, 11, 10));
+    b.arm(bx(AL, 14));
+
+    // 3. CPSR preservation across CLREX, LDREX, STREX (success & fail), and conditional STREXNE (taken & skipped).
+    let fn_flags = b.addr();
+    // Set N=1, Z=0, C=1, V=1 via r2 = 0x8000_0000 - 1 (0x7FFF_FFFF -> actually N=0, C=1, V=1);
+    // use r2 = 0x7FFF_FFFF + 1 -> N=1, Z=0, C=0, V=1.
+    b.arm(dp_reg_imm(AL, OP_ADD, true, 2, 12, 3, LSL, 0)); // sets NZCV from init r2 + r3
+    b.arm(ldrex(AL, 0b00, 0, 4));
+    b.arm(mrs_cpsr(AL, 5)); // flags after LDREX
+    b.arm(strex(AL, 0b00, 0, 6, 7)); // success path (ok=0)
+    b.arm(mrs_cpsr(AL, 8)); // flags after STREX success
+    b.arm(strex(AL, 0b00, 0, 9, 7)); // fail path (fail=1)
+    b.arm(mrs_cpsr(AL, 10)); // flags after STREX fail
+    b.arm(ldrex(AL, 0b00, 0, 4));
+    // Conditional STREXNE skipped when Z==1; armed monitor must remain valid!
+    b.arm(strex(NE, 0b00, 0, 11, 7));
+    b.arm(clrex());
+    b.arm(mrs_cpsr(AL, 12)); // flags after CLREX
+    b.arm(bx(AL, 14));
+
+    // 4. Conditional STREXNE actually skipped preserves monitor until unconditional STREX succeeds.
+    let fn_cond_keep = b.addr();
+    b.arm(dp_imm(AL, OP_CMP, true, 2, 0, 0, 0)); // Z=1 when r2 == 0
+    b.arm(ldrex(AL, 0b00, 0, 4));
+    b.arm(strex(NE, 0b00, 0, 5, 6)); // skipped when Z==1 -> monitor stays armed!
+    b.arm(strex(EQ, 0b00, 0, 7, 8)); // taken when Z==1 -> succeeds (r7=0, [r0]=r8)
+    b.arm(mrs_cpsr(AL, 9));
+    b.arm(bx(AL, 14));
+
+    // 5. Guarded invalid encodings (`rd == 15`, `LDREXD rd=14`, `STREXD rm=14`) still Interpret.
+    let fn_guard_rd15 = b.addr();
+    b.arm(ldrex(AL, 0b00, 0, 15));
+    b.arm(bx(AL, 14));
+    let fn_guard_ldrexd14 = b.addr();
+    b.arm(ldrex(AL, 0b01, 0, 14));
+    b.arm(bx(AL, 14));
+    let fn_guard_strexd14 = b.addr();
+    b.arm(strex(AL, 0b01, 0, 2, 14));
+    b.arm(bx(AL, 14));
+
+    let program = Program::new(
+        Segment::new(BASE, b.bytes),
+        vec![
+            (fn_all, SeedSource::Entry),
+            (fn_alias, SeedSource::Entry),
+            (fn_flags, SeedSource::Entry),
+            (fn_cond_keep, SeedSource::Entry),
+            (fn_guard_rd15, SeedSource::Entry),
+            (fn_guard_ldrexd14, SeedSource::Entry),
+            (fn_guard_strexd14, SeedSource::Entry),
+        ],
+    );
+
+    let mut ram = RamInit::default();
+    ram.write_heap_u32(HEAP, 0x1122_3344);
+    ram.write_heap_u32(HEAP + 0x10, 0xAABB_CCDD);
+    ram.write_heap_u32(HEAP + 0x20, 0xDEAD_BEEF);
+    ram.write_heap_u32(HEAP + 0x24, 0xCAFE_BABE);
+    ram.write_heap_u32(HEAP + 0x30, 0x1357_2468);
+    ram.write_heap_u32(HEAP + 0x34, 0x9ACE_0246);
+    ram.write_heap_u32(HEAP + 0x40, 0x0000_9999);
+
+    let mut init1 = InitState::default();
+    init1.r[0] = HEAP;
+    init1.r[1] = HEAP + 0x10;
+    init1.r[4] = 0x5566_7788;
+    init1.r[6] = 0x99AA_BBCC;
+    let s1 = assert_direct_eq_ir(
+        "exclusive_all/pagetable",
+        &program,
+        fn_all,
+        &init1,
+        &ram,
+        CompileOptions::ir_default(),
+    );
+    assert_eq!(s1.r[2], 0x1122_3344);
+    assert_eq!(s1.r[3], 0);
+    assert_eq!(s1.r[5], 1);
+    assert_eq!(s1.r[8], 1);
+    assert_eq!(s1.r[9], 1);
+    assert_eq!(s1.r[10], 1);
+    assert_eq!(s1.r[11], 0xDD);
+    assert_eq!(s1.r[12], 0);
+    assert_eq!(s1.interpreted.len(), 0);
+    assert_eq!(u32::from_le_bytes(s1.heap[0..4].try_into().unwrap()), 0x5566_7788);
+    assert_eq!(s1.heap[0x10], 0x88);
+    assert_direct_eq_ir_all_modes("exclusive_all", &program, fn_all, &init1, &ram);
+
+    let mut init2 = InitState::default();
+    init2.r[0] = HEAP + 0x40;
+    init2.r[1] = HEAP + 0x20;
+    init2.r[3] = 0xBEEF_1234;
+    init2.r[5] = HEAP;
+    init2.r[7] = HEAP + 0x30;
+    init2.r[8] = HEAP + 0x20;
+    init2.r[10] = 0x1111_2222;
+    init2.r[11] = 0x3333_4444;
+    init2.r[12] = HEAP + 0x30;
+    let s2 = assert_direct_eq_ir(
+        "exclusive_alias/pagetable",
+        &program,
+        fn_alias,
+        &init2,
+        &ram,
+        CompileOptions::ir_default(),
+    );
+    assert_eq!(s2.r[4], 0);
+    assert_eq!(s2.r[5], 0); // STREX rd==rn==rm succeeded -> rd=0
+    assert_eq!(s2.r[8], 0xDEAD_BEEF);
+    assert_eq!(s2.r[9], 0xCAFE_BABE);
+    assert_eq!(s2.r[10], 0); // STREXD rd==rm succeeded -> rd=0
+    assert_eq!(s2.r[6], 0x1357_2468);
+    assert_eq!(s2.r[7], 0x9ACE_0246);
+    assert_eq!(s2.r[11], 0); // STREXD rd==rm+1 succeeded -> rd=0
+    assert_eq!(s2.interpreted.len(), 0);
+    assert_direct_eq_ir_all_modes("exclusive_alias", &program, fn_alias, &init2, &ram);
+
+    let mut init3 = InitState::default();
+    init3.r[0] = HEAP;
+    init3.r[2] = 0x7FFF_FFFF;
+    init3.r[3] = 1; // N=1, Z=0, C=0, V=1 -> 0x9000_0000
+    init3.r[7] = 0xFEED_FACE;
+    let s3 = assert_direct_eq_ir(
+        "exclusive_flags/pagetable",
+        &program,
+        fn_flags,
+        &init3,
+        &ram,
+        CompileOptions::ir_default(),
+    );
+    assert_eq!(s3.r[5] & 0xF000_0000, 0x9000_0000);
+    assert_eq!(s3.r[8] & 0xF000_0000, 0x9000_0000);
+    assert_eq!(s3.r[10] & 0xF000_0000, 0x9000_0000);
+    assert_eq!(s3.r[12] & 0xF000_0000, 0x9000_0000);
+    assert_eq!(s3.r[6], 0);
+    assert_eq!(s3.r[9], 1);
+    assert_eq!(s3.interpreted.len(), 0);
+    assert_direct_eq_ir_all_modes("exclusive_flags", &program, fn_flags, &init3, &ram);
+
+    let mut init4 = InitState::default();
+    init4.r[0] = HEAP;
+    init4.r[2] = 0; // Z=1
+    init4.r[5] = 0xAAAA_AAAA;
+    init4.r[6] = 0x1111_1111;
+    init4.r[8] = 0x2222_2222;
+    let s4 = assert_direct_eq_ir(
+        "exclusive_cond_keep/pagetable",
+        &program,
+        fn_cond_keep,
+        &init4,
+        &ram,
+        CompileOptions::ir_default(),
+    );
+    assert_eq!(s4.r[5], 0xAAAA_AAAA); // STREXNE skipped
+    assert_eq!(s4.r[7], 0); // STREXEQ succeeded
+    assert_eq!(u32::from_le_bytes(s4.heap[0..4].try_into().unwrap()), 0x2222_2222);
+    assert_eq!(s4.r[9] & 0xF000_0000, 0x6000_0000); // Z=1, C=1 preserved
+    assert_eq!(s4.interpreted.len(), 0);
+    assert_direct_eq_ir_all_modes("exclusive_cond_keep", &program, fn_cond_keep, &init4, &ram);
+
+    for (name, g_fn) in [
+        ("guard_rd15", fn_guard_rd15),
+        ("guard_ldrexd14", fn_guard_ldrexd14),
+        ("guard_strexd14", fn_guard_strexd14),
+    ] {
+        let sg = assert_direct_eq_ir(
+            name,
+            &program,
+            g_fn,
+            &init1,
+            &ram,
+            CompileOptions::ir_default(),
+        );
+        assert_eq!(sg.interpreted.len(), 1, "{name} must still interpret");
+    }
+}
+
+#[test]
+fn ir_a64_exclusive_ops_structural_and_flag_preservation() {
+    let mut b = Builder::new(BASE);
+    let entry = b.addr();
+    b.arm(dp_imm(AL, OP_CMP, true, 0, 0, 0, 0));
+    b.arm(ldrex(AL, 0b00, 0, 2));
+    b.arm(strex(AL, 0b00, 0, 3, 4));
+    b.arm(ldrex(AL, 0b01, 0, 6));
+    b.arm(strex(AL, 0b01, 0, 8, 6));
+    b.arm(ldrex(AL, 0b10, 0, 9));
+    b.arm(strex(AL, 0b10, 0, 10, 9));
+    b.arm(ldrex(AL, 0b11, 0, 11));
+    b.arm(strex(NE, 0b11, 0, 12, 11));
+    b.arm(clrex());
+    b.arm(bx(AL, 14));
+
+    let program = Program::new(Segment::new(BASE, b.bytes), vec![(entry, SeedSource::Entry)]);
+    let a64_opts = CompileOptions {
+        target: HostArch::AArch64,
+        ..CompileOptions::ir_default()
+    };
+    let img = compile_program(1, 2, &program, &[], a64_opts, |_, _| {});
+    verify_a64_structural_and_objdump("ir_a64_exclusive_ops", &img);
+
+    // Ensure zero `ldrb w17, [x19, #71]` checks are followed by flag-setting `subs`/`adds`/`ands`/`bics`
+    // before the `b done` of `CheckAndClearExclusive`.
+    let words: Vec<u32> = img
+        .code_bytes()
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let ldrb_excl = 0x3941_1E71u32; // ldrb w17, [x19, #71]
+    let mut found = 0usize;
+    for (i, &w) in words.iter().enumerate() {
+        if w == ldrb_excl {
+            found += 1;
+            let end = (i + 12).min(words.len());
+            for &dw in &words[i + 1..end] {
+                // Break on unconditional `b` (`0x1400_0000` mask `0xFC00_0000`).
+                if (dw & 0xFC00_0000) == 0x1400_0000 {
+                    break;
+                }
+                let is_flag_setting_dp = ((dw & 0x7F00_0000) == 0x6B00_0000) // ADDS/SUBS reg
+                    || ((dw & 0x7F00_0000) == 0x7100_0000) // SUBS imm
+                    || ((dw & 0x7F00_0000) == 0x3100_0000) // ADDS imm
+                    || ((dw & 0x7F00_0000) == 0x6A00_0000); // ANDS/BICS reg
+                assert!(
+                    !is_flag_setting_dp,
+                    "CheckAndClearExclusive at word {i} emitted flag-setting insn 0x{dw:08X}"
+                );
+            }
+        }
+    }
+    assert!(
+        found >= 4,
+        "expected >= 4 native CheckAndClearExclusive sequences in ir_a64 output, found {found}"
+    );
+}
+
+#[test]
+fn pure_lazy_ir_scratch_reuse_and_exclusive_invalidation() {
+    let mut b = Builder::new(BASE);
+    let mut addrs = Vec::with_capacity(120);
+    for i in 0..120u32 {
+        let a = b.addr();
+        addrs.push(a);
+        if i == 119 {
+            // Include an LDREX/STREX function through the persistent lazy IR scratch path.
+            b.arm(ldrex(AL, 0b00, 1, 2));
+            b.arm(dp_imm(AL, OP_ADD, false, 2, 2, 5, 0));
+            b.arm(strex(AL, 0b00, 1, 3, 2));
+            b.arm(dp_reg_imm(AL, OP_ADD, false, 2, 0, 3, LSL, 0));
+            b.arm(bx(AL, 14));
+        } else {
+            b.arm(dp_imm(AL, OP_MOV, false, 0, 0, i & 0xFF, 0));
+            if i % 3 == 0 {
+                // Multi-block conditional diamond.
+                b.arm(dp_imm(AL, OP_CMP, true, 1, 0, 0, 0));
+                let j = b.arm(0);
+                b.arm(dp_imm(AL, OP_ADD, false, 0, 0, 1, 0));
+                let after = b.addr();
+                b.patch_arm(j, b_cond(EQ, j, after));
+            } else if i % 5 == 0 {
+                // Larger function forcing spill/pool reuse across misses.
+                for k in 0..12u32 {
+                    b.arm(dp_imm(AL, OP_ADD, false, 0, (k % 8) + 4, k + 1, 0));
+                }
+                b.arm(dp_reg_imm(AL, OP_ADD, false, 0, 0, 4, LSL, 0));
+                b.arm(dp_reg_imm(AL, OP_ADD, false, 0, 0, 11, LSL, 0));
+            }
+            b.arm(bx(AL, 14));
+        }
+    }
+
+    let mut loaded = LoadedModule::empty_lazy(CompileOptions::ir_default(), LazyConfig::default())
+        .expect("empty_lazy ir_default failed");
+    let mut ram = RamInit::default();
+    ram.write_heap_u32(HEAP, 40);
+    let mut m = Machine::from_init(&InitState::default(), &ram, &MINIMAL_HOST);
+    m.host.map_code(BASE, &b.bytes);
+    m.ctx.read_pages = m.host.read_pages.as_ptr();
+    m.ctx.write_pages = m.host.write_pages.as_ptr();
+
+    for (i, &addr) in addrs.iter().enumerate() {
+        m.ctx.r[1] = if i == 119 { HEAP } else { 1 };
+        assert!(m.run_pc(&loaded, addr, 100_000), "lazy IR fn {i} failed");
+        assert_eq!(m.ctx.exit, EXIT_NONE);
+        if i == 119 {
+            assert_eq!(m.ctx.r[3], 0, "lazy STREX should succeed");
+            assert_eq!(m.ctx.r[0], 45, "lazy LDREX+5 should return 45");
+        } else if i % 3 == 0 {
+            assert_eq!(m.ctx.r[0], (i as u32 & 0xFF) + 1);
+        } else if i % 5 == 0 {
+            let base = i as u32 & 0xFF;
+            assert_eq!(m.ctx.r[0], base + (base + 9) + (base + 8));
+        } else {
+            assert_eq!(m.ctx.r[0], i as u32 & 0xFF);
+        }
+    }
+    assert_eq!(loaded.lazy_stats().compiled_functions, 120);
+
+    // Invalidate and recompile one function to confirm scratch reuse stays clean across resets.
+    let target = addrs[119];
+    assert!(loaded.invalidate_code_range(target, target + 20) >= 1);
+    m.ctx.r[1] = HEAP;
+    assert!(m.run_pc(&loaded, target, 100_000));
+    assert_eq!(m.ctx.r[3], 0);
+    assert_eq!(m.ctx.r[0], 50);
+}

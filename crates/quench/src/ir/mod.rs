@@ -546,6 +546,23 @@ pub enum IrOp {
     CallIndirect { target: VReg, link_pc: u32, caller_thumb: bool },
     JumpIndirect { target: VReg },
     Return { target: VReg },
+    /// Clears the local exclusive monitor (`ctx.exclusive = 0`).
+    ClearExclusive,
+    /// Arms the local exclusive monitor (`ctx.exclusive = 1; ctx.exclusive_address = addr`).
+    SetExclusive { addr: VReg },
+    /// Tests `(ctx.exclusive != 0 && ctx.exclusive_address == addr)`, always clears
+    /// `ctx.exclusive = 0`, and writes `1` (matched) or `0` (failed) to `dst` (`W32`).
+    /// Must never modify guest `CPSR.NZCV`.
+    CheckAndClearExclusive { dst: VReg, addr: VReg },
+    /// Branches without reading or modifying guest `CPSR.NZCV`.
+    /// Jumps to `target_block` when `(!invert && src == 0) || (invert && src != 0)`.
+    BranchZero {
+        src: VReg,
+        invert: bool,
+        width: IrWidth,
+        target_block: u32,
+        fallthrough_block: u32,
+    },
     Nop,
 }
 
@@ -586,7 +603,8 @@ impl IrOp {
             | IrOp::FpUnary { dst, .. }
             | IrOp::FpMla { dst, .. }
             | IrOp::FpCvt { dst, .. }
-            | IrOp::FpFromGpr { dst, .. } => [dst, VReg::NONE],
+            | IrOp::FpFromGpr { dst, .. }
+            | IrOp::CheckAndClearExclusive { dst, .. } => [dst, VReg::NONE],
             IrOp::MulWide { dst_lo, dst_hi, .. } => [dst_lo, dst_hi],
             IrOp::Div { dst_q, dst_r, .. } => [dst_q, dst_r],
             IrOp::GprFromFp { dst_lo, dst_hi, .. } => [dst_lo, dst_hi],
@@ -615,6 +633,9 @@ impl IrOp {
             | IrOp::CallIndirect { .. }
             | IrOp::JumpIndirect { .. }
             | IrOp::Return { .. }
+            | IrOp::ClearExclusive
+            | IrOp::SetExclusive { .. }
+            | IrOp::BranchZero { .. }
             | IrOp::Nop => [VReg::NONE, VReg::NONE],
         }
     }
@@ -648,6 +669,10 @@ impl IrOp {
             IrOp::CallIndirect { target, .. }
             | IrOp::JumpIndirect { target }
             | IrOp::Return { target } => [target, VReg::NONE, VReg::NONE, VReg::NONE],
+            IrOp::SetExclusive { addr } | IrOp::CheckAndClearExclusive { addr, .. } => {
+                [addr, VReg::NONE, VReg::NONE, VReg::NONE]
+            }
+            IrOp::BranchZero { src, .. } => [src, VReg::NONE, VReg::NONE, VReg::NONE],
             IrOp::Select { true_val, false_val, .. } => {
                 [true_val, false_val, VReg::NONE, VReg::NONE]
             }
@@ -689,6 +714,7 @@ impl IrOp {
             | IrOp::BranchCond { .. }
             | IrOp::CallDirect { .. }
             | IrOp::TailJumpDirect { .. }
+            | IrOp::ClearExclusive
             | IrOp::Nop => [VReg::NONE, VReg::NONE, VReg::NONE, VReg::NONE],
         }
     }
@@ -725,6 +751,10 @@ impl IrOp {
             IrOp::CallIndirect { target, .. }
             | IrOp::JumpIndirect { target }
             | IrOp::Return { target } => remap(target, &mut f),
+            IrOp::SetExclusive { addr } | IrOp::CheckAndClearExclusive { addr, .. } => {
+                remap(addr, &mut f)
+            }
+            IrOp::BranchZero { src, .. } => remap(src, &mut f),
             IrOp::Select { true_val, false_val, .. } => {
                 remap(true_val, &mut f);
                 remap(false_val, &mut f);
@@ -790,6 +820,7 @@ impl IrOp {
             | IrOp::BranchCond { .. }
             | IrOp::CallDirect { .. }
             | IrOp::TailJumpDirect { .. }
+            | IrOp::ClearExclusive
             | IrOp::Nop => {}
         }
     }
@@ -819,7 +850,8 @@ impl IrOp {
             | IrOp::ReadGuestQ { .. }
             | IrOp::ReadGuestGe { .. }
             | IrOp::ReadGuestTls { .. }
-            | IrOp::ReadGuestFpscr { .. } => Some(IrWidth::W32),
+            | IrOp::ReadGuestFpscr { .. }
+            | IrOp::CheckAndClearExclusive { .. } => Some(IrWidth::W32),
             _ => None,
         }
     }
@@ -831,6 +863,7 @@ impl IrOp {
             self,
             IrOp::Branch { .. }
                 | IrOp::BranchCond { .. }
+                | IrOp::BranchZero { .. }
                 | IrOp::TailJumpDirect { .. }
                 | IrOp::JumpIndirect { .. }
                 | IrOp::Return { .. }
@@ -903,6 +936,10 @@ impl IrOp {
             | IrOp::Svc { .. }
             | IrOp::Branch { .. }
             | IrOp::BranchCond { .. }
+            | IrOp::BranchZero { .. }
+            | IrOp::ClearExclusive
+            | IrOp::SetExclusive { .. }
+            | IrOp::CheckAndClearExclusive { .. }
             | IrOp::CallDirect { .. }
             | IrOp::TailJumpDirect { .. }
             | IrOp::CallIndirect { .. }
@@ -928,6 +965,10 @@ impl IrOp {
                 | IrOp::Svc { .. }
                 | IrOp::Branch { .. }
                 | IrOp::BranchCond { .. }
+                | IrOp::BranchZero { .. }
+                | IrOp::ClearExclusive
+                | IrOp::SetExclusive { .. }
+                | IrOp::CheckAndClearExclusive { .. }
                 | IrOp::CallDirect { .. }
                 | IrOp::TailJumpDirect { .. }
                 | IrOp::CallIndirect { .. }
@@ -1164,7 +1205,8 @@ impl IrFunction {
                         }
                     }
                 }
-                IrOp::BranchCond { target_block, fallthrough_block, .. } => {
+                IrOp::BranchCond { target_block, fallthrough_block, .. }
+                | IrOp::BranchZero { target_block, fallthrough_block, .. } => {
                     if let Some(t) = self.blocks.get_mut(target_block as usize) {
                         t.preds_count = t.preds_count.saturating_add(1);
                         if (target_block as usize) <= b_idx {
@@ -1303,11 +1345,12 @@ pub fn verify_ir(func: &IrFunction) -> Result<(), String> {
                     ));
                 }
                 IrOp::BranchCond { target_block, fallthrough_block, .. }
+                | IrOp::BranchZero { target_block, fallthrough_block, .. }
                     if target_block as usize >= n_blocks
                         || fallthrough_block as usize >= n_blocks =>
                 {
                     return Err(format!(
-                        "block {idx} op {rel} BranchCond targets ({target_block}, {fallthrough_block}) out of range ({n_blocks})"
+                        "block {idx} op {rel} branch targets ({target_block}, {fallthrough_block}) out of range ({n_blocks})"
                     ));
                 }
                 _ => {}

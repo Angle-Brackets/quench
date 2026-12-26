@@ -56,6 +56,17 @@ impl AddrBitSet {
         }
     }
 
+    /// Zero-allocation bitset containing exactly one address key.
+    pub(crate) fn single(k: u32) -> Self {
+        Self {
+            base: k,
+            span: 1,
+            bits: Vec::new(),
+            overflow: Vec::new(),
+            overflow_sorted: true,
+        }
+    }
+
     pub(crate) fn new(base: u32, text_len: usize) -> Self {
         let span = text_len.saturating_add(4).min(MAX_BITSET_SPAN);
         let words = span.div_ceil(64);
@@ -70,6 +81,13 @@ impl AddrBitSet {
 
     #[inline]
     pub(crate) fn insert(&mut self, k: u32) {
+        if self.bits.is_empty() && self.span == 1 {
+            if k != self.base {
+                self.overflow.push(k);
+                self.overflow_sorted = false;
+            }
+            return;
+        }
         let off = k.wrapping_sub(self.base);
         if off < self.span {
             let idx = off as usize;
@@ -90,6 +108,18 @@ impl AddrBitSet {
 
     #[inline]
     pub(crate) fn contains(&self, k: u32) -> bool {
+        if self.bits.is_empty() && self.span == 1 {
+            if k == self.base {
+                return true;
+            }
+            return if self.overflow.is_empty() {
+                false
+            } else if self.overflow_sorted {
+                self.overflow.binary_search(&k).is_ok()
+            } else {
+                self.overflow.contains(&k)
+            };
+        }
         let off = k.wrapping_sub(self.base);
         if off < self.span {
             let idx = off as usize;

@@ -371,6 +371,8 @@ struct LazyState {
     discovered_set: HashSet<u32>,
     invalidate_gen: u64,
     pending_gc: bool,
+    ir_x64_scratch: Option<Box<ir_x64::LazyIrScratch>>,
+    ir_a64_scratch: Option<Box<ir_a64::LazyIrScratch>>,
     stats: LazyStats,
 }
 
@@ -698,12 +700,38 @@ impl LazyRuntime {
                 )
                 .map(UnpatchedLazyFn::A64)
             }
-            (CompilePipeline::Ir, HostArch::X86_64) => Some(UnpatchedLazyFn::X64(
-                ir_x64::compile_single_unpatched(addr, &explored.func, &explored.segment, options),
-            )),
-            (CompilePipeline::Ir, HostArch::AArch64) => Some(UnpatchedLazyFn::A64(
-                ir_a64::compile_single_unpatched(addr, &explored.func, &explored.segment, options),
-            )),
+            (CompilePipeline::Ir, HostArch::X86_64) => {
+                // Safety: `explore_single` (which calls user `self.reader`) already returned,
+                // and this mutable borrow ends before `commit_compiled`.
+                let state = unsafe { &mut *self.state.get() };
+                let scratch = state
+                    .ir_x64_scratch
+                    .get_or_insert_with(|| Box::new(ir_x64::LazyIrScratch::new()));
+                Some(UnpatchedLazyFn::X64(
+                    ir_x64::compile_single_unpatched_with_scratch(
+                        addr,
+                        &explored.func,
+                        &explored.segment,
+                        options,
+                        scratch,
+                    ),
+                ))
+            }
+            (CompilePipeline::Ir, HostArch::AArch64) => {
+                let state = unsafe { &mut *self.state.get() };
+                let scratch = state
+                    .ir_a64_scratch
+                    .get_or_insert_with(|| Box::new(ir_a64::LazyIrScratch::new()));
+                Some(UnpatchedLazyFn::A64(
+                    ir_a64::compile_single_unpatched_with_scratch(
+                        addr,
+                        &explored.func,
+                        &explored.segment,
+                        options,
+                        scratch,
+                    ),
+                ))
+            }
         };
         let Some(mut unpatched) = unpatched else {
             unsafe {

@@ -187,8 +187,27 @@ impl AddrBitSet {
         }
     }
 
+    /// Zero-allocation bitset containing exactly one address key.
+    pub(crate) fn single(addr: u32) -> Self {
+        Self {
+            base: addr,
+            bit_len: 1,
+            words: Vec::new(),
+            overflow: Vec::new(),
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn insert(&mut self, addr: u32) {
+        if self.words.is_empty() && self.bit_len == 1 {
+            if addr == self.base {
+                return;
+            }
+            if !self.overflow.contains(&addr) {
+                self.overflow.push(addr);
+            }
+            return;
+        }
         if addr >= self.base {
             let off = (addr - self.base) as usize;
             if off < self.bit_len {
@@ -203,6 +222,9 @@ impl AddrBitSet {
 
     #[inline(always)]
     pub(crate) fn contains(&self, addr: u32) -> bool {
+        if self.words.is_empty() && self.bit_len == 1 {
+            return addr == self.base || self.overflow.contains(&addr);
+        }
         if addr >= self.base {
             let off = (addr - self.base) as usize;
             if off < self.bit_len {

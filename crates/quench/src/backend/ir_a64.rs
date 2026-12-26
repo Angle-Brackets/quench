@@ -459,7 +459,7 @@ pub fn compile_program(
         for (i, df) in slice.iter().enumerate() {
             let f_idx = (base_idx + i) as u32;
             scratch.arena.clear();
-            lift::lift_function_with_kills_flags(
+            lift::lift_function_with_scratch(
                 df.entry,
                 &df.func,
                 f_idx,
@@ -468,6 +468,7 @@ pub fn compile_program(
                 &kills_fn,
                 options,
                 &mut scratch.arena,
+                &mut scratch.lift,
             );
             optimize_function(&mut scratch.arena, options, &mut scratch.opt);
             scratch.regalloc.clear();
@@ -784,6 +785,15 @@ pub fn compile_program(
     }
 }
 
+/// Persistent reusable scratch buffers for lazy IR-to-AArch64 single-function compilation.
+pub(crate) struct LazyIrScratch(ThreadScratch);
+
+impl LazyIrScratch {
+    pub(crate) fn new() -> Self {
+        Self(ThreadScratch::new())
+    }
+}
+
 /// Compiles a single discovered ARM32 function through the Stage 2 IR pipeline into an
 /// [`UnpatchedA64Fn`] suitable for `runtime::lazy`.
 #[allow(dead_code)]
@@ -793,18 +803,29 @@ pub(crate) fn compile_single_unpatched(
     text: &Segment,
     options: CompileOptions,
 ) -> UnpatchedA64Fn {
+    let mut scratch = LazyIrScratch::new();
+    compile_single_unpatched_with_scratch(entry, func, text, options, &mut scratch)
+}
+
+/// Like [`compile_single_unpatched`], reusing persistent [`LazyIrScratch`] buffers and
+/// a zero-allocation single-target `AddrBitSet`.
+pub(crate) fn compile_single_unpatched_with_scratch(
+    entry: u32,
+    func: &discover::Function,
+    text: &Segment,
+    options: CompileOptions,
+    scratch: &mut LazyIrScratch,
+) -> UnpatchedA64Fn {
     let entry = entry & !1;
     let self_key = key(entry, func.mode);
-    let mut known_targets = AddrBitSet::new(text.base, text.bytes.len());
-    known_targets.insert(self_key);
-    known_targets.finalize();
+    let known_targets = AddrBitSet::single(self_key);
     let empty_set = AddrBitSet::empty();
 
-    let mut scratch = ThreadScratch::new();
-    let known_fn = |k: u32| known_targets.contains(k);
+    let ts = &mut scratch.0;
+    let known_fn = |k: u32| k == self_key;
     let self_kills = lift::fn_kills_flags_on_entry(text, entry, func.mode, &func.instructions);
     let kills_fn = |k: u32| k == self_key && self_kills;
-    lift::lift_function_with_kills_flags(
+    lift::lift_function_with_scratch(
         entry,
         func,
         0,
@@ -812,12 +833,13 @@ pub(crate) fn compile_single_unpatched(
         &known_fn,
         &kills_fn,
         options,
-        &mut scratch.arena,
+        &mut ts.arena,
+        &mut ts.lift,
     );
-    optimize_function(&mut scratch.arena, options, &mut scratch.opt);
+    optimize_function(&mut ts.arena, options, &mut ts.opt);
 
     emit_ir_function(
-        &scratch.arena,
+        &ts.arena,
         options,
         &known_targets,
         &empty_set,
@@ -825,19 +847,18 @@ pub(crate) fn compile_single_unpatched(
         false,
         false,
         None,
-        &mut scratch.emit,
+        &mut ts.emit,
     );
 
-    let mut out_labels = Vec::with_capacity(scratch.arena.guest_to_block.len());
-    let mut entry_local = scratch.emit.body_entry_word * 4;
-    for &(guest_addr, block_id) in &scratch.arena.guest_to_block {
-        if let Some(&b_word) = scratch.emit.block_entry_words.get(block_id as usize) {
+    let mut out_labels = Vec::with_capacity(ts.arena.guest_to_block.len());
+    let mut entry_local = ts.emit.body_entry_word * 4;
+    for &(guest_addr, block_id) in &ts.arena.guest_to_block {
+        if let Some(&b_word) = ts.emit.block_entry_words.get(block_id as usize) {
             let w = if guest_addr == entry {
-                entry_local = scratch.emit.body_entry_word * 4;
-                scratch.emit.body_entry_word
-            } else if scratch.emit.extra_frame > 0 {
-                scratch
-                    .emit
+                entry_local = ts.emit.body_entry_word * 4;
+                ts.emit.body_entry_word
+            } else if ts.emit.extra_frame > 0 {
+                ts.emit
                     .external_label_words
                     .get(block_id as usize)
                     .copied()
@@ -856,14 +877,10 @@ pub(crate) fn compile_single_unpatched(
     }
 
     let spans = compute_function_spans(text, func, options.fold_text_literals);
-    let code: Vec<u8> = scratch
-        .emit
-        .buf
-        .words
-        .iter()
-        .copied()
-        .flat_map(u32::to_le_bytes)
-        .collect();
+    let mut code = Vec::with_capacity(ts.emit.buf.words.len() * 4);
+    for &w in &ts.emit.buf.words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
     UnpatchedA64Fn {
         code,
         align: 4,
@@ -871,7 +888,7 @@ pub(crate) fn compile_single_unpatched(
         entry_local,
         labels: out_labels,
         spans,
-        relocs: scratch.emit.relocs.clone(),
+        relocs: ts.emit.relocs.clone(),
     }
 }
 
@@ -1004,6 +1021,7 @@ impl ChunkOut {
 }
 
 struct ThreadScratch {
+    lift: lift::LiftScratch,
     arena: IrArena,
     opt: IrOptScratch,
     regalloc: RegAllocScratch,
@@ -1013,6 +1031,7 @@ struct ThreadScratch {
 impl ThreadScratch {
     fn new() -> Self {
         Self {
+            lift: lift::LiftScratch::new(),
             arena: IrArena::new(),
             opt: IrOptScratch::new(),
             regalloc: RegAllocScratch::new(),
@@ -2077,10 +2096,39 @@ struct FusedShift {
 }
 
 #[derive(Clone, Copy)]
+enum LocalPatchKind {
+    Uncond,
+    Cond(u8),
+    Cbz { reg: u8, invert: bool, is64: bool },
+}
+
+impl LocalPatchKind {
+    #[inline]
+    fn is_conditional(self) -> Option<Self> {
+        match self {
+            Self::Uncond => None,
+            other => Some(other),
+        }
+    }
+
+    #[inline]
+    fn encode(self, delta: i32) -> u32 {
+        match self {
+            Self::Uncond => a64::b_rel(delta),
+            Self::Cond(c) => a64::b_cond(c, delta),
+            Self::Cbz { reg, invert: false, is64: false } => a64::cbz32(reg, delta),
+            Self::Cbz { reg, invert: true, is64: false } => a64::cbnz32(reg, delta),
+            Self::Cbz { reg, invert: false, is64: true } => a64::cbz64(reg, delta),
+            Self::Cbz { reg, invert: true, is64: true } => a64::cbnz64(reg, delta),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct LocalBlockPatch {
     at_word: usize,
     target_block: u32,
-    cond: Option<u8>,
+    kind: LocalPatchKind,
     trampolined: bool,
 }
 
@@ -3118,7 +3166,10 @@ fn analyze_and_allocate_vregs(
             sc.block_next_gpr_write[idx - start] = next_write;
             let op = func.ops[idx];
             if op_observes_guest_state_for_coalesce(op, options.memory_mode)
-                || matches!(op, IrOp::Branch { .. } | IrOp::BranchCond { .. })
+                || matches!(
+                    op,
+                    IrOp::Branch { .. } | IrOp::BranchCond { .. } | IrOp::BranchZero { .. }
+                )
             {
                 dead_mask = 0;
                 continue;
@@ -3620,7 +3671,8 @@ fn compute_live_flags_after(func: &IrFunction, options: CompileOptions, sc: &mut
                         .copied()
                         .unwrap_or(FlagMask::NZCV)
                 }
-                Some(&IrOp::BranchCond { target_block, fallthrough_block, .. }) => {
+                Some(&IrOp::BranchCond { target_block, fallthrough_block, .. })
+                | Some(&IrOp::BranchZero { target_block, fallthrough_block, .. }) => {
                     if (target_block as usize) <= b_idx || (fallthrough_block as usize) <= b_idx {
                         is_dag = false;
                     }
@@ -3864,7 +3916,7 @@ fn emit_ir_function(
         em.sc.local_patches.push(LocalBlockPatch {
             at_word: p,
             target_block: entry_block,
-            cond: None,
+            kind: LocalPatchKind::Uncond,
             trampolined: false,
         });
     }
@@ -4143,19 +4195,19 @@ fn emit_ir_function(
         let lp = em.sc.local_patches[lp_idx];
         let target_word = em.sc.block_entry_words[lp.target_block as usize] as usize;
         let delta = target_word as i32 - lp.at_word as i32;
-        match lp.cond {
+        match lp.kind.is_conditional() {
             None => em.sc.buf.patch(lp.at_word, a64::b_rel(delta)),
-            Some(c) if (-0x3F_FFF..=0x3F_FFF).contains(&delta) => {
-                em.sc.buf.patch(lp.at_word, a64::b_cond(c, delta));
+            Some(k) if (-0x3F_FFF..=0x3F_FFF).contains(&delta) => {
+                em.sc.buf.patch(lp.at_word, k.encode(delta));
             }
-            Some(c) => {
+            Some(k) => {
                 let veneer = em.sc.buf.pos();
                 let d1 = veneer as i32 - lp.at_word as i32;
                 assert!(
                     (-0x3F_FFF..=0x3F_FFF).contains(&d1),
                     "local conditional veneer displacement {d1} words exceeds ±1 MiB"
                 );
-                em.sc.buf.patch(lp.at_word, a64::b_cond(c, d1));
+                em.sc.buf.patch(lp.at_word, k.encode(d1));
                 let d2 = target_word as i32 - veneer as i32;
                 em.sc.buf.emit(a64::b_rel(d2));
             }
@@ -5019,18 +5071,18 @@ impl IrA64Emitter<'_> {
                 }
             }
             for lp in self.sc.local_patches.iter_mut() {
-                if let Some(c) = lp.cond {
+                if let Some(k) = lp.kind.is_conditional() {
                     if !lp.trampolined {
                         if self.sc.buf.pos().saturating_sub(lp.at_word) >= cutoff {
                             let tramp = self.sc.buf.emit(a64::nop());
                             let delta = tramp as i32 - lp.at_word as i32;
                             assert!(
                                 (-0x3F_FFF..=0x3F_FFF).contains(&delta),
-                                "local b.cond trampoline displacement {delta} words exceeds ±1 MiB"
+                                "local cond/cbz trampoline displacement {delta} words exceeds ±1 MiB"
                             );
-                            self.sc.buf.patch(lp.at_word, a64::b_cond(c, delta));
+                            self.sc.buf.patch(lp.at_word, k.encode(delta));
                             lp.at_word = tramp;
-                            lp.cond = None;
+                            lp.kind = LocalPatchKind::Uncond;
                             lp.trampolined = true;
                             self.local_cond_untrampolined -= 1;
                         } else if next_oldest.is_none_or(|o| lp.at_word < o) {
@@ -8270,6 +8322,82 @@ impl IrA64Emitter<'_> {
                 self.emit_epilogue_jump();
                 false
             }
+            IrOp::ClearExclusive => {
+                self.sc.buf.emit(a64::strb_uoff(ZR, 19, offsets::CTX_EXCLUSIVE));
+                true
+            }
+            IrOp::SetExclusive { addr } => {
+                let r_addr = self.read_gpr32(addr, 16);
+                self.sc.buf.mov_imm32(17, 1);
+                self.sc.buf.emit(a64::strb_uoff(17, 19, offsets::CTX_EXCLUSIVE));
+                self.sc.buf.emit(a64::str32_uoff(r_addr, 19, offsets::CTX_EXCL_ADDR));
+                true
+            }
+            IrOp::CheckAndClearExclusive { dst, addr } => {
+                let r_addr = self.read_gpr32(addr, 16);
+                self.sc.buf.emit(a64::ldrb_uoff(17, 19, offsets::CTX_EXCLUSIVE));
+                self.sc.buf.emit(a64::strb_uoff(ZR, 19, offsets::CTX_EXCLUSIVE));
+                let j_fail1 = self.sc.buf.emit(a64::nop());
+                self.sc.buf.emit(a64::ldr32_uoff(17, 19, offsets::CTX_EXCL_ADDR));
+                // Non-flag-setting `sub` preserves live hardware NZCV.
+                self.sc.buf.emit(a64::sub32_reg(17, 17, r_addr, Shift::Lsl, 0));
+                let j_fail2 = self.sc.buf.emit(a64::nop());
+                self.sc.buf.mov_imm32(17, 1);
+                let j_done = self.sc.buf.emit(a64::nop());
+                let fail_pos = self.sc.buf.pos();
+                self.sc.buf.patch(j_fail1, a64::cbz32(17, fail_pos as i32 - j_fail1 as i32));
+                self.sc.buf.patch(j_fail2, a64::cbnz32(17, fail_pos as i32 - j_fail2 as i32));
+                self.sc.buf.mov_imm32(17, 0);
+                let done_pos = self.sc.buf.pos();
+                self.sc.buf.patch(j_done, a64::b_rel(done_pos as i32 - j_done as i32));
+                self.commit_gpr32(17, dst);
+                true
+            }
+            IrOp::BranchZero { src, invert, width, target_block, fallthrough_block } => {
+                self.flush_ext_cache_invalidate();
+                self.restore_vmla_scratch();
+                self.ensure_hw_flags();
+                let is64 = width == IrWidth::W64;
+                let reg = if is64 {
+                    self.read_gpr64(src, 16)
+                } else {
+                    self.read_gpr32(src, 16)
+                };
+                if target_block == cur_block + 1 && fallthrough_block != cur_block + 1 {
+                    let p = self.sc.buf.emit(a64::nop());
+                    self.record_far_cond(p);
+                    self.local_cond_untrampolined += 1;
+                    self.sc.local_patches.push(LocalBlockPatch {
+                        at_word: p,
+                        target_block: fallthrough_block,
+                        kind: LocalPatchKind::Cbz { reg, invert: !invert, is64 },
+                        trampolined: false,
+                    });
+                    true
+                } else {
+                    let p = self.sc.buf.emit(a64::nop());
+                    self.record_far_cond(p);
+                    self.local_cond_untrampolined += 1;
+                    self.sc.local_patches.push(LocalBlockPatch {
+                        at_word: p,
+                        target_block,
+                        kind: LocalPatchKind::Cbz { reg, invert, is64 },
+                        trampolined: false,
+                    });
+                    if fallthrough_block != cur_block + 1 {
+                        let p2 = self.sc.buf.emit(a64::nop());
+                        self.sc.local_patches.push(LocalBlockPatch {
+                            at_word: p2,
+                            target_block: fallthrough_block,
+                            kind: LocalPatchKind::Uncond,
+                            trampolined: false,
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
             IrOp::Branch { target_block } => {
                 self.flush_ext_cache_invalidate();
                 self.restore_vmla_scratch();
@@ -8281,7 +8409,7 @@ impl IrA64Emitter<'_> {
                 self.sc.local_patches.push(LocalBlockPatch {
                     at_word: p,
                     target_block,
-                    cond: None,
+                    kind: LocalPatchKind::Uncond,
                     trampolined: false,
                 });
                 false
@@ -8298,7 +8426,7 @@ impl IrA64Emitter<'_> {
                     self.sc.local_patches.push(LocalBlockPatch {
                         at_word: p,
                         target_block,
-                        cond: None,
+                        kind: LocalPatchKind::Uncond,
                         trampolined: false,
                     });
                     false
@@ -8309,7 +8437,7 @@ impl IrA64Emitter<'_> {
                     self.sc.local_patches.push(LocalBlockPatch {
                         at_word: p,
                         target_block: fallthrough_block,
-                        cond: Some(cond::invert(cond.to_u8())),
+                        kind: LocalPatchKind::Cond(cond::invert(cond.to_u8())),
                         trampolined: false,
                     });
                     true
@@ -8320,7 +8448,7 @@ impl IrA64Emitter<'_> {
                     self.sc.local_patches.push(LocalBlockPatch {
                         at_word: p,
                         target_block,
-                        cond: Some(cond.to_u8()),
+                        kind: LocalPatchKind::Cond(cond.to_u8()),
                         trampolined: false,
                     });
                     if fallthrough_block != cur_block + 1 {
@@ -8328,7 +8456,7 @@ impl IrA64Emitter<'_> {
                         self.sc.local_patches.push(LocalBlockPatch {
                             at_word: p2,
                             target_block: fallthrough_block,
-                            cond: None,
+                            kind: LocalPatchKind::Uncond,
                             trampolined: false,
                         });
                         false
