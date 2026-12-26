@@ -84,32 +84,38 @@ unsafe extern "C" fn my_override(ec: *mut ExecContext, orig_body: *const u8) {
 
 ## Architecture
 
+<details>
+<summary>How Quench works under the hood</summary>
+
 ```mermaid
 flowchart TD
-    BIN["Guest Binary (BinaryLayout)"] --> DISC["CFG Discovery (recursive descent)"]
-    DISC -->|"Default: Ir"| LIFT["Guest Lifter (arm32; planned mips / ppc)"]
-    LIFT --> IR["Flat Basic-Block Micro-IR (up to 64 GPRs)"]
-    IR --> OPT["Linear Optimizer (ir::opt)"]
-    OPT --> REG["HotRegCache & Loop Promotion (ir::regalloc)"]
-    REG --> BE["Shared Native Backends (ir_x64 / ir_a64)"]
-    BE --> IMG["CompiledImage (position-independent)"]
+    BIN["Guest Binary"]:::input
+    COMP["Discover + Lift to Micro-IR"]:::compile
+    EMIT["Optimize + Emit Native Code (x86_64 / aarch64)"]:::compile
+    CACHE["Disk Cache (.qnc)"]:::cache
+    RUN["Executable Runtime + Rust Hooks"]:::runtime
+    LAZY["Lazy JIT Fallback (Missed Targets & Overlays)"]:::lazy
 
-    DISC -.->|"Optional: LegacyDirect"| LEG["Direct ARM32 Emitters (emit_x64 / emit_a64)"]
-    LEG -.-> IMG
+    BIN --> COMP --> EMIT
+    EMIT <--> CACHE
+    EMIT --> RUN
+    CACHE --> RUN
+    RUN -->|"Miss / Overlay"| LAZY
+    LAZY -->|"Compile & Resume"| RUN
 
-    IMG <--> CACHE["QUENCH01 .qnc Disk Cache"]
-    IMG --> MOD["LoadedModule (W->RX ExecBuffer + ICache + RuntimeStubs)"]
-    CACHE --> MOD
-
-    MOD <--> OVR["Native Rust Overrides (OverrideFn + call_original)"]
-    MOD -->|"Indirect miss / overlay"| LAZY["Lazy Fallback (CodeReader -> IR -> W^X JitSlab)"]
-    LAZY -->|"Patch ICache & resume"| MOD
+    classDef input fill:#1d4ed8,stroke:#93c5fd,color:#ffffff
+    classDef compile fill:#6d28d9,stroke:#c4b5fd,color:#ffffff
+    classDef cache fill:#0f766e,stroke:#5eead4,color:#ffffff
+    classDef runtime fill:#15803d,stroke:#86efac,color:#ffffff
+    classDef lazy fill:#b45309,stroke:#fcd34d,color:#ffffff
 ```
 
-- **Guest Frontends & Micro-IR (`arch::arm32::lift`, `ir`):** Decodes ARMv6K, Thumb-1, and VFPv2 into a flat, guest-agnostic basic-block micro-IR (supporting up to 64 guest GPRs) so future ISAs like MIPS and PowerPC reuse the same optimizer and native backends.
-- **Optimizer & Shared Backends (`ir::opt`, `ir::regalloc`, `backend::{ir_x64, ir_a64}`):** Runs fast linear passes (constant/copy folding, dead-flag and dead-write elimination, `page_group` memory coalescing, `LoadFusedAlu` on unmasked `Fastmem`), assigns hot registers and loop-locked slots, and emits `x86_64` or `aarch64` directly through zero-dependency encoders (`backend::{x64, a64}`). The optional `LegacyDirect` path (`emit_x64` / `emit_a64`) targets the exact same ABI and cache format.
-- **Position-Independent Cache & Runtime (`runtime::{cache, exec_buf, fastmem}`):** Serializes native code, entry tables, override keys, and piece-hashed origin records into `QUENCH01` (`.qnc`), loads them into W→RX executable memory (`mprotect` + icache maintenance, `MAP_JIT`, or `VirtualAlloc`), and dispatches guest code with inline indirect-branch caching (`ICacheSlot`) and native Rust overrides (`OverrideFn` + `call_original`).
-- **On-Demand Lazy Fallback & Overlays (`runtime::{lazy, jit_slab}`):** On any missed indirect branch or invalidated overlay, reads guest bytes through a fault-free `CodeReader`, compiles the function on demand into a dynamic W^X `JitSlab`, updates `ICache`, and resumes execution — no host interpreter required.
+- **Frontend & Micro-IR:** Scans functions from the guest binary and lifts them into a small shared IR (ARM32 today; MIPS and PowerPC planned).
+- **Optimizer & Codegen:** Runs fast linear passes and register caching, then emits `x86_64` or `aarch64` directly with no external compiler (the older ARM32 `LegacyDirect` path remains selectable).
+- **Cache & Runtime:** Saves position-independent native code to `.qnc` for instant repeat launches, maps it into W→RX memory, and supports native Rust function hooks (`OverrideFn` + `call_original`).
+- **Lazy Fallback:** Compiles missed indirect jumps and dynamic overlays on demand into dynamic executable slabs — no fallback interpreter needed.
+
+</details>
 
 ## Choosing Options & Modes
 
