@@ -405,6 +405,23 @@ pub const fn sel(cond: u32, rd: u32, rn: u32, rm: u32) -> u32 {
     (cond << 28) | 0x0680_0FB0 | ((rn & 15) << 16) | ((rd & 15) << 12) | (rm & 15)
 }
 
+pub const fn clrex() -> u32 {
+    0xF57F_F01F
+}
+
+pub const fn ldrex(cond: u32, size: u32, rn: u32, rd: u32) -> u32 {
+    (cond << 28) | 0x0190_0F9F | ((size & 3) << 21) | ((rn & 15) << 16) | ((rd & 15) << 12)
+}
+
+pub const fn strex(cond: u32, size: u32, rn: u32, rd: u32, rm: u32) -> u32 {
+    (cond << 28)
+        | 0x0180_0F90
+        | ((size & 3) << 21)
+        | ((rn & 15) << 16)
+        | ((rd & 15) << 12)
+        | (rm & 15)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub const fn ldr_str_imm(
     cond: u32,

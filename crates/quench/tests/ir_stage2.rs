@@ -3841,3 +3841,152 @@ fn pure_lazy_ir_scratch_reuse_and_exclusive_invalidation() {
     assert_eq!(m.ctx.r[3], 0);
     assert_eq!(m.ctx.r[0], 50);
 }
+
+#[test]
+fn reg_emit_x64_media_stale_fwd_gpr() {
+    let sel = |rn: u32, rd: u32, rm: u32| 0xE680_0FB0 | (rn << 16) | (rd << 12) | rm;
+    let ssat16 = |bits: u32, rd: u32, rm: u32| 0xE6A0_0F30 | ((bits - 1) << 16) | (rd << 12) | rm;
+    let usat16 = |bits: u32, rd: u32, rm: u32| 0xE6E0_0F30 | (bits << 16) | (rd << 12) | rm;
+    let smlad = |rd: u32, ra: u32, rs: u32, rm: u32| {
+        0xE700_0010 | (rd << 16) | (ra << 12) | (rs << 8) | rm
+    };
+    let smlald = |rdhi: u32, rdlo: u32, rs: u32, rm: u32| {
+        0xE740_0010 | (rdhi << 16) | (rdlo << 12) | (rs << 8) | rm
+    };
+    let usada8 = |rd: u32, ra: u32, rs: u32, rm: u32| {
+        0xE780_0010 | (rd << 16) | (ra << 12) | (rs << 8) | rm
+    };
+
+    let mut b = Builder::new(BASE);
+
+    // 1a. Exact fuzz_case_4646 repro: LDR r8, [r0, #0x10]; SEL r2, r8, r8
+    let sel_same_fn = b.addr();
+    b.arm(ldr_str_imm(AL, true, false, true, true, false, 0, 8, 0x10));
+    b.arm(sel(8, 2, 8));
+    b.arm(bx(AL, 14));
+
+    // 1b. SEL with distinct operands: LDR r8, [r0, #0x10]; SEL r2, r8, r9
+    let sel_diff_fn = b.addr();
+    b.arm(ldr_str_imm(AL, true, false, true, true, false, 0, 8, 0x10));
+    b.arm(sel(8, 2, 9));
+    b.arm(bx(AL, 14));
+
+    // 2a. SSAT16 with fwd_gpr = Some((8, R10))
+    let ssat16_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 0, 8, 1, LSL, 0));
+    b.arm(ssat16(8, 2, 8));
+    b.arm(bx(AL, 14));
+
+    // 2b. USAT16 with fwd_gpr = Some((8, R11))
+    let usat16_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_MOV, false, 0, 8, 0, LSL, 1));
+    b.arm(usat16(8, 2, 8));
+    b.arm(bx(AL, 14));
+
+    // 3a. SMLAD with fwd_gpr = Some((9, R10))
+    let smlad_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 0, 9, 1, LSL, 0));
+    b.arm(smlad(2, 9, 6, 5));
+    b.arm(bx(AL, 14));
+
+    // 3b. SMLALD with fwd_gpr = Some((9, R10))
+    let smlald_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 0, 9, 1, LSL, 0));
+    b.arm(smlald(10, 9, 6, 5));
+    b.arm(bx(AL, 14));
+
+    // 4a. USADA8 with fwd_gpr = Some((9, RAX))
+    let usada8_ldr_fn = b.addr();
+    b.arm(ldr_str_imm(AL, true, false, true, true, false, 0, 9, 0x10));
+    b.arm(usada8(2, 9, 6, 5));
+    b.arm(bx(AL, 14));
+
+    // 4b. USADA8 with fwd_gpr = Some((9, R10))
+    let usada8_add_fn = b.addr();
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 0, 9, 1, LSL, 0));
+    b.arm(usada8(2, 9, 6, 5));
+    b.arm(bx(AL, 14));
+
+    let program = Program::new(
+        Segment::new(BASE, b.bytes),
+        vec![
+            (sel_same_fn, SeedSource::Entry),
+            (sel_diff_fn, SeedSource::Entry),
+            (ssat16_fn, SeedSource::Entry),
+            (usat16_fn, SeedSource::Entry),
+            (smlad_fn, SeedSource::Entry),
+            (smlald_fn, SeedSource::Entry),
+            (usada8_ldr_fn, SeedSource::Entry),
+            (usada8_add_fn, SeedSource::Entry),
+        ],
+    );
+
+    let opts = CompileOptions::default();
+
+    let mut ram = RamInit::default();
+    ram.write_heap_u32(HEAP + 0x10, 0x7FFF_FFFF);
+    let mut init = InitState::default();
+    init.r[0] = HEAP;
+    init.ge = 0xE;
+    let snap = assert_direct_eq_ir("sel_same_fwd_rax", &program, sel_same_fn, &init, &ram, opts);
+    assert_eq!(snap.r[2], 0x7FFF_FFFF);
+
+    let mut ram = RamInit::default();
+    ram.write_heap_u32(HEAP + 0x10, 0x1122_3344);
+    let mut init = InitState::default();
+    init.r[0] = HEAP;
+    init.r[9] = 0xAABB_CCDD;
+    init.ge = 0x5;
+    let snap = assert_direct_eq_ir("sel_diff_fwd_rax", &program, sel_diff_fn, &init, &ram, opts);
+    assert_eq!(snap.r[2], 0xAA22_CC44);
+
+    let ram = RamInit::default();
+    let mut init = InitState::default();
+    init.r[0] = 0x0500_0000;
+    init.r[1] = 0x0000_FF80;
+    let snap = assert_direct_eq_ir("ssat16_fwd_r10", &program, ssat16_fn, &init, &ram, opts);
+    assert_eq!(snap.r[2], 0x007F_FF80);
+    assert_eq!(snap.q, 1);
+
+    let mut init = InitState::default();
+    init.r[0] = 0x0100_0020;
+    let snap = assert_direct_eq_ir("usat16_fwd_r11", &program, usat16_fn, &init, &ram, opts);
+    assert_eq!(snap.r[2], 0x00FF_0040);
+    assert_eq!(snap.q, 1);
+
+    let mut init = InitState::default();
+    init.r[0] = 1000;
+    init.r[1] = 234;
+    init.r[5] = 0x0003_0002;
+    init.r[6] = 0x0005_0004;
+    let snap = assert_direct_eq_ir("smlad_fwd_r10", &program, smlad_fn, &init, &ram, opts);
+    assert_eq!(snap.r[2], 1257);
+
+    let mut init = InitState::default();
+    init.r[0] = 0xFFFF_FFF0;
+    init.r[1] = 0x0000_0005;
+    init.r[5] = 0x0003_0002;
+    init.r[6] = 0x0005_0004;
+    init.r[10] = 1;
+    let snap = assert_direct_eq_ir("smlald_fwd_r10", &program, smlald_fn, &init, &ram, opts);
+    assert_eq!(snap.r[9], 0x0000_000C);
+    assert_eq!(snap.r[10], 2);
+
+    let mut ram = RamInit::default();
+    ram.write_heap_u32(HEAP + 0x10, 1000);
+    let mut init = InitState::default();
+    init.r[0] = HEAP;
+    init.r[5] = 0x1020_3040;
+    init.r[6] = 0x141A_3530;
+    let snap = assert_direct_eq_ir("usada8_fwd_rax", &program, usada8_ldr_fn, &init, &ram, opts);
+    assert_eq!(snap.r[2], 1031);
+
+    let ram = RamInit::default();
+    let mut init = InitState::default();
+    init.r[0] = 500;
+    init.r[1] = 77;
+    init.r[5] = 0x1020_3040;
+    init.r[6] = 0x141A_3530;
+    let snap = assert_direct_eq_ir("usada8_fwd_r10", &program, usada8_add_fn, &init, &ram, opts);
+    assert_eq!(snap.r[2], 608);
+}

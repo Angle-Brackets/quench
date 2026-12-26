@@ -718,6 +718,130 @@ fn dynarmic_diff_partial_flags() {
     }
 }
 
+#[test]
+fn dynarmic_diff_exclusives() {
+    let mut h = DiffHarness::new();
+    let mut rng = Rng(0x4444_5555_6666_7777);
+    let ram = RamInit::seeded(&mut rng);
+
+    // 1. All widths (W32, W8, W16, D), back-to-back fail, mismatch clears monitor, CLREX,
+    //    conditional STREXNE skipped (preserves monitor) & STREXEQ taken, live partial NZCV/Q/GE,
+    //    dirty unpinned GPRs, and live VFP regs across both success & fail paths.
+    for (name, addr0, addr1, check_turbo, check_mmio) in [
+        ("excl_heap", HEAP_BASE + 0x200, HEAP_BASE + 0x240, true, false),
+        ("excl_heap_cross_page", HEAP_BASE + 0x0FFC, HEAP_BASE + 0x1008, true, true),
+        ("excl_slow_mmio", SLOW_BASE + 0x80, SLOW_BASE + 0xC0, false, true),
+        ("excl_mixed_boundary", MIXED_BASE + 0x0FF8, MIXED_BASE + 0x1004, false, true),
+    ] {
+        let mut b = Builder::new(CODE_BASE);
+        let entry = b.addr();
+        b.load_imm32(0, addr0);
+        b.load_imm32(1, addr1);
+        b.load_imm32(4, 0x1357_9BDF);
+        b.load_imm32(5, 0x2468_ACE0);
+        b.load_imm32(6, 0xDEAD_BEEF);
+        b.load_imm32(7, 0xCAFE_BABE);
+        // Dirty unpinned GPRs + live Q/GE + live VFP register
+        b.arm(dp_reg_imm(AL, OP_ADD, false, 4, 8, 5, LSL, 1));
+        b.arm(qadd_sub(AL, 0, 9, 4, 6));
+        b.arm(media_par(AL, 1, 4, 10, 4, 5));
+        b.arm(vfp_dp(AL, false, 3, false, 2, 0, 1));
+        // Set partial NZCV (N=1, V=1, Z=0, C=0), then narrow check preserving V/C.
+        b.load_imm32(11, 0x7FFF_FFFF);
+        b.arm(dp_imm(AL, OP_ADD, true, 11, 12, 1, 0));
+        b.arm(dp_imm(AL, OP_AND, true, 12, 12, 0xFF, 0));
+
+        // W32 success + back-to-back fail
+        b.arm(ldrex(AL, 0b00, 0, 2));
+        b.arm(strex(AL, 0b00, 0, 3, 4));
+        b.arm(mrs_cpsr(AL, 11));
+        b.arm(strex(AL, 0b00, 0, 12, 5)); // fails -> 1, flags preserved!
+        // Mismatch clears monitor: LDREX [r0], STREX [r1] (fails, clears), STREX [r0] (must fail!)
+        b.arm(ldrex(AL, 0b00, 0, 2));
+        b.arm(strex(AL, 0b00, 1, 3, 5));
+        b.arm(strex(AL, 0b00, 0, 12, 5));
+        // CLREX clears monitor
+        b.arm(ldrex(AL, 0b00, 0, 2));
+        b.arm(clrex());
+        b.arm(strex(AL, 0b00, 0, 3, 5));
+        // Conditional STREXNE skipped (monitor stays armed) then STREXEQ succeeds!
+        b.arm(dp_imm(AL, OP_CMP, true, 3, 0, 1, 0)); // r3 == 1 -> Z=1, C=1
+        b.arm(ldrex(AL, 0b00, 0, 2));
+        b.arm(strex(NE, 0b00, 0, 12, 6)); // skipped!
+        b.arm(strex(EQ, 0b00, 0, 3, 4)); // succeeds!
+        // W8 & W16
+        b.arm(ldrex(AL, 0b10, 0, 2));
+        b.arm(strex(AL, 0b10, 0, 3, 5));
+        b.arm(ldrex(AL, 0b11, 0, 2));
+        b.arm(strex(AL, 0b11, 0, 3, 6));
+        // 64-bit pair LDREXD/STREXD (even registers r6/r7, r4/r5)
+        b.arm(ldrex(AL, 0b01, 0, 6));
+        b.arm(strex(AL, 0b01, 0, 3, 4));
+        b.arm(sel(AL, 12, 8, 9)); // consume GE
+        b.arm(mrs_cpsr(AL, 11));
+        b.arm(bx(AL, 14));
+
+        let prog = b.into_program(vec![(entry, SeedSource::Entry)]);
+        let mut init = InitState::default();
+        init.vfp[0] = 1.5f32.to_bits();
+        init.vfp[1] = 2.5f32.to_bits();
+        let stats = h.check_3way(
+            name,
+            &prog,
+            entry,
+            &init,
+            &ram,
+            CheckConfig {
+                check_turbo,
+                check_mmio,
+                ..Default::default()
+            },
+        );
+        if name == "excl_slow_mmio" {
+            assert!(
+                stats.dyn_mmio_events >= 10,
+                "expected >=10 exclusive MMIO events, got {}",
+                stats.dyn_mmio_events
+            );
+            assert!(
+                stats.direct_slow_hits >= 10
+                    && stats.ir_slow_hits >= 10
+                    && stats.ir_lazy_slow_hits >= 10
+            );
+        }
+    }
+
+    // 2. Unaligned W32 LDREX/STREX genuinely straddling HEAP_BASE + 0x0FFE -> 0x1002.
+    {
+        let mut b = Builder::new(CODE_BASE);
+        let entry = b.addr();
+        b.load_imm32(0, HEAP_BASE + 0x0FFE);
+        b.load_imm32(4, 0xAABB_CCDD);
+        b.arm(ldrex(AL, 0b00, 0, 2));
+        b.arm(strex(AL, 0b00, 0, 3, 4));
+        b.arm(mrs_cpsr(AL, 11));
+        b.arm(bx(AL, 14));
+        let prog = b.into_program(vec![(entry, SeedSource::Entry)]);
+        let stats = h.check_3way(
+            "excl_unaligned_page_cross_0xffe",
+            &prog,
+            entry,
+            &InitState::default(),
+            &ram,
+            CheckConfig {
+                check_turbo: true,
+                check_mmio: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            stats.direct_slow_hits >= 2
+                && stats.ir_slow_hits >= 2
+                && stats.ir_lazy_slow_hits >= 2
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. Randomized 3-Way Differential Fuzzer
 // ---------------------------------------------------------------------------
@@ -737,36 +861,102 @@ fn dynarmic_fuzz_3way() {
     let mut master_rng = Rng(seed);
     let mut total_mmio = 0usize;
     let mut total_lazy = 0usize;
+    let mut total_excl = 0usize;
 
     for case in 0..cases {
         let case_seed = master_rng.next_u64();
         let mut rng = Rng(case_seed);
-        let bucket = case % 20;
+        let bucket = case % 24;
         let label = format!("fuzz_case_{case}_seed_{case_seed:#018x}_b{bucket}");
 
-        if bucket < 5 {
-            // 25%: Page-group & burst programs (aligned + boundary + intervening ALU)
+        if bucket < 4 {
+            // Page-group & burst programs (aligned + boundary + intervening ALU + occasional exclusive barriers)
             fuzz_page_group_case(&mut h, &mut rng, &label, &mut total_mmio, &mut total_lazy);
-        } else if bucket < 9 {
-            // 20%: Cold-path & mixed mapped/unmapped MMIO programs
+        } else if bucket < 8 {
+            // Cold-path & mixed mapped/unmapped MMIO programs (+ occasional exclusive barriers)
             fuzz_cold_path_case(&mut h, &mut rng, &label, &mut total_mmio, &mut total_lazy);
-        } else if bucket < 14 {
-            // 25%: Partial-flag, barrel-shifter edge, conditional diamond, Q/GE programs
+        } else if bucket < 13 {
+            // Partial-flag, barrel-shifter edge, conditional diamond, Q/GE programs
             fuzz_partial_flag_case(&mut h, &mut rng, &label, &mut total_lazy);
-        } else if bucket < 17 {
-            // 15%: Thumb-1 + ARM interworking & calls
+        } else if bucket < 18 {
+            // Exclusive-monitor (`CLREX`, `LDREX{,B,H,D}`, `STREX{,B,H,D}`) + flags/MMIO/page-cross
+            fuzz_exclusive_case(&mut h, &mut rng, &label, &mut total_mmio, &mut total_lazy);
+            total_excl += 1;
+        } else if bucket < 21 {
+            // Thumb-1 + ARM interworking & calls
             fuzz_thumb_case(&mut h, &mut rng, &label, &mut total_lazy);
         } else {
-            // 15%: VFPv2 scalar + VCMP/VMRS + VCVT
+            // VFPv2 scalar + VCMP/VMRS + VCVT
             fuzz_vfp_case(&mut h, &mut rng, &label, &mut total_lazy);
         }
     }
 
     assert!(total_mmio > 0, "expected fuzzer to exercise MMIO slow paths");
     assert!(total_lazy >= cases, "expected fuzzer to lazily compile every case");
-    println!(
-        "dynarmic_fuzz_3way PASSED: {cases} cases (seed={seed:#018x}, mmio_events={total_mmio}, lazy_compiled={total_lazy})"
+    assert!(
+        total_excl > 0 || cases < 14,
+        "expected fuzzer to exercise exclusive monitor cases"
     );
+    println!(
+        "dynarmic_fuzz_3way PASSED: {cases} cases (seed={seed:#018x}, excl_cases={total_excl}, mmio_events={total_mmio}, lazy_compiled={total_lazy})"
+    );
+}
+
+fn emit_rand_exclusive(b: &mut Builder, rng: &mut Rng, addr_regs: &[u32], avoid_dest_mask: u32) {
+    let all_conds = [AL, AL, AL, AL, EQ, NE, CS, CC, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE];
+    let cond = *rng.choose(&all_conds);
+    let rn = *rng.choose(addr_regs);
+    match rng.range(5) {
+        0 => {
+            b.arm(clrex());
+        }
+        1..=2 => {
+            let size = rng.range(4);
+            let rd = if size == 0b01 {
+                let mut r = rng.range(6) * 2;
+                while (avoid_dest_mask & (3u32 << r)) != 0 {
+                    r = (r + 2) % 12;
+                }
+                r
+            } else {
+                let mut r = 2 + rng.range(10);
+                while (avoid_dest_mask & (1u32 << r)) != 0 {
+                    r = 2 + ((r - 1) % 10);
+                }
+                r
+            };
+            b.arm(ldrex(cond, size, rn, rd));
+        }
+        _ => {
+            let size = rng.range(4);
+            let rm = if size == 0b01 {
+                rng.range(6) * 2
+            } else {
+                rng.range(12)
+            };
+            let forbidden = avoid_dest_mask
+                | (1u32 << rn)
+                | if size == 0b01 {
+                    3u32 << rm
+                } else {
+                    1u32 << rm
+                };
+            let mut rd = 2u32;
+            let start = rng.range(10);
+            for step in 0..10 {
+                let cand = 2 + ((start + step) % 10);
+                if (forbidden & (1u32 << cand)) == 0 {
+                    rd = cand;
+                    break;
+                }
+            }
+            if (forbidden & (1u32 << rd)) != 0 {
+                b.arm(clrex());
+            } else {
+                b.arm(strex(cond, size, rn, rd, rm));
+            }
+        }
+    }
 }
 
 fn rand_init(rng: &mut Rng) -> InitState {
@@ -820,7 +1010,7 @@ fn fuzz_page_group_case(
         let rt = 2 + rng.range(10); // avoid r0 (base), r1 (flag seed), r12+
         let off = rng.range(48) * if rng.bool() { 1 } else { 4 };
         let up = rng.bool();
-        match rng.range(10) {
+        match rng.range(11) {
             0..=1 => b.arm(ldr_str_imm(AL, true, false, true, up, false, 0, rt, off & 0xFF)),
             2..=3 => b.arm(ldr_str_imm(AL, false, false, true, up, false, 0, rt, off & 0xFF)),
             4 => b.arm(ldr_str_imm(AL, rng.bool(), true, true, up, false, 0, rt, off & 0xFF)),
@@ -834,7 +1024,11 @@ fn fuzz_page_group_case(
                 b.arm(dp_reg_imm(AL, op, false, rn, rt, rm, rng.range(4), rng.range(16)))
             }
             8 => b.arm(vfp_vldr_s(AL, rng.range(16), 0, up, off & 0x7C)),
-            _ => b.arm(vfp_vstr_s(AL, rng.range(16), 0, up, off & 0x7C)),
+            9 => b.arm(vfp_vstr_s(AL, rng.range(16), 0, up, off & 0x7C)),
+            _ => {
+                emit_rand_exclusive(&mut b, rng, &[0], 0b11);
+                continue;
+            }
         };
     }
     b.arm(mrs_cpsr(AL, 12));
@@ -881,13 +1075,17 @@ fn fuzz_cold_path_case(
     for _ in 0..n {
         let rt = 4 + rng.range(7);
         let off = rng.range(28);
-        match rng.range(6) {
+        match rng.range(7) {
             0 => b.arm(ldr_str_imm(AL, true, false, true, true, false, 0, rt, off)),
             1 => b.arm(ldr_str_imm(AL, false, false, true, true, false, 0, rt, off)),
             2 => b.arm(ldr_str_imm(AL, rng.bool(), true, true, true, false, 0, rt, off)),
             3 => b.arm(extra_mem_imm(AL, true, true, false, true, 1, 0, rt, off & !1)),
             4 => b.arm(extra_mem_imm(AL, true, true, false, false, 1, 0, rt, off & !1)),
-            _ => b.arm(dp_reg_imm(AL, OP_ADC, false, rt, rt, 3, LSL, 0)),
+            5 => b.arm(dp_reg_imm(AL, OP_ADC, false, rt, rt, 3, LSL, 0)),
+            _ => {
+                emit_rand_exclusive(&mut b, rng, &[0], 0b11);
+                continue;
+            }
         };
     }
     b.arm(mrs_cpsr(AL, 12));
@@ -988,6 +1186,101 @@ fn fuzz_partial_flag_case(
             ..Default::default()
         },
     );
+    *total_lazy += stats.lazy_compiled;
+}
+
+fn fuzz_exclusive_case(
+    h: &mut DiffHarness,
+    rng: &mut Rng,
+    label: &str,
+    total_mmio: &mut usize,
+    total_lazy: &mut usize,
+) {
+    let ram = RamInit::seeded(rng);
+    let init = rand_init(rng);
+    let mut b = Builder::new(CODE_BASE);
+    let entry = b.addr();
+
+    let (base0, base1, is_slow) = match rng.range(4) {
+        0 => (
+            HEAP_BASE + 0x200 + (rng.range(64) * 8),
+            HEAP_BASE + 0x200 + (rng.range(64) * 8),
+            false,
+        ),
+        1 => (
+            HEAP_BASE + 0x0FF8 + (rng.range(4) * 4),
+            HEAP_BASE + 0x0FF8 + (rng.range(4) * 4),
+            false,
+        ),
+        2 => (
+            SLOW_BASE + 0x100 + (rng.range(32) * 8),
+            SLOW_BASE + 0x100 + (rng.range(32) * 8),
+            true,
+        ),
+        _ => (
+            MIXED_BASE + 0x0FF0 + (rng.range(6) * 4),
+            MIXED_BASE + 0x0FF0 + (rng.range(6) * 4),
+            true,
+        ),
+    };
+    b.load_imm32(0, base0);
+    b.load_imm32(1, base1);
+    b.arm(dp_imm(AL, OP_ADD, true, 2, 3, 0x13, 0));
+
+    let all_conds = [AL, AL, AL, EQ, NE, CS, CC, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE];
+    let n = 8 + rng.range(14);
+    for _ in 0..n {
+        match rng.range(10) {
+            0..=5 => emit_rand_exclusive(&mut b, rng, &[0, 1], 0b11),
+            6 => {
+                let cond = *rng.choose(&all_conds);
+                let op = [OP_ADD, OP_SUB, OP_ADC, OP_AND, OP_ORR, OP_EOR, OP_CMP][rng.range_usize(7)];
+                let rd = 2 + rng.range(10);
+                let rn = 2 + rng.range(10);
+                let rm = 2 + rng.range(10);
+                let s = op == OP_CMP || rng.bool();
+                let rd = if op == OP_CMP { 0 } else { rd };
+                b.arm(dp_reg_imm(cond, op, s, rn, rd, rm, rng.range(4), rng.range(16)));
+            }
+            7 => {
+                let rd = 2 + rng.range(10);
+                b.arm(mrs_cpsr(AL, rd));
+            }
+            8 => {
+                let rd = 2 + rng.range(10);
+                let rn = 2 + rng.range(10);
+                let rm = 2 + rng.range(10);
+                if rng.bool() {
+                    b.arm(qadd_sub(AL, rng.range(4), rd, rm, rn));
+                } else {
+                    b.arm(sel(AL, rd, rn, rm));
+                }
+            }
+            _ => {
+                let rn = if rng.bool() { 0 } else { 1 };
+                let rt = 2 + rng.range(10);
+                let off = rng.range(8) * 4;
+                b.arm(ldr_str_imm(AL, rng.bool(), false, true, true, false, rn, rt, off));
+            }
+        }
+    }
+    b.arm(mrs_cpsr(AL, 12));
+    b.arm(bx(AL, 14));
+
+    let prog = b.into_program(vec![(entry, SeedSource::Entry)]);
+    let stats = h.check_3way(
+        label,
+        &prog,
+        entry,
+        &init,
+        &ram,
+        CheckConfig {
+            check_turbo: !is_slow,
+            check_mmio: is_slow,
+            ..Default::default()
+        },
+    );
+    *total_mmio += stats.dyn_mmio_events;
     *total_lazy += stats.lazy_compiled;
 }
 

@@ -627,6 +627,7 @@ impl FnEmitter<'_> {
                 let ro_reg = self.read_gpr_not(ro, a + 4, RAX, 1 << R10);
                 self.load_gpr(R10, rb, a + 4);
                 self.buf.alu_r32_r32(AluOp::Add, R10, ro_reg);
+                self.clobber_fwd(R10);
                 let signed = (op & (1 << 9)) != 0;
                 let dst = pinned_gpr(rd).unwrap_or(RAX);
                 match ((op >> 10) & 3, signed) {

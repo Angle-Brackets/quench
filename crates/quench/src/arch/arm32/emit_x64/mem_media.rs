@@ -977,6 +977,7 @@ impl FnEmitter<'_> {
             }
             (0b000, 0b101) if op1 == 0b01000 => {
                 // SEL Rd, Rn, Rm: expand GE[3:0] to 4-byte mask, then `((n ^ m) & mask) ^ m`.
+                self.clobber_fwd(RAX);
                 self.buf.ldr_u8_mem(RAX, RBX, offsets::CTX_GE as i32);
                 self.buf.alu_r32_imm32(AluOp::And, RAX, 0xF);
                 self.buf.mov_r32_imm32(RCX, 0x0020_4081);
@@ -1034,6 +1035,7 @@ impl FnEmitter<'_> {
                 // SSAT16 / USAT16
                 let bits = ((op >> 16) & 0xF) + (!unsigned as u32);
                 self.load_gpr(RAX, op & 0xF, a + 8);
+                self.clear_fwd_gpr();
                 self.buf.movsx_r32_r16(R10, RAX);
                 self.buf.movsxd_r64_r32(R10, R10);
                 self.emit_saturate(RAX, R10, bits, unsigned);
@@ -1084,6 +1086,7 @@ impl FnEmitter<'_> {
                 // SMLAD / SMUAD / SMLSD / SMUSD / SMLALD / SMLSLD
                 self.load_gpr(RAX, rm, a + 8);
                 self.load_gpr(RCX, rs, a + 8);
+                self.clear_fwd_gpr();
                 if bit5 {
                     self.buf.shift_r32_imm(ShiftOp::Ror, RCX, 16);
                 }
@@ -1162,6 +1165,7 @@ impl FnEmitter<'_> {
         }
         self.load_gpr(RCX, op & 0xF, a + 8);
         self.load_gpr(RDX, (op >> 8) & 0xF, a + 8);
+        self.clear_fwd_gpr();
         self.buf.mov_r32_imm32(RAX, 0);
         for i in 0..4u8 {
             self.buf.mov_r32_r32(R10, RCX);

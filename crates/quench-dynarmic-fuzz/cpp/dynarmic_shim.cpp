@@ -13,6 +13,7 @@
 #include <dynarmic/interface/A32/arch_version.h>
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/coprocessor.h>
+#include <dynarmic/interface/exclusive_monitor.h>
 #include <dynarmic/interface/halt_reason.h>
 #include <dynarmic/interface/optimization_flags.h>
 
@@ -161,6 +162,26 @@ public:
         }
     }
 
+    bool MemoryWriteExclusive8(VAddr vaddr, std::uint8_t value, std::uint8_t) override {
+        MemoryWrite8(vaddr, value);
+        return true;
+    }
+
+    bool MemoryWriteExclusive16(VAddr vaddr, std::uint16_t value, std::uint16_t) override {
+        MemoryWrite16(vaddr, value);
+        return true;
+    }
+
+    bool MemoryWriteExclusive32(VAddr vaddr, std::uint32_t value, std::uint32_t) override {
+        MemoryWrite32(vaddr, value);
+        return true;
+    }
+
+    bool MemoryWriteExclusive64(VAddr vaddr, std::uint64_t value, std::uint64_t) override {
+        MemoryWrite64(vaddr, value);
+        return true;
+    }
+
     void InterpreterFallback(VAddr pc, size_t) override {
         halt_kind_ = QD_HALT_INTERPRETER_FALLBACK;
         exception_pc_ = pc;
@@ -229,6 +250,7 @@ private:
 }  // namespace
 
 struct QdJit {
+    std::unique_ptr<Dynarmic::ExclusiveMonitor> global_monitor;
     std::unique_ptr<QdUserCallbacks> callbacks;
     std::unique_ptr<Jit> jit;
     bool clear_cache_pending = false;
@@ -242,10 +264,13 @@ QdJit* qd_jit_create(const QdCallbacks* cbs, uint32_t return_addr) {
     }
     try {
         auto out = std::make_unique<QdJit>();
+        out->global_monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
         out->callbacks = std::make_unique<QdUserCallbacks>(*cbs, return_addr);
 
         UserConfig config;
         config.callbacks = out->callbacks.get();
+        config.processor_id = 0;
+        config.global_monitor = out->global_monitor.get();
         config.arch_version = Dynarmic::A32::ArchVersion::v6K;
         config.always_little_endian = true;
         config.enable_cycle_counting = true;
@@ -287,6 +312,10 @@ int qd_jit_run(QdJit* jit, QdState* state, uint64_t tick_budget) {
     }
     try {
         jit->jit->Reset();
+        jit->jit->ClearExclusiveState();
+        if (jit->global_monitor) {
+            jit->global_monitor->Clear();
+        }
         if (jit->clear_cache_pending) {
             jit->jit->ClearCache();
             jit->clear_cache_pending = false;
