@@ -9,7 +9,10 @@
 use std::process::Command;
 
 use quench::binary::{Program, SeedSource, Segment};
-use quench::{compile_program, CompileOptions, CompiledImage, GuestArch, HostArch, MemoryMode};
+use quench::{
+    compile_ppc32_program, compile_program, CompileOptions, CompiledImage, GuestArch, HostArch,
+    MemoryMode,
+};
 
 const BASE: u32 = 0x0010_0000;
 const AL: u32 = 0xE;
@@ -72,7 +75,11 @@ fn sign_ext_i64(val: u32, bits: u32) -> i64 {
 }
 
 fn verify_a64_structure(image: &CompiledImage) {
-    assert_eq!(image.guest_arch, GuestArch::Arm32);
+    verify_a64_structure_for(image, GuestArch::Arm32);
+}
+
+fn verify_a64_structure_for(image: &CompiledImage, expected_guest: GuestArch) {
+    assert_eq!(image.guest_arch, expected_guest);
     assert_eq!(image.host_arch, HostArch::AArch64);
     let code = image.code_bytes();
     assert!(!code.is_empty());
@@ -472,6 +479,102 @@ fn audit_ir_a64_default_and_turbo_and_objdump() {
         let image = compile_program(0xCAFE_2002, 0x1234_5678, &program, &overrides, opts, |_, _| {});
         assert_eq!(image.flags, opts.cache_flags(), "{label} flags");
         verify_a64_structure(&image);
+        if let Some(ref bin) = objdump {
+            verify_a64_objdump(label, &image, bin);
+        }
+    }
+}
+
+#[test]
+fn audit_ppc32_a64_structure_and_objdump() {
+    const PPC_BASE: u32 = 0x8000_0000;
+    let mut bytes = Vec::new();
+    let mut emit = |w: u32| -> u32 {
+        let addr = PPC_BASE + bytes.len() as u32;
+        bytes.extend_from_slice(&w.to_be_bytes());
+        addr
+    };
+    let d_form = |op: u32, rd: u32, ra: u32, imm: i16| {
+        (op << 26) | (rd << 21) | (ra << 16) | ((imm as u16) as u32)
+    };
+    let x_form = |op: u32, rd: u32, ra: u32, rb: u32, xo: u32, rc: bool| {
+        (op << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (xo << 1) | (rc as u32)
+    };
+    let a_form = |op: u32, frd: u32, fra: u32, frb: u32, frc: u32, xo: u32, rc: bool| {
+        (op << 26) | (frd << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo << 1) | (rc as u32)
+    };
+    let psq_d = |op: u32, fr: u32, ra: u32, w: u32, gqr: u32, disp: i16| {
+        (op << 26) | (fr << 21) | (ra << 16) | (w << 15) | (gqr << 12) | (((disp as u16) as u32) & 0xFFF)
+    };
+
+    let ovr_addr = emit(d_form(14, 3, 3, 7)); // addi r3, r3, 7
+    emit(0x4E80_0020); // blr
+
+    let entry_addr = emit(d_form(37, 1, 1, -16)); // stwu r1, -16(r1)
+    emit(x_form(31, 0, 8, 0, 339, false)); // mflr r0
+    emit(d_form(36, 0, 1, 20)); // stw r0, 20(r1)
+    emit(x_form(31, 5, 3, 4, (1 << 9) | 266, true)); // addo. r5, r3, r4
+    emit(x_form(31, 5, 6, 4, 792, true)); // sraw. r6, r5, r4
+    emit((21 << 26) | (6 << 21) | (7 << 16) | (13 << 11) | (28 << 6) | (5 << 1) | 1); // rlwinm. wrap
+    emit(x_form(31, 8, 3, 4, 491, true)); // divw. r8, r3, r4
+    emit(x_form(31, 9, 3, 4, 20, false)); // lwarx r9, r3, r4
+    emit(x_form(31, 9, 3, 4, 150, true)); // stwcx. r9, r3, r4
+    emit(x_form(31, 0, 3, 4, 1014, false)); // dcbz r3, r4
+    emit(d_form(48, 1, 3, 0)); // lfs f1, 0(r3)
+    emit(d_form(50, 2, 3, 8)); // lfd f2, 8(r3)
+    emit(a_form(63, 3, 1, 2, 1, 29, false)); // fmadd f3, f1, f1, f2
+    emit(a_form(63, 4, 3, 1, 2, 23, false)); // fsel f4, f3, f2, f1
+    emit(x_form(63, 5, 0, 4, 14, false)); // fctiw f5, f4
+    emit((63 << 26) | (3 << 23) | (1 << 16) | (2 << 11)); // fcmpu cr3, f1, f2
+    emit(a_form(59, 6, 0, 1, 0, 24, false)); // fres f6, f1
+    emit(a_form(63, 7, 0, 2, 0, 26, false)); // frsqrte f7, f2
+    emit(a_form(4, 10, 1, 2, 0, 21, false)); // ps_add f10, f1, f2
+    emit(a_form(4, 11, 1, 2, 3, 14, false)); // ps_madds0 f11, f1, f2, f3
+    emit(x_form(4, 12, 1, 2, 560, false)); // ps_merge01 f12, f1, f2
+    emit(a_form(4, 13, 1, 2, 3, 10, false)); // ps_sum0 f13, f1, f2, f3
+    emit(a_form(4, 14, 1, 2, 3, 23, false)); // ps_sel f14, f1, f2, f3
+    emit(a_form(4, 15, 0, 1, 0, 24, false)); // ps_res f15, f1
+    emit(a_form(4, 16, 0, 2, 0, 26, false)); // ps_rsqrte f16, f2
+    emit((4 << 26) | (4 << 23) | (1 << 16) | (2 << 11)); // ps_cmpu0 cr4, f1, f2
+    emit(psq_d(56, 17, 3, 0, 0, 0)); // psq_l f17, 0(r3), 0, 0
+    emit(psq_d(60, 17, 3, 1, 1, 8)); // psq_st f17, 8(r3), 1, 1
+    emit(d_form(3, 8, 3, 10)); // twi GT_s, r3, 10
+    let bl_pc = emit(0); // patched below
+    emit(0x4E80_0421); // bctrl
+    emit(0x4400_0002); // sc
+    emit(d_form(32, 0, 1, 20)); // lwz r0, 20(r1)
+    emit(x_form(31, 0, 8, 0, 467, false)); // mtlr r0
+    emit(d_form(14, 1, 1, 16)); // addi r1, r1, 16
+    emit(0x4E80_0020); // blr
+    let call_off = ovr_addr.wrapping_sub(bl_pc);
+    let bl_off = (bl_pc - PPC_BASE) as usize;
+    bytes[bl_off..bl_off + 4].copy_from_slice(&((18 << 26) | (call_off & 0x03FF_FFFC) | 1).to_be_bytes());
+
+    let seg = Segment::new(PPC_BASE, bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![(entry_addr, SeedSource::Entry), (ovr_addr, SeedSource::Override)],
+    );
+    let overrides = [ovr_addr];
+    let objdump = find_a64_objdump();
+    if objdump.is_none() {
+        eprintln!("note: aarch64 objdump not found; running PPC32 A64 structural audit only");
+    }
+
+    for (label, opts) in [
+        ("ppc32_default", CompileOptions { target: HostArch::AArch64, threads: Some(1), ..CompileOptions::default() }),
+        ("ppc32_fastmem_unmasked", CompileOptions { target: HostArch::AArch64, threads: Some(1), memory_mode: MemoryMode::Fastmem { mask: None }, ..CompileOptions::default() }),
+        ("ppc32_fastmem_masked", CompileOptions { target: HostArch::AArch64, threads: Some(1), memory_mode: MemoryMode::Fastmem { mask: Some(0x3_FFFF) }, ..CompileOptions::default() }),
+        ("ppc32_turbo", CompileOptions { target: HostArch::AArch64, threads: Some(1), ..CompileOptions::turbo_fastmem(None) }),
+    ] {
+        let image = compile_ppc32_program(0xCAFE_3201, seg.hash(), &prog, &overrides, opts, |_, _| {});
+        assert_eq!(image.flags, opts.cache_flags(), "{label} flags");
+        verify_a64_structure_for(&image, GuestArch::Ppc32);
+        // Verify clean AArch64 `enter` prologue (`stp x29, x30, [sp, #-176]!` = 0xA9B57BFD).
+        let code = image.code_bytes();
+        let e = image.enter_offset as usize;
+        let enter_w0 = u32::from_le_bytes([code[e], code[e + 1], code[e + 2], code[e + 3]]);
+        assert_eq!(enter_w0, 0xA9B5_7BFD, "[{label}] unexpected enter prologue 0x{enter_w0:08X}");
         if let Some(ref bin) = objdump {
             verify_a64_objdump(label, &image, bin);
         }

@@ -10,6 +10,13 @@ use crate::arch::arm32::helpers::{
     do_interpret, lookup_body, media_parallel_helper, slow_read16, slow_read32, slow_read8,
     slow_write16, slow_write32, slow_write8, vfp_to_int_helper, vfp_vector_helper,
 };
+use crate::arch::ppc32::abi::{Ppc32Context, Ppc32ExecContext, Ppc32OverrideFn};
+use crate::arch::ppc32::helpers::{
+    ppc_do_interpret, ppc_helper, ppc_lookup_body, ppc_slow_read16, ppc_slow_read32,
+    ppc_slow_read8, ppc_slow_write16, ppc_slow_write32, ppc_slow_write8,
+};
+#[cfg(not(target_os = "horizon"))]
+use crate::backend::abi::ContextOffsets;
 #[cfg(not(target_os = "horizon"))]
 use crate::backend::{rt_a64, rt_x64};
 use crate::arch::GuestArch;
@@ -260,6 +267,36 @@ pub unsafe fn call_original(
     ctx_ref.ctx.exit == 0
 }
 
+/// Invokes the original compiled PPC32 guest function body from inside a native
+/// Rust [`Ppc32OverrideFn`], enforcing [`RECOMP_DEPTH_LIMIT`].
+///
+/// Returns `true` if the original function returned normally (`ctx.exit == 0`),
+/// or `false` if it exited early (SC, budget, or unwind).
+///
+/// # Safety
+/// `ec` must be the live [`Ppc32ExecContext`] passed to the override hook, and
+/// `orig_body` must be the non-null original body pointer passed alongside it.
+#[inline]
+pub unsafe fn call_original_ppc32(
+    ec: *mut Ppc32ExecContext,
+    orig_body: *const u8,
+    guest_pc: u32,
+) -> bool {
+    let ctx_ref = unsafe { &mut *ec };
+    ctx_ref.ctx.pc = guest_pc;
+    ctx_ref.ctx.depth = ctx_ref.ctx.depth.saturating_add(1);
+    if ctx_ref.ctx.depth > RECOMP_DEPTH_LIMIT {
+        ctx_ref.ctx.depth -= 1;
+        ctx_ref.ctx.exit = EXIT_UNWIND;
+        return false;
+    }
+    let enter: Ppc32OverrideFn = unsafe { std::mem::transmute(ctx_ref.aot_enter_ptr) };
+    unsafe { enter(ec, orig_body) };
+    let ctx_ref = unsafe { &mut *ec };
+    ctx_ref.ctx.depth = ctx_ref.ctx.depth.saturating_sub(1);
+    ctx_ref.ctx.exit == 0
+}
+
 /// An executable compiled module loaded into host memory with its lookup table,
 /// inline icache, override hook table, and origin staleness flags.
 pub struct LoadedModule {
@@ -390,10 +427,14 @@ impl LoadedModule {
         Ok(self)
     }
 
-    /// Creates a pure-lazy module containing only the ~2–4 KiB runtime `enter` stub
-    /// (zero upfront static AOT compilation).
+    /// Creates a pure-lazy module for `guest_arch` containing only the ~2–4 KiB
+    /// runtime `enter` stub (zero upfront static AOT compilation).
     #[cfg(not(target_os = "horizon"))]
-    pub fn empty_lazy(options: CompileOptions, config: LazyConfig) -> Result<Self, String> {
+    pub fn empty_lazy_for(
+        guest_arch: GuestArch,
+        options: CompileOptions,
+        config: LazyConfig,
+    ) -> Result<Self, String> {
         let native = HostArch::native()
             .ok_or_else(|| "unsupported host architecture for native execution".to_owned())?;
         if options.target != native {
@@ -402,13 +443,17 @@ impl LoadedModule {
                 options.target, native
             ));
         }
+        let abi = match guest_arch {
+            GuestArch::Arm32 => ContextOffsets::ARM32,
+            GuestArch::Ppc32 => ContextOffsets::PPC32,
+        };
         let (code, enter_offset) = match options.target {
             HostArch::X86_64 => {
-                let hdr = rt_x64::emit_stub_header(options);
+                let hdr = rt_x64::emit_stub_header_for(options, abi);
                 (hdr.bytes, hdr.enter_offset)
             }
             HostArch::AArch64 => {
-                let hdr = rt_a64::emit_stub_header();
+                let hdr = rt_a64::emit_stub_header_for(abi);
                 (hdr.bytes, hdr.enter_offset)
             }
         };
@@ -418,7 +463,7 @@ impl LoadedModule {
             MemoryMode::PageTable => None,
         };
         Self::new(
-            GuestArch::Arm32,
+            guest_arch,
             options.target,
             0,
             0,
@@ -430,6 +475,13 @@ impl LoadedModule {
         .with_flags(options.cache_flags())
         .with_fastmem_mask(fastmem_mask)
         .with_lazy_config(config)
+    }
+
+    /// Creates a pure-lazy ARM32 module containing only the ~2–4 KiB runtime `enter` stub
+    /// (zero upfront static AOT compilation).
+    #[cfg(not(target_os = "horizon"))]
+    pub fn empty_lazy(options: CompileOptions, config: LazyConfig) -> Result<Self, String> {
+        Self::empty_lazy_for(GuestArch::Arm32, options, config)
     }
 
     /// Returns deduplicated `guest_pc | thumb` keys discovered lazily (for `.hints` export).
@@ -496,6 +548,33 @@ impl LoadedModule {
 
     pub fn with_overrides(mut self, overrides: &[(u32, OverrideFn)]) -> Self {
         self.set_overrides(overrides);
+        self
+    }
+
+    pub fn set_ppc32_overrides(&mut self, overrides: &[(u32, Ppc32OverrideFn)]) {
+        self.overrides = [0usize; MAX_OVERRIDES];
+        for &(addr, func) in overrides {
+            let slot = self
+                .override_keys
+                .iter()
+                .position(|&k| k == addr)
+                .or_else(|| {
+                    let base = addr & !3;
+                    self.override_keys.iter().position(|&k| (k & !3) == base)
+                });
+            match slot.and_then(|i| self.overrides.get_mut(i)) {
+                Some(dst) => *dst = func as usize,
+                None => {
+                    log::warn!(
+                        "PPC32 override address 0x{addr:08X} does not match any compiled override slot"
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn with_ppc32_overrides(mut self, overrides: &[(u32, Ppc32OverrideFn)]) -> Self {
+        self.set_ppc32_overrides(overrides);
         self
     }
 
@@ -586,7 +665,47 @@ impl LoadedModule {
                 reclaimed: false,
             };
         }
+        if self.guest_arch == GuestArch::Ppc32 {
+            return self.lazy.compile_on_miss_ppc32(
+                self.host_arch,
+                self.flags,
+                self.fastmem_mask,
+                self.enter_depth.get() > 0,
+                key & !3,
+                None,
+            );
+        }
         self.lazy.compile_on_miss(
+            self.host_arch,
+            self.flags,
+            self.fastmem_mask,
+            self.enter_depth.get() > 0,
+            key,
+            ctx,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn lookup_or_compile_ppc32(
+        &self,
+        key: u32,
+        ctx: Option<&Ppc32Context>,
+    ) -> LazyLookup {
+        debug_assert_eq!(self.guest_arch, GuestArch::Ppc32);
+        let key = key & !3;
+        if let Some(rx) = self.lookup_uncached_aot(key) {
+            return LazyLookup::Hit {
+                rx,
+                reclaimed: false,
+            };
+        }
+        if let Some(rx) = self.lazy.lookup_existing(key) {
+            return LazyLookup::Hit {
+                rx,
+                reclaimed: false,
+            };
+        }
+        self.lazy.compile_on_miss_ppc32(
             self.host_arch,
             self.flags,
             self.fastmem_mask,
@@ -704,6 +823,50 @@ impl LoadedModule {
         }
     }
 
+    /// Looks up `key` (AOT -> `LazyTable` -> lazy compile if enabled), supplying `ctx`
+    /// so [`CodeReader::PageTable`] can read PPC32 guest code pages before `enter_ppc32()`.
+    #[inline]
+    pub fn lookup_with_ppc32_ctx(&self, key: u32, ctx: &Ppc32Context) -> Option<*const u8> {
+        let key = key & !3;
+        let slot = icache_slot(key);
+        let entry = unsafe { *self.icache.add(slot) };
+        if entry.key == key as u64 {
+            return (entry.rx_body != 0).then_some(entry.rx_body as *const u8);
+        }
+        match self.lookup_or_compile_ppc32(key, Some(ctx)) {
+            LazyLookup::Hit { rx, reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                unsafe {
+                    *self.icache.add(slot) = ICacheSlot {
+                        key: key as u64,
+                        rx_body: rx as u64,
+                    };
+                }
+                Some(rx)
+            }
+            LazyLookup::MissCacheable { reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                unsafe {
+                    *self.icache.add(slot) = ICacheSlot {
+                        key: key as u64,
+                        rx_body: 0,
+                    };
+                }
+                None
+            }
+            LazyLookup::MissTransient { reclaimed } => {
+                if reclaimed {
+                    self.clear_icache();
+                }
+                None
+            }
+        }
+    }
+
     /// Looks up or lazily compiles `key` and enters compiled execution in one call.
     /// Returns `false` (leaving `ctx` untouched) if `key` is unmapped or uncompilable.
     ///
@@ -716,6 +879,21 @@ impl LoadedModule {
         ctx.r[15] = key & !1;
         ctx.thumb = (key & 1) as u8;
         unsafe { self.enter(ctx, rx) };
+        true
+    }
+
+    /// Looks up or lazily compiles `key` and enters compiled PPC32 execution in one call.
+    /// Returns `false` (leaving `ctx` untouched) if `key` is unmapped or uncompilable.
+    ///
+    /// # Safety
+    /// Same requirements as [`LoadedModule::enter_ppc32`].
+    pub unsafe fn enter_pc_ppc32(&self, ctx: &mut Ppc32Context, key: u32) -> bool {
+        let key = key & !3;
+        let Some(rx) = self.lookup_with_ppc32_ctx(key, ctx) else {
+            return false;
+        };
+        ctx.pc = key;
+        unsafe { self.enter_ppc32(ctx, rx) };
         true
     }
 
@@ -1015,6 +1193,77 @@ impl LoadedModule {
 
         unsafe { *self.plugin_state.get() = ec.plugin_state };
         *ctx = ec.ctx;
+    }
+
+    /// Enters compiled PPC32 AOT code starting at `target_body_rx`, mutating `ctx` in place.
+    ///
+    /// This method is **not re-entrant**: calling `LoadedModule::enter_ppc32()` recursively
+    /// on the same module (e.g. from inside an override hook or host callback) is
+    /// forbidden and trips a debug assertion. Inside overrides, invoke the original
+    /// compiled body via [`call_original_ppc32`], which goes through `ec.aot_enter_ptr`.
+    ///
+    /// # Safety
+    /// Must only be called on `aarch64` or `x86_64` with a valid [`Ppc32Context`] and
+    /// `target_body_rx` returned by `self.lookup_with_ppc32_ctx(...)` from this same module.
+    pub unsafe fn enter_ppc32(&self, ctx: &mut Ppc32Context, target_body_rx: *const u8) {
+        debug_assert_eq!(self.guest_arch, GuestArch::Ppc32);
+        let prev_depth = self.enter_depth.get();
+        debug_assert_eq!(prev_depth, 0, "re-entrant LoadedModule::enter_ppc32");
+        struct EnterGuard<'a>(&'a LoadedModule);
+        impl Drop for EnterGuard<'_> {
+            fn drop(&mut self) {
+                let depth = self.0.enter_depth.get().saturating_sub(1);
+                self.0.enter_depth.set(depth);
+                if depth == 0 && self.0.lazy.gc_if_pending() {
+                    self.0.clear_icache();
+                }
+            }
+        }
+        let next_depth = prev_depth
+            .checked_add(1)
+            .expect("LoadedModule::enter_ppc32 depth overflow");
+        self.enter_depth.set(next_depth);
+        let _enter_guard = EnterGuard(self);
+
+        let enter_ptr = unsafe { self.exec.rx_ptr().add(self.enter_offset as usize) };
+        let icache_ptr = self.icache;
+        let plugin_state = unsafe { *self.plugin_state.get() };
+
+        let mut ec = Ppc32ExecContext {
+            ctx: unsafe { std::ptr::read(ctx) },
+            scratch_fp: [0; 4],
+            icache_ptr,
+            aot_enter_ptr: enter_ptr as usize,
+            rx_base: self.exec.rx_ptr(),
+            loaded_ptr: self as *const LoadedModule,
+            fn_slow_read8: ppc_slow_read8 as *const () as usize,
+            fn_slow_read16: ppc_slow_read16 as *const () as usize,
+            fn_slow_read32: ppc_slow_read32 as *const () as usize,
+            fn_slow_write8: ppc_slow_write8 as *const () as usize,
+            fn_slow_write16: ppc_slow_write16 as *const () as usize,
+            fn_slow_write32: ppc_slow_write32 as *const () as usize,
+            fn_lookup_body: ppc_lookup_body as *const () as usize,
+            fn_interpret: ppc_do_interpret as *const () as usize,
+            fn_ppc_helper: ppc_helper as *const () as usize,
+            overrides: self.overrides,
+            plugin_state,
+            stale_ptr: if self.any_stale {
+                self.stale.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            ir_spill: [0; 8],
+        };
+        ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
+        ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;
+
+        let enter_fn: Ppc32OverrideFn = unsafe { std::mem::transmute(enter_ptr) };
+        unsafe { enter_fn(&mut ec, target_body_rx) };
+
+        unsafe { *self.plugin_state.get() = ec.plugin_state };
+        *ctx = ec.ctx;
+        ctx.fpr_ptr = std::ptr::null_mut();
+        ctx.fpscr_ptr = std::ptr::null_mut();
     }
 }
 

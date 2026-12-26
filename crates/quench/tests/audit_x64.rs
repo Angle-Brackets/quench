@@ -10,8 +10,12 @@ use iced_x86::{
     RflagsBits,
 };
 use quench::arch::arm32::abi::offsets;
+use quench::arch::ppc32::abi::offsets as ppc32_offsets;
 use quench::binary::{Program, Segment, SeedSource};
-use quench::{compile_program, CompileOptions, CompiledImage, GuestArch, HostArch, MemoryMode};
+use quench::{
+    compile_ppc32_program, compile_program, CompileOptions, CompiledImage, GuestArch, HostArch,
+    MemoryMode,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AuditStats {
@@ -77,7 +81,12 @@ struct StubLayout {
     stub_bytes: usize,
 }
 
-fn locate_stubs(code: &[u8], enter_offset: u32, min_entry_off: Option<usize>) -> StubLayout {
+fn locate_stubs_for(
+    code: &[u8],
+    enter_offset: u32,
+    min_entry_off: Option<usize>,
+    expected_post_enter_rets: usize,
+) -> StubLayout {
     let enter_start = enter_offset as u64;
     assert!(
         (enter_start as usize) < code.len(),
@@ -113,12 +122,9 @@ fn locate_stubs(code: &[u8], enter_offset: u32, min_entry_off: Option<usize>) ->
             }
         } else if instr.flow_control() == FlowControl::Return {
             post_enter_rets += 1;
-            // After `enter`: 11 frame stubs (`slow_read8..32`, `slow_write8..32`,
-            // `indirect_call/jump`, `interpret`, `media_parallel`, `vfp_vector`, `vfp_to_int`)
-            // + 4 shift stubs (`shift_lsl_c`:3 + `shift_lsr_c`:3 + `shift_asr_c`:2 + `shift_ror_c`:1 = 9)
-            // + `stale_check` (2 `ret`s)
-            // = 22 `ret` instructions.
-            if post_enter_rets == 22 {
+            // ARM32: 11 frame stubs + 9 shift rets + 2 stale_check rets = 22.
+            // PPC32:  9 frame stubs + 9 shift rets + 2 stale_check rets = 20.
+            if post_enter_rets == expected_post_enter_rets {
                 stub_bytes = Some(next_ip as usize);
                 break;
             }
@@ -167,7 +173,12 @@ fn locate_stubs(code: &[u8], enter_offset: u32, min_entry_off: Option<usize>) ->
     StubLayout { sync_in_start, invoke_r11_start, enter_start, enter_end, stub_bytes }
 }
 
-fn verify_stub_stack_alignment(code: &[u8], layout: &StubLayout) {
+fn verify_stub_stack_alignment_for(
+    code: &[u8],
+    layout: &StubLayout,
+    frame_stubs: usize,
+    pc_disp: u64,
+) {
     // Decode all stub instructions into a compact offset-indexed table so we can
     // propagate `rsp % 16` along control-flow edges in `0..layout.stub_bytes`.
     let stub_len = layout.stub_bytes;
@@ -212,11 +223,15 @@ fn verify_stub_stack_alignment(code: &[u8], layout: &StubLayout) {
         }
         if instr.flow_control() == FlowControl::Return {
             post_enter_rets += 1;
-            if post_enter_rets < 11 {
+            if post_enter_rets < frame_stubs {
                 next_is_frame_stub = true;
-            } else if matches!(post_enter_rets, 11 | 14 | 17 | 19 | 20) {
-                // Entry of shift_lsl_c (after #11), shift_lsr_c (#14), shift_asr_c (#17),
-                // shift_ror_c (#19), and stale_check (#20)
+            } else if post_enter_rets == frame_stubs
+                || post_enter_rets == frame_stubs + 3
+                || post_enter_rets == frame_stubs + 6
+                || post_enter_rets == frame_stubs + 8
+                || post_enter_rets == frame_stubs + 9
+            {
+                // Entry of shift_lsl_c, shift_lsr_c, shift_asr_c, shift_ror_c, and stale_check.
                 seed_ip(instr.next_ip() as usize, 8);
             }
         }
@@ -237,7 +252,7 @@ fn verify_stub_stack_alignment(code: &[u8], layout: &StubLayout) {
             && w[1].op0_register() == Register::EAX
             && w[1].op1_kind() == OpKind::Memory
             && w[1].memory_base() == Register::RBX
-            && w[1].memory_displacement64() == (offsets::CTX_R0 + 15 * 4) as u64
+            && w[1].memory_displacement64() == pc_disp
         {
             seed_ip(w[1].ip() as usize, 0);
             found_indirect_jump = true;
@@ -335,7 +350,36 @@ fn verify_stub_stack_alignment(code: &[u8], layout: &StubLayout) {
 }
 
 fn audit_aot_image(image: &CompiledImage) -> AuditStats {
-    assert_eq!(image.guest_arch, GuestArch::Arm32);
+    audit_aot_image_for(
+        image,
+        GuestArch::Arm32,
+        offsets::HOST_MXCSR as u64,
+        11,
+        (offsets::CTX_R0 + 15 * 4) as u64,
+        Some(offsets::FN_VFP_VECTOR as u64),
+    )
+}
+
+fn audit_ppc32_x64_image(image: &CompiledImage) -> AuditStats {
+    audit_aot_image_for(
+        image,
+        GuestArch::Ppc32,
+        ppc32_offsets::HOST_MXCSR as u64,
+        9,
+        ppc32_offsets::CTX_PC as u64,
+        None,
+    )
+}
+
+fn audit_aot_image_for(
+    image: &CompiledImage,
+    expected_guest: GuestArch,
+    host_mxcsr_off: u64,
+    frame_stubs: usize,
+    pc_disp: u64,
+    vfp_vector_off: Option<u64>,
+) -> AuditStats {
+    assert_eq!(image.guest_arch, expected_guest);
     assert_eq!(image.host_arch, HostArch::X86_64);
     let code = image.code_bytes();
     assert!(!code.is_empty(), "AOT image code buffer is empty");
@@ -437,8 +481,8 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
         }
     }
 
-    let layout = locate_stubs(code, image.enter_offset, min_entry_off);
-    verify_stub_stack_alignment(code, &layout);
+    let layout = locate_stubs_for(code, image.enter_offset, min_entry_off, frame_stubs + 11);
+    verify_stub_stack_alignment_for(code, &layout, frame_stubs, pc_disp);
 
     // Pass 2: Register pinning, stack frame integrity, HOST_MXCSR restore, and EFLAGS dataflow.
     let mut total_host_calls = 0u64;
@@ -504,7 +548,7 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
             );
             total_host_calls += 1;
             let disp = instr.memory_displacement64();
-            if disp != offsets::FN_VFP_VECTOR as u64 {
+            if Some(disp) != vfp_vector_off {
                 let prev = prev_instr.as_ref().unwrap_or_else(|| {
                     panic!("host call without preceding instruction at {}", fmt_insn(&instr))
                 });
@@ -512,11 +556,10 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
                     && prev.op0_kind() == OpKind::Memory
                     && prev.memory_base() == Register::RBX
                     && prev.memory_index() == Register::None
-                    && prev.memory_displacement64() == offsets::HOST_MXCSR as u64;
+                    && prev.memory_displacement64() == host_mxcsr_off;
                 assert!(
                     ok_ldmxcsr,
-                    "host call [rbx + {disp}] not preceded by `ldmxcsr dword ptr [rbx + {}]`!\n  prev: {}\n  call: {}\n{}",
-                    offsets::HOST_MXCSR,
+                    "host call [rbx + {disp}] not preceded by `ldmxcsr dword ptr [rbx + {host_mxcsr_off}]`!\n  prev: {}\n  call: {}\n{}",
                     fmt_insn(prev),
                     fmt_insn(&instr),
                     dump_window(code, ip)
@@ -529,14 +572,14 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
             if instr.mnemonic() == Mnemonic::Mov
                 && instr.op0_kind() == OpKind::Memory
                 && instr.memory_base() == Register::RBX
-                && instr.memory_displacement64() == offsets::HOST_MXCSR as u64
+                && instr.memory_displacement64() == host_mxcsr_off
             {
                 enter_saved_host_mxcsr = true;
             }
             if instr.mnemonic() == Mnemonic::Ldmxcsr
                 && instr.op0_kind() == OpKind::Memory
                 && instr.memory_base() == Register::RBX
-                && instr.memory_displacement64() == offsets::HOST_MXCSR as u64
+                && instr.memory_displacement64() == host_mxcsr_off
             {
                 enter_restored_host_mxcsr = true;
             }
@@ -573,7 +616,7 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
                     dump_window(code, ip)
                 );
             }
-            if !in_enter && full == Register::RBP && reg != Register::EBP {
+            if expected_guest == GuestArch::Arm32 && !in_enter && full == Register::RBP && reg != Register::EBP {
                 // `iced-x86` may report the full 64-bit register `RBP` on 32-bit writes to `EBP`
                 // because x86_64 zero-extends the upper 32 bits; allow only true 32-bit `EBP` writes.
                 let is_32bit_ebp_write = instr.op_count() >= 1
@@ -587,7 +630,7 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
                     );
                 }
             }
-            if !in_enter && full == Register::R13 && reg != Register::R13D {
+            if expected_guest == GuestArch::Arm32 && !in_enter && full == Register::R13 && reg != Register::R13D {
                 let is_32bit_r13d_write = instr.op_count() >= 1
                     && instr.op0_kind() == OpKind::Register
                     && instr.op0_register() == Register::R13D;
@@ -629,7 +672,22 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
                         && instr.op0_kind() == OpKind::Register
                         && instr.op0_register() == Register::RSP
                         && matches!(instr.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
-                        && instr.immediate(1) == 8;
+                        && {
+                            let imm = instr.immediate(1);
+                            imm == 8
+                                || (expected_guest == GuestArch::Ppc32
+                                    && (8..=4104).contains(&imm)
+                                    && (imm & 15) == 8)
+                        };
+                    let is_ppc_spill_adj = expected_guest == GuestArch::Ppc32
+                        && matches!(instr.mnemonic(), Mnemonic::Sub | Mnemonic::Add)
+                        && instr.op0_kind() == OpKind::Register
+                        && instr.op0_register() == Register::RSP
+                        && matches!(instr.op1_kind(), OpKind::Immediate8to64 | OpKind::Immediate32to64)
+                        && {
+                            let imm = instr.immediate(1);
+                            imm > 0 && imm <= 4096 && (imm & 15) == 0
+                        };
                     let is_ret = instr.flow_control() == FlowControl::Return;
                     let is_call_rsp = matches!(
                         instr.flow_control(),
@@ -638,7 +696,7 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
 
                     if is_add_rsp_8 {
                         pending_ret_after_add_rsp_8 = true;
-                    } else if !(is_sub_rsp_8 || is_ret || is_call_rsp) {
+                    } else if !(is_sub_rsp_8 || is_ppc_spill_adj || is_ret || is_call_rsp) {
                         panic!(
                             "compiled instruction illegally writes RSP at {}\n{}",
                             fmt_insn(&instr),
@@ -1297,5 +1355,94 @@ fn audit_ir_x64_default_and_turbo_and_fuzz() {
         };
         let img = compile_program(idx as u64, 0xFACE_0000 + idx as u64, &prog, &[], opts, |_, _| {});
         let _ = audit_aot_image(&img);
+    }
+}
+
+#[test]
+fn audit_ppc32_x64_disassembly_and_abi() {
+    const PPC_BASE: u32 = 0x8000_0000;
+    let mut bytes = Vec::new();
+    let mut emit = |w: u32| -> u32 {
+        let addr = PPC_BASE + bytes.len() as u32;
+        bytes.extend_from_slice(&w.to_be_bytes());
+        addr
+    };
+    let d_form = |op: u32, rd: u32, ra: u32, imm: i16| {
+        (op << 26) | (rd << 21) | (ra << 16) | ((imm as u16) as u32)
+    };
+    let x_form = |op: u32, rd: u32, ra: u32, rb: u32, xo: u32, rc: bool| {
+        (op << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (xo << 1) | (rc as u32)
+    };
+    let a_form = |op: u32, frd: u32, fra: u32, frb: u32, frc: u32, xo: u32, rc: bool| {
+        (op << 26) | (frd << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo << 1) | (rc as u32)
+    };
+    let psq_d = |op: u32, fr: u32, ra: u32, w: u32, gqr: u32, disp: i16| {
+        (op << 26) | (fr << 21) | (ra << 16) | (w << 15) | (gqr << 12) | (((disp as u16) as u32) & 0xFFF)
+    };
+
+    // Overridden leaf (`ppc_ovr`)
+    let ovr_addr = emit(d_form(14, 3, 3, 7)); // addi r3, r3, 7
+    emit(0x4E80_0020); // blr
+
+    // Main PPC32 function covering ALU, shifts/rotates, branches, BE mem, atomic, dcbz, FP, PS, psq, sc, twi.
+    let entry_addr = emit(d_form(37, 1, 1, -16)); // stwu r1, -16(r1)
+    emit(x_form(31, 0, 8, 0, 339, false)); // mflr r0
+    emit(d_form(36, 0, 1, 20)); // stw r0, 20(r1)
+    emit(x_form(31, 5, 3, 4, (1 << 9) | 266, true)); // addo. r5, r3, r4
+    emit(x_form(31, 5, 6, 4, 792, true)); // sraw. r6, r5, r4
+    emit((21 << 26) | (6 << 21) | (7 << 16) | (13 << 11) | (28 << 6) | (5 << 1) | 1); // rlwinm. wrap
+    emit(x_form(31, 8, 3, 4, 491, true)); // divw. r8, r3, r4
+    emit(x_form(31, 9, 3, 4, 20, false)); // lwarx r9, r3, r4
+    emit(x_form(31, 9, 3, 4, 150, true)); // stwcx. r9, r3, r4
+    emit(x_form(31, 0, 3, 4, 1014, false)); // dcbz r3, r4
+    emit(d_form(48, 1, 3, 0)); // lfs f1, 0(r3)
+    emit(d_form(50, 2, 3, 8)); // lfd f2, 8(r3)
+    emit(a_form(63, 3, 1, 2, 1, 29, false)); // fmadd f3, f1, f1, f2
+    emit(a_form(63, 4, 3, 1, 2, 23, false)); // fsel f4, f3, f2, f1
+    emit(x_form(63, 5, 0, 4, 14, false)); // fctiw f5, f4
+    emit((63 << 26) | (3 << 23) | (1 << 16) | (2 << 11)); // fcmpu cr3, f1, f2
+    emit(a_form(59, 6, 0, 1, 0, 24, false)); // fres f6, f1
+    emit(a_form(63, 7, 0, 2, 0, 26, false)); // frsqrte f7, f2
+    emit(a_form(4, 10, 1, 2, 0, 21, false)); // ps_add f10, f1, f2
+    emit(a_form(4, 11, 1, 2, 3, 14, false)); // ps_madds0 f11, f1, f2, f3
+    emit(x_form(4, 12, 1, 2, 560, false)); // ps_merge01 f12, f1, f2
+    emit(a_form(4, 13, 1, 2, 3, 10, false)); // ps_sum0 f13, f1, f2, f3
+    emit(a_form(4, 14, 1, 2, 3, 23, false)); // ps_sel f14, f1, f2, f3
+    emit(a_form(4, 15, 0, 1, 0, 24, false)); // ps_res f15, f1
+    emit(a_form(4, 16, 0, 2, 0, 26, false)); // ps_rsqrte f16, f2
+    emit((4 << 26) | (4 << 23) | (1 << 16) | (2 << 11)); // ps_cmpu0 cr4, f1, f2
+    emit(psq_d(56, 17, 3, 0, 0, 0)); // psq_l f17, 0(r3), 0, 0
+    emit(psq_d(60, 17, 3, 1, 1, 8)); // psq_st f17, 8(r3), 1, 1
+    emit(d_form(3, 8, 3, 10)); // twi GT_s, r3, 10
+    let bl_pc = emit(0); // patched below
+    emit(0x4E80_0421); // bctrl
+    emit(0x4400_0002); // sc
+    emit(d_form(32, 0, 1, 20)); // lwz r0, 20(r1)
+    emit(x_form(31, 0, 8, 0, 467, false)); // mtlr r0
+    emit(d_form(14, 1, 1, 16)); // addi r1, r1, 16
+    emit(0x4E80_0020); // blr
+    let call_off = ovr_addr.wrapping_sub(bl_pc);
+    let bl_off = (bl_pc - PPC_BASE) as usize;
+    bytes[bl_off..bl_off + 4].copy_from_slice(&((18 << 26) | (call_off & 0x03FF_FFFC) | 1).to_be_bytes());
+
+    let seg = Segment::new(PPC_BASE, bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![(entry_addr, SeedSource::Entry), (ovr_addr, SeedSource::Override)],
+    );
+    let overrides = [ovr_addr];
+
+    for (label, opts) in [
+        ("ppc32_default", CompileOptions { target: HostArch::X86_64, threads: Some(1), ..CompileOptions::default() }),
+        ("ppc32_fastmem", CompileOptions { target: HostArch::X86_64, threads: Some(1), memory_mode: MemoryMode::Fastmem { mask: None }, ..CompileOptions::default() }),
+        ("ppc32_fastmem_masked", CompileOptions { target: HostArch::X86_64, threads: Some(1), memory_mode: MemoryMode::Fastmem { mask: Some(0x3_FFFF) }, ..CompileOptions::default() }),
+        ("ppc32_turbo", CompileOptions { target: HostArch::X86_64, threads: Some(1), ..CompileOptions::turbo_fastmem(None) }),
+    ] {
+        let image = compile_ppc32_program(0xCAFE_3200, seg.hash(), &prog, &overrides, opts, |_, _| {});
+        assert_eq!(image.flags, opts.cache_flags(), "{label} flags");
+        let stats = audit_ppc32_x64_image(&image);
+        println!("PPC32 x64 audit ({label}) passed: {stats:?}");
+        assert!(stats.total_insns > 100);
+        assert!(stats.total_host_calls >= 5);
     }
 }

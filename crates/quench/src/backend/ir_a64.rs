@@ -35,13 +35,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::arch::arm32::abi::{offsets, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND};
+use crate::arch::arm32::abi::{offsets as arm32_offsets, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND};
 use crate::arch::arm32::discover::{
     self, analyze, decode_thumb, key, recompiles, Function, Mode, Program, Segment,
 };
+use crate::backend::abi::ContextOffsets;
 use crate::backend::rt_a64::{
-    emit_call_veneer, emit_override_wrapper, emit_runtime_stubs, entries_and_origins,
-    patch_a64_branch, AddrBitSet, FxU32Map, RawEntry, Reloc, RelocKind, StubId, UnpatchedA64Fn,
+    emit_call_veneer, emit_override_wrapper, emit_override_wrapper_for, emit_runtime_stubs,
+    emit_runtime_stubs_for, entries_and_origins, patch_a64_branch, AddrBitSet, FxU32Map, RawEntry,
+    Reloc, RelocKind, StubId, UnpatchedA64Fn,
 };
 use crate::arch::arm32::lift;
 use crate::arch::GuestArch;
@@ -512,6 +514,7 @@ pub fn compile_program(
                 allow_stale,
                 false,
                 None,
+                ContextOffsets::ARM32,
                 &mut scratch.emit,
             );
 
@@ -847,6 +850,7 @@ pub(crate) fn compile_single_unpatched_with_scratch(
         false,
         false,
         None,
+        ContextOffsets::ARM32,
         &mut ts.emit,
     );
 
@@ -935,6 +939,7 @@ pub fn compile_ir_function_a64(
         false,
         true,
         Some(effective_cfg),
+        ContextOffsets::ARM32,
         &mut emit,
     );
 
@@ -979,6 +984,340 @@ pub fn compile_ir_function_a64(
         entries,
         origins,
         override_keys: Vec::new(),
+    }
+}
+
+/// Compiles a slice of already-lifted PPC32 [`IrFunction`]s into a position-independent
+/// AArch64 [`CompiledImage`] targeting [`ContextOffsets::PPC32`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_ppc32_ir_a64(
+    program_id: u64,
+    text_hash: u64,
+    ir_funcs: &mut [IrFunction],
+    origins: OriginData,
+    override_keys: Vec<u32>,
+    options: CompileOptions,
+    on_progress: impl Fn(usize, usize) + Sync,
+) -> CompiledImage {
+    let abi = ContextOffsets::PPC32;
+    let total_funcs = ir_funcs.len().max(1);
+
+    let mut override_map: FxU32Map<usize> = FxU32Map::with_capacity(override_keys.len());
+    for (slot, &ovr_key) in override_keys.iter().enumerate() {
+        override_map.insert(ovr_key & !3, slot);
+    }
+
+    let mut known_targets = if let Some(first) = ir_funcs.first() {
+        let mut min_pc = first.entry_guest_pc & !3;
+        let mut max_pc = min_pc;
+        for f in ir_funcs.iter().skip(1) {
+            let k = f.entry_guest_pc & !3;
+            min_pc = min_pc.min(k);
+            max_pc = max_pc.max(k);
+        }
+        AddrBitSet::new(min_pc, (max_pc - min_pc) as usize)
+    } else {
+        AddrBitSet::single(0)
+    };
+    for f in ir_funcs.iter() {
+        known_targets.insert(f.entry_guest_pc & !3);
+    }
+    known_targets.finalize();
+    let empty_set = AddrBitSet::empty();
+
+    struct Ppc32Scratch {
+        opt: IrOptScratch,
+        emit: FnScratch,
+    }
+    impl Ppc32Scratch {
+        fn new() -> Self {
+            Self {
+                opt: IrOptScratch::new(),
+                emit: FnScratch::new(),
+            }
+        }
+    }
+    struct Ppc32ChunkOut {
+        words: Vec<u32>,
+        entries: Vec<(u32, u8, u32, u32)>,
+        relocs: Vec<(usize, RelocKind)>,
+        funcs: Vec<(u32, usize, usize)>,
+    }
+
+    let done_funcs = AtomicUsize::new(0);
+    let compile_slice =
+        |sc: &mut Ppc32Scratch, (chunk_idx, slice): (usize, &mut [IrFunction])| -> Ppc32ChunkOut {
+            let base_idx = chunk_idx * CHUNK_SIZE;
+            let mut out = Ppc32ChunkOut {
+                words: Vec::with_capacity(slice.len() * 64),
+                entries: Vec::with_capacity(slice.len() * 2),
+                relocs: Vec::with_capacity(slice.len() * 3),
+                funcs: Vec::with_capacity(slice.len()),
+            };
+            for (i, ir) in slice.iter_mut().enumerate() {
+                let func_idx = (base_idx + i) as u32;
+                let f_key = ir.entry_guest_pc & !3;
+                optimize_function(ir, options, &mut sc.opt);
+                emit_ir_function(
+                    ir,
+                    options,
+                    &known_targets,
+                    &empty_set,
+                    &empty_set,
+                    options.emit_stale_checks,
+                    true,
+                    None,
+                    abi,
+                    &mut sc.emit,
+                );
+                let base_word = out.words.len();
+                out.words.extend_from_slice(&sc.emit.buf.words);
+                for rel in &sc.emit.relocs {
+                    out.relocs.push((base_word + rel.local_word as usize, rel.kind));
+                }
+                for &(guest_addr, block_id) in &ir.guest_to_block {
+                    if let Some(&b_word) = sc.emit.block_entry_words.get(block_id as usize) {
+                        let l_key = guest_addr & !3;
+                        let w = if l_key == f_key {
+                            sc.emit.body_entry_word
+                        } else if sc.emit.extra_frame > 0 {
+                            sc.emit
+                                .external_label_words
+                                .get(block_id as usize)
+                                .copied()
+                                .unwrap_or(b_word)
+                        } else {
+                            b_word
+                        };
+                        let prio = if l_key == f_key { 1 } else { 0 };
+                        out.entries.push((
+                            l_key,
+                            prio,
+                            ((base_word + w as usize) * 4) as u32,
+                            func_idx,
+                        ));
+                    }
+                }
+                out.funcs.push((f_key, base_word, base_word + sc.emit.body_entry_word as usize));
+            }
+            let prev = done_funcs.fetch_add(slice.len(), Ordering::Relaxed) + slice.len();
+            on_progress(prev, total_funcs);
+            out
+        };
+
+    let compiled_chunks: Vec<Ppc32ChunkOut> = if cfg!(not(target_os = "horizon"))
+        && options.threads.is_none()
+        && ir_funcs.len() < CHUNK_SIZE * 2
+    {
+        let mut sc = Ppc32Scratch::new();
+        ir_funcs
+            .chunks_mut(CHUNK_SIZE)
+            .enumerate()
+            .map(|item| compile_slice(&mut sc, item))
+            .collect()
+    } else {
+        let num_threads = options
+            .threads
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "horizon") {
+                    3
+                } else {
+                    std::thread::available_parallelism().map_or(3, |n| n.get().clamp(1, 16))
+                }
+            })
+            .max(1);
+        if num_threads == 1 {
+            let mut sc = Ppc32Scratch::new();
+            ir_funcs
+                .chunks_mut(CHUNK_SIZE)
+                .enumerate()
+                .map(|item| compile_slice(&mut sc, item))
+                .collect()
+        } else {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads)
+                .stack_size(2 * 1024 * 1024)
+                .thread_name(|i| format!("ir-ppc-a64-{i}"))
+                .build();
+            match pool {
+                Ok(pool) => pool.install(|| {
+                    ir_funcs
+                        .par_chunks_mut(CHUNK_SIZE)
+                        .enumerate()
+                        .map_init(Ppc32Scratch::new, compile_slice)
+                        .collect()
+                }),
+                Err(_) => {
+                    let mut sc = Ppc32Scratch::new();
+                    ir_funcs
+                        .chunks_mut(CHUNK_SIZE)
+                        .enumerate()
+                        .map(|item| compile_slice(&mut sc, item))
+                        .collect()
+                }
+            }
+        }
+    };
+
+    let total_words: usize = compiled_chunks.iter().map(|c| c.words.len()).sum();
+    let total_entries: usize = compiled_chunks.iter().map(|c| c.entries.len()).sum();
+    let total_relocs: usize = compiled_chunks.iter().map(|c| c.relocs.len()).sum();
+    let mut final_buf = CodeBuf::with_capacity(4096 + total_words + override_keys.len() * 32);
+    let stubs = emit_runtime_stubs_for(&mut final_buf, abi);
+
+    let mut prologue_words: FxU32Map<usize> = FxU32Map::with_capacity(total_funcs);
+    let mut body_words: FxU32Map<usize> = FxU32Map::with_capacity(total_funcs);
+    let mut raw_entries: Vec<(u32, u8, u32, u32)> =
+        Vec::with_capacity(total_entries + override_keys.len());
+    let mut all_relocs: Vec<(usize, RelocKind)> =
+        Vec::with_capacity(total_relocs + override_keys.len() * 2);
+
+    for chunk in compiled_chunks {
+        let chunk_base_word = final_buf.pos();
+        let chunk_base_byte = (chunk_base_word * 4) as u32;
+        final_buf.words.extend_from_slice(&chunk.words);
+        for (at_local, kind) in chunk.relocs {
+            all_relocs.push((chunk_base_word + at_local, kind));
+        }
+        for (k, prio, byte_off_local, owner) in chunk.entries {
+            raw_entries.push((k, prio, chunk_base_byte + byte_off_local, owner));
+        }
+        for (f_key, base_local, raw_body_local) in chunk.funcs {
+            let base_word = chunk_base_word + base_local;
+            let raw_body_word = chunk_base_word + raw_body_local;
+            if let Some(ovr_idx) = override_map.get(f_key) {
+                let (ovr_prologue, ovr_body, ovr_relocs) = emit_override_wrapper_for(
+                    &mut final_buf,
+                    ovr_idx,
+                    (raw_body_word * 4) as u32,
+                    f_key,
+                    abi,
+                );
+                prologue_words.insert(f_key, ovr_prologue);
+                body_words.insert(f_key, ovr_body);
+                raw_entries.push((f_key, 2, (ovr_body * 4) as u32, NO_ORIGIN));
+                for rel in ovr_relocs {
+                    all_relocs.push((rel.local_word as usize, rel.kind));
+                }
+            } else {
+                prologue_words.insert(f_key, base_word);
+                body_words.insert(f_key, raw_body_word);
+            }
+        }
+    }
+
+    for (at_word, kind) in all_relocs {
+        let (target_word, is_call) = match kind {
+            RelocKind::StubBl(s) => (stubs.word_of(s), true),
+            RelocKind::StubB(s) => (stubs.word_of(s), false),
+            RelocKind::DirectCall(t_key) => (
+                prologue_words.get(t_key).unwrap_or(stubs.indirect_call),
+                true,
+            ),
+            RelocKind::DirectTailJump(t_key) => (
+                body_words.get(t_key).unwrap_or(stubs.indirect_jump),
+                false,
+            ),
+        };
+        patch_a64_branch(&mut final_buf, at_word, target_word, is_call);
+    }
+
+    raw_entries.sort_unstable_by_key(|&(k, prio, _, owner)| (k, prio, owner));
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    let mut owners = Vec::with_capacity(raw_entries.len());
+    for (k, _prio, byte_off, owner) in raw_entries {
+        if let Some((prev_k, prev_off)) = entries.last_mut() {
+            if *prev_k == k {
+                *prev_off = byte_off;
+                *owners.last_mut().unwrap() = owner;
+                continue;
+            }
+        }
+        entries.push((k, byte_off));
+        owners.push(owner);
+    }
+    let mut origins = origins;
+    origins.owners = owners;
+
+    CompiledImage {
+        guest_arch: GuestArch::Ppc32,
+        host_arch: HostArch::AArch64,
+        program_id,
+        text_hash,
+        flags: options.cache_flags(),
+        fastmem_mask: match options.memory_mode {
+            MemoryMode::Fastmem { mask } => mask,
+            MemoryMode::PageTable => None,
+        },
+        enter_offset: (stubs.enter * 4) as u32,
+        code: final_buf.into_bytes(),
+        entries,
+        origins,
+        override_keys,
+    }
+}
+
+/// Compiles a single already-lifted PPC32 [`IrFunction`] into an unpatched, relocatable
+/// [`UnpatchedA64Fn`] for Quench's lazy on-demand JIT slab runtime.
+pub(crate) fn compile_ppc32_single_ir_unpatched_with_scratch(
+    ir: &mut IrFunction,
+    options: CompileOptions,
+    scratch: &mut LazyIrScratch,
+) -> UnpatchedA64Fn {
+    let self_key = ir.entry_guest_pc & !3;
+    let known_targets = AddrBitSet::single(self_key);
+    let empty_set = AddrBitSet::empty();
+    let ts = &mut scratch.0;
+    optimize_function(ir, options, &mut ts.opt);
+    emit_ir_function(
+        ir,
+        options,
+        &known_targets,
+        &empty_set,
+        &empty_set,
+        false,
+        true,
+        None,
+        ContextOffsets::PPC32,
+        &mut ts.emit,
+    );
+    let mut out_labels = Vec::with_capacity(ir.guest_to_block.len());
+    let entry_local = ts.emit.body_entry_word * 4;
+    for &(guest_addr, block_id) in &ir.guest_to_block {
+        if let Some(&b_word) = ts.emit.block_entry_words.get(block_id as usize) {
+            let l_key = guest_addr & !3;
+            let w = if l_key == self_key {
+                ts.emit.body_entry_word
+            } else if ts.emit.extra_frame > 0 {
+                ts.emit
+                    .external_label_words
+                    .get(block_id as usize)
+                    .copied()
+                    .unwrap_or(b_word)
+            } else {
+                b_word
+            };
+            out_labels.push((l_key, w * 4));
+        }
+    }
+    out_labels.sort_unstable_by_key(|&(k, _)| k);
+    out_labels.dedup_by_key(|e| e.0);
+    if out_labels.binary_search_by_key(&self_key, |&(k, _)| k).is_err() {
+        let pos = out_labels.partition_point(|&(k, _)| k < self_key);
+        out_labels.insert(pos, (self_key, entry_local));
+    }
+    let mut code = Vec::with_capacity(ts.emit.buf.words.len() * 4);
+    for &w in &ts.emit.buf.words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    UnpatchedA64Fn {
+        code,
+        align: 4,
+        entry_key: self_key,
+        entry_local,
+        labels: out_labels,
+        spans: Vec::new(),
+        relocs: ts.emit.relocs.clone(),
     }
 }
 
@@ -2194,7 +2533,8 @@ fn op_observes_guest_state_for_coalesce(op: IrOp, memory_mode: MemoryMode) -> bo
         | IrOp::StaleCheck { .. }
         | IrOp::ArmMediaParallel { .. }
         | IrOp::ArmVfpVectorGuard { .. }
-        | IrOp::ArmVfpToInt { .. } => true,
+        | IrOp::ArmVfpToInt { .. }
+        | IrOp::PpcHelper { .. } => true,
         IrOp::Load { .. }
         | IrOp::Store { .. }
         | IrOp::LoadFp { .. }
@@ -2277,6 +2617,7 @@ fn op_clobbers_temp_mask(op: IrOp, options: CompileOptions) -> u8 {
         | IrOp::ArmMediaParallel { .. }
         | IrOp::ArmVfpVectorGuard { .. }
         | IrOp::ArmVfpToInt { .. }
+        | IrOp::PpcHelper { .. }
         | IrOp::CallDirect { .. }
         | IrOp::CallIndirect { .. }
         | IrOp::TailJumpDirect { .. }
@@ -2301,6 +2642,7 @@ fn op_clobbers_all_guest_gprs(op: IrOp) -> bool {
             | IrOp::Return { .. }
             | IrOp::Svc { .. }
             | IrOp::Interpret { .. }
+            | IrOp::PpcHelper { .. }
     )
 }
 
@@ -2314,7 +2656,8 @@ fn op_clobbers_guest_gpr(op: IrOp, g: u8) -> bool {
         | IrOp::JumpIndirect { .. }
         | IrOp::Return { .. }
         | IrOp::Svc { .. }
-        | IrOp::Interpret { .. } => true,
+        | IrOp::Interpret { .. }
+        | IrOp::PpcHelper { .. } => true,
         IrOp::ArmMediaParallel { opcode, .. } => ((opcode >> 12) & 0xF) == g as u32,
         IrOp::BudgetCheck { .. } | IrOp::StaleCheck { .. } => g == 15,
         _ => false,
@@ -2323,8 +2666,21 @@ fn op_clobbers_guest_gpr(op: IrOp, g: u8) -> bool {
 
 #[inline]
 fn fp_regs_overlap(r1: u8, d1: bool, r2: u8, d2: bool) -> bool {
-    let (lo1, hi1) = if d1 { ((r1 as u32 * 2) & 30, ((r1 as u32 * 2) & 30) + 1) } else { (r1 as u32, r1 as u32) };
-    let (lo2, hi2) = if d2 { ((r2 as u32 * 2) & 30, ((r2 as u32 * 2) & 30) + 1) } else { (r2 as u32, r2 as u32) };
+    if d1 && d2 {
+        return r1 == r2;
+    }
+    let (lo1, hi1) = if d1 {
+        let base = (r1 as u32) * 2;
+        (base, base + 1)
+    } else {
+        (r1 as u32, r1 as u32)
+    };
+    let (lo2, hi2) = if d2 {
+        let base = (r2 as u32) * 2;
+        (base, base + 1)
+    } else {
+        (r2 as u32, r2 as u32)
+    };
     lo1 <= hi2 && lo2 <= hi1
 }
 
@@ -2339,6 +2695,7 @@ fn op_clobbers_guest_fp(op: IrOp, reg: u8, double: bool) -> bool {
         | IrOp::Return { .. }
         | IrOp::Svc { .. }
         | IrOp::Interpret { .. }
+        | IrOp::PpcHelper { .. }
         | IrOp::ArmVfpVectorGuard { .. } => true,
         IrOp::ArmVfpToInt { opcode, .. } => {
             let sd = sreg((opcode >> 12) & 0xF, (opcode & (1 << 22)) != 0);
@@ -2465,6 +2822,7 @@ fn analyze_and_allocate_vregs(
     func: &IrFunction,
     options: CompileOptions,
     is_generic: bool,
+    is_ppc32: bool,
     sc: &mut FnScratch,
 ) -> u32 {
     let nv = func.next_vreg as usize;
@@ -2511,7 +2869,10 @@ fn analyze_and_allocate_vregs(
     sc.page_group_ends.clear();
     sc.page_group_ends.resize(ng, 0);
     sc.page_group_ok.clear();
-    sc.page_group_ok.resize(ng, options.memory_mode == MemoryMode::PageTable);
+    sc.page_group_ok.resize(
+        ng,
+        options.memory_mode == MemoryMode::PageTable && !is_generic && !is_ppc32,
+    );
     sc.page_group_cold_est.clear();
     sc.page_group_cold_est.resize(ng, 0);
 
@@ -2577,7 +2938,7 @@ fn analyze_and_allocate_vregs(
     }
 
     // Validate each page_group has no intervening barriers / x25/x27-clobbering ops / ext GPRs.
-    if options.memory_mode == MemoryMode::PageTable && ng > 0 {
+    if options.memory_mode == MemoryMode::PageTable && ng > 0 && !is_generic && !is_ppc32 {
         for b in &func.blocks {
             let start = b.op_start as usize;
             let end = start + b.op_len as usize;
@@ -3091,7 +3452,8 @@ fn analyze_and_allocate_vregs(
     }
 
     // Pass 2c: skip duplicate `WriteGuestGpr(14, const(link))` immediately before `CallDirect`,
-    // which unconditionally materializes `w14 = link` itself.
+    // which unconditionally materializes `w14 = link` itself (ARM32 only).
+    if !is_ppc32 {
     for b in &func.blocks {
         let start = b.op_start as usize;
         let end = start + b.op_len as usize;
@@ -3121,6 +3483,7 @@ fn analyze_and_allocate_vregs(
                 }
             }
         }
+    }
     }
 
     // Pass 4: zero-copy `ReadGuestGpr` / `ReadGuestFp` aliasing, multi-use `WriteGuestGpr` /
@@ -3204,7 +3567,8 @@ fn analyze_and_allocate_vregs(
             let defs = op.def_vregs();
             // Handle `ReadGuestGpr` zero-copy aliasing; fall through to `pending_temps` if aliasing fails.
             if let IrOp::ReadGuestGpr { dst, reg } = op {
-                if dst.is_some()
+                if !is_ppc32
+                    && dst.is_some()
                     && !matches!(sc.vloc[dst.index()], VLoc::Spill(_))
                     && sc.use_count[dst.index()] > 0
                     && reg.0 < 16
@@ -3249,7 +3613,8 @@ fn analyze_and_allocate_vregs(
 
             // Handle `ReadGuestFp` zero-copy aliasing.
             if let IrOp::ReadGuestFp { dst, reg, double } = op {
-                if dst.is_some()
+                if !is_ppc32
+                    && dst.is_some()
                     && !matches!(sc.vloc[dst.index()], VLoc::Spill(_))
                     && sc.use_count[dst.index()] > 0
                     && ((double && reg < 16) || (!double && reg < 32))
@@ -3308,7 +3673,7 @@ fn analyze_and_allocate_vregs(
                 let short_local = lu > idx && lu < end && (lu - idx) <= 256;
 
                 // 1) Multi-use destination coalescing into a pinned guest GPR (`w0..w14`).
-                if short_local && can_coalesce_gpr_dst(op) {
+                if !is_ppc32 && short_local && can_coalesce_gpr_dst(op) {
                     let mut coalesced = false;
                     let last_op = func.ops[lu];
                     let last_ok_base = !matches!(last_op, IrOp::ArmMediaParallel { .. })
@@ -3370,7 +3735,7 @@ fn analyze_and_allocate_vregs(
                 }
 
                 // 2) Multi-use destination coalescing into a pinned guest single FP reg (`s0..s31`).
-                if short_local && can_coalesce_fp_s_dst(op) {
+                if !is_ppc32 && short_local && can_coalesce_fp_s_dst(op) {
                     let mut coalesced = false;
                     let last_op = func.ops[lu];
                     let last_ok = !op_clobbers_all_guest_gprs(last_op)
@@ -3421,7 +3786,8 @@ fn analyze_and_allocate_vregs(
                 }
 
                 // 3) Single-use `Return`/`JumpIndirect` coalescing directly into `w15`.
-                if sc.use_count[di] == 1
+                if !is_ppc32
+                    && sc.use_count[di] == 1
                     && short_local
                     && can_coalesce_gpr_dst(op)
                     && gpr_live_until[15] <= idx as u32
@@ -3472,7 +3838,7 @@ fn analyze_and_allocate_vregs(
 
             // 3.5) Best-fit borrow of a pinned guest GPR (`w0..w14`) that is dead across
             //      `idx + 1 ..= lu`, picking the earliest-overwritten candidate with `nw >= lu`.
-            if can_coalesce_gpr_dst(op) && sc.dead_gpr_after[idx] != 0 {
+            if !is_ppc32 && can_coalesce_gpr_dst(op) && sc.dead_gpr_after[idx] != 0 {
                 let last_op = func.ops[lu];
                 let last_ok_base = !matches!(last_op, IrOp::ArmMediaParallel { .. })
                     && (!op_clobbers_all_guest_gprs(last_op)
@@ -3805,6 +4171,7 @@ struct IrA64Emitter<'a> {
     pure_return_targets: &'a AddrBitSet,
     allow_stale: bool,
     is_generic: bool,
+    abi: ContextOffsets,
     used_vfp_mask: u32,
     ext_off: u32,
     extra_frame: u32,
@@ -3835,13 +4202,15 @@ fn emit_ir_function(
     allow_stale: bool,
     is_generic: bool,
     ext_cfg: Option<RegCacheConfig>,
+    abi: ContextOffsets,
     sc: &mut FnScratch,
 ) {
     sc.clear();
-    let spill_slots = analyze_and_allocate_vregs(func, options, is_generic, sc);
+    let is_ppc32 = abi.guest_arch == GuestArch::Ppc32;
+    let spill_slots = analyze_and_allocate_vregs(func, options, is_generic, is_ppc32, sc);
     let spill_bytes = spill_slots.saturating_mul(8);
     let ext_off = spill_bytes;
-    let ext_bytes = if is_generic { EXT_GPR_BYTES } else { 0 };
+    let ext_bytes = if is_generic && !is_ppc32 { EXT_GPR_BYTES } else { 0 };
     let extra_frame = align16(spill_bytes.saturating_add(ext_bytes));
     sc.extra_frame = extra_frame;
 
@@ -3858,6 +4227,7 @@ fn emit_ir_function(
         pure_return_targets,
         allow_stale,
         is_generic,
+        abi,
         used_vfp_mask,
         ext_off,
         extra_frame,
@@ -3883,7 +4253,7 @@ fn emit_ir_function(
     em.sc.body_entry_word = em.sc.buf.pos() as u32;
     if em.extra_frame > 0 {
         em.emit_sub_sp(em.extra_frame);
-        if em.is_generic {
+        if em.is_generic && em.abi.sync_arm32_pins {
             em.emit_zero_ext_gprs();
         }
     }
@@ -3965,7 +4335,7 @@ fn emit_ir_function(
                     && em.sc.page_group_ok[pg as usize]
                 {
                     let g_end = em.sc.page_group_ends[pg as usize] as usize;
-                    if pending_vfp_guard.is_none() {
+                    if pending_vfp_guard.is_none() && em.abi.sync_arm32_pins {
                         let pg_est = em.sc.page_group_cold_est[pg as usize];
                         let pg_hot_est = (g_end - idx + 1) * 6 + 16;
                         if em.should_flush_cold_for(pg_est + pg_hot_est) {
@@ -3984,7 +4354,7 @@ fn emit_ir_function(
             }
 
             // Coalesced `Fastmem { mask: None }` burst emission.
-            if pending_vfp_guard.is_none() {
+            if pending_vfp_guard.is_none() && em.abi.sync_arm32_pins {
                 let bid = em.sc.fastmem_burst_at[idx];
                 if bid != NO_PAGE_GROUP {
                     let burst = em.sc.fastmem_bursts[bid as usize];
@@ -4003,7 +4373,7 @@ fn emit_ir_function(
                         em.flush_islands(true, true, None);
                     }
                     let entry_vmla = em.vmla_scratch.map(|(r0, r1, _)| (r0, r1));
-                    em.sc.buf.emit(a64::ldr64_uoff(16, 19, offsets::CTX_FPSCR));
+                    em.sc.buf.emit(a64::ldr64_uoff(16, 19, em.abi.ctx_fpscr));
                     em.sc.buf.emit(a64::ldr32_uoff(16, 16, 0));
                     em.sc.buf.emit(a64::ubfx32(16, 16, 16, 3));
                     let cbnz_patch = em.sc.buf.emit(a64::nop());
@@ -4098,12 +4468,19 @@ fn emit_ir_function(
             let b_pos = em.sc.buf.pos();
             em.sc.buf.emit(a64::b_rel(resume_entry as i32 - b_pos as i32));
         }
-        em.sc.buf.mov_imm32(15, entry_addr);
-        if func.entry_thumb {
-            em.sc.buf.mov_imm32(16, 1);
-            em.sc.buf.emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
+        if em.abi.sync_arm32_pins {
+            em.sc.buf.mov_imm32(15, entry_addr);
         } else {
-            em.sc.buf.emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+            em.sc.buf.mov_imm32(16, entry_addr);
+            em.sc.buf.emit(a64::str32_uoff(16, 19, em.abi.pc_offset));
+        }
+        if em.abi.has_thumb {
+            if func.entry_thumb {
+                em.sc.buf.mov_imm32(16, 1);
+                em.sc.buf.emit(a64::strb_uoff(16, 19, em.abi.ctx_thumb));
+            } else {
+                em.sc.buf.emit(a64::strb_uoff(ZR, 19, em.abi.ctx_thumb));
+            }
         }
         em.sc.buf.mov_imm32(28, EXIT_UNWIND);
         em.emit_epilogue_jump();
@@ -4132,7 +4509,12 @@ fn emit_ir_function(
                 }
                 i += 1;
             }
-            em.sc.buf.mov_imm32(15, target);
+            if em.abi.sync_arm32_pins {
+                em.sc.buf.mov_imm32(15, target);
+            } else {
+                em.sc.buf.mov_imm32(16, target);
+                em.sc.buf.emit(a64::str32_uoff(16, 19, em.abi.pc_offset));
+            }
             if i < len {
                 tail_jumps.push(em.sc.buf.emit(a64::nop()));
             }
@@ -4175,7 +4557,7 @@ fn emit_ir_function(
                 if em.sc.external_label_words[block_id as usize] == 0 {
                     let tramp = em.sc.buf.pos() as u32;
                     em.emit_sub_sp(em.extra_frame);
-                    if em.is_generic {
+                    if em.is_generic && em.abi.sync_arm32_pins {
                         em.emit_zero_ext_gprs();
                     }
                     let b_pos = em.sc.buf.pos();
@@ -4428,6 +4810,9 @@ impl IrA64Emitter<'_> {
 
     #[inline]
     fn ensure_vmla_scratch(&mut self) -> Option<u8> {
+        if !self.abi.sync_arm32_pins {
+            return None;
+        }
         let (r0, r1, toggle) = match self.vmla_scratch {
             Some(state) => state,
             None => {
@@ -4441,11 +4826,11 @@ impl IrA64Emitter<'_> {
                 if let Some(r1) = r1 {
                     self.sc
                         .buf
-                        .emit(a64::stp_s_off(r0, r1, 19, offsets::SCRATCH_FP));
+                        .emit(a64::stp_s_off(r0, r1, 19, arm32_offsets::SCRATCH_FP));
                 } else {
                     self.sc
                         .buf
-                        .emit(a64::str_s_uoff(r0, 19, offsets::SCRATCH_FP as u16));
+                        .emit(a64::str_s_uoff(r0, 19, arm32_offsets::SCRATCH_FP as u16));
                 }
                 (r0, r1, false)
             }
@@ -4465,11 +4850,11 @@ impl IrA64Emitter<'_> {
             if let Some(r1) = r1 {
                 self.sc
                     .buf
-                    .emit(a64::ldp_s_off(r0, r1, 19, offsets::SCRATCH_FP));
+                    .emit(a64::ldp_s_off(r0, r1, 19, arm32_offsets::SCRATCH_FP));
             } else {
                 self.sc
                     .buf
-                    .emit(a64::ldr_s_uoff(r0, 19, offsets::SCRATCH_FP as u16));
+                    .emit(a64::ldr_s_uoff(r0, 19, arm32_offsets::SCRATCH_FP as u16));
             }
         }
     }
@@ -4480,12 +4865,30 @@ impl IrA64Emitter<'_> {
             if let Some(r1) = r1 {
                 self.sc
                     .buf
-                    .emit(a64::stp_s_off(r0, r1, 19, offsets::SCRATCH_FP));
+                    .emit(a64::stp_s_off(r0, r1, 19, arm32_offsets::SCRATCH_FP));
             } else {
                 self.sc
                     .buf
-                    .emit(a64::str_s_uoff(r0, 19, offsets::SCRATCH_FP as u16));
+                    .emit(a64::str_s_uoff(r0, 19, arm32_offsets::SCRATCH_FP as u16));
             }
+        }
+    }
+
+    #[inline]
+    fn emit_save_s30_s31(&mut self) {
+        if self.abi.sync_arm32_pins {
+            self.sc
+                .buf
+                .emit(a64::stp_s_off(30, 31, 19, arm32_offsets::SCRATCH_FP));
+        }
+    }
+
+    #[inline]
+    fn emit_restore_s30_s31(&mut self) {
+        if self.abi.sync_arm32_pins {
+            self.sc
+                .buf
+                .emit(a64::ldp_s_off(30, 31, 19, arm32_offsets::SCRATCH_FP));
         }
     }
 
@@ -4716,7 +5119,7 @@ impl IrA64Emitter<'_> {
                 if lo_s == 30 {
                     self.sc
                         .buf
-                        .emit(a64::ldp32_off(16, 17, 19, offsets::SCRATCH_FP));
+                        .emit(a64::ldp32_off(16, 17, 19, arm32_offsets::SCRATCH_FP));
                 } else {
                     self.sc.buf.emit(a64::fmov_w_from_s(16, lo_s));
                     self.sc.buf.emit(a64::fmov_w_from_s(17, hi_s));
@@ -4757,7 +5160,7 @@ impl IrA64Emitter<'_> {
         if lo_s == 30 {
             self.sc
                 .buf
-                .emit(a64::ldp32_off(16, 17, 19, offsets::SCRATCH_FP));
+                .emit(a64::ldp32_off(16, 17, 19, arm32_offsets::SCRATCH_FP));
         } else {
             self.sc.buf.emit(a64::fmov_w_from_s(16, lo_s));
             self.sc.buf.emit(a64::fmov_w_from_s(17, hi_s));
@@ -4774,7 +5177,7 @@ impl IrA64Emitter<'_> {
             self.sc.buf.emit(a64::lsr64_imm(17, 16, 32));
             self.sc
                 .buf
-                .emit(a64::stp32_off(16, 17, 19, offsets::SCRATCH_FP));
+                .emit(a64::stp32_off(16, 17, 19, arm32_offsets::SCRATCH_FP));
         } else {
             self.sc.buf.emit(a64::fmov_s_from_w(lo_s, 16));
             self.sc.buf.emit(a64::lsr64_imm(16, 16, 32));
@@ -5013,7 +5416,12 @@ impl IrA64Emitter<'_> {
                             self.sc.buf.mov_imm32(16, count);
                             self.sc.buf.emit(a64::add64_reg(22, 22, 16, Shift::Lsl, 0));
                         }
-                        self.sc.buf.mov_imm32(15, guest_pc);
+                        self.sc.buf.mov_imm32(16, guest_pc);
+                        if self.abi.sync_arm32_pins {
+                            self.sc.buf.mov_imm32(15, guest_pc);
+                        } else {
+                            self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.pc_offset));
+                        }
                         self.sc.buf.mov_imm32(28, EXIT_BUDGET);
                         let p = self.sc.buf.emit(a64::nop());
                         self.sc.epilogue_patches.push(p);
@@ -5112,6 +5520,9 @@ impl IrA64Emitter<'_> {
 
     fn emit_cold_read(&mut self, dst: VLoc, width: IrWidth, signed: bool, big_endian: bool) {
         // Input: w16 = guest address. `x27` preserved across `slow_read*`.
+        // `Ppc32Host::{read16, read32}` transfer decoded host-endian values for BE guest memory.
+        let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+        let need_swap = if is_ppc32 { !big_endian } else { big_endian };
         match width {
             IrWidth::W8 => {
                 self.stub_call_raw(StubId::SlowRead8);
@@ -5122,7 +5533,7 @@ impl IrA64Emitter<'_> {
             }
             IrWidth::W16 => {
                 self.stub_call_raw(StubId::SlowRead16);
-                if big_endian {
+                if need_swap {
                     self.sc.buf.emit(a64::rev16_32(26, 26));
                     self.sc.buf.emit(a64::uxth32(26, 26));
                 }
@@ -5133,7 +5544,7 @@ impl IrA64Emitter<'_> {
             }
             IrWidth::W32 => {
                 self.stub_call_raw(StubId::SlowRead32);
-                if big_endian {
+                if need_swap {
                     self.sc.buf.emit(a64::rev32(26, 26));
                 }
                 self.commit_vloc32(26, dst);
@@ -5147,9 +5558,14 @@ impl IrA64Emitter<'_> {
                 self.sc.buf.emit(a64::add32_imm(16, 27, 4, false));
                 self.stub_call_raw(StubId::SlowRead32);
                 self.sc.buf.emit(a64::ldp64_post(16, ZR, SP, 16));
-                self.sc.buf.emit(a64::mov32(25, 16));
-                self.sc.buf.emit(a64::bfi64(25, 26, 32, 32));
-                if big_endian {
+                if is_ppc32 {
+                    self.sc.buf.emit(a64::mov32(25, 26));
+                    self.sc.buf.emit(a64::bfi64(25, 16, 32, 32));
+                } else {
+                    self.sc.buf.emit(a64::mov32(25, 16));
+                    self.sc.buf.emit(a64::bfi64(25, 26, 32, 32));
+                }
+                if need_swap {
                     self.sc.buf.emit(rev64(25, 25));
                 }
                 self.commit_vloc64(25, dst);
@@ -5158,6 +5574,8 @@ impl IrA64Emitter<'_> {
     }
 
     fn emit_cold_write(&mut self, src: VLoc, width: IrWidth, big_endian: bool) {
+        let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+        let need_swap = if is_ppc32 { !big_endian } else { big_endian };
         let load_src32 = |em: &mut Self, dst: u8| match src {
             VLoc::GuestGpr(g) | VLoc::TempGpr(g) => {
                 if dst != g {
@@ -5178,14 +5596,14 @@ impl IrA64Emitter<'_> {
             }
             IrWidth::W16 => {
                 load_src32(self, 26);
-                if big_endian {
+                if need_swap {
                     self.sc.buf.emit(a64::rev16_32(26, 26));
                 }
                 self.stub_call_raw(StubId::SlowWrite16);
             }
             IrWidth::W32 => {
                 load_src32(self, 26);
-                if big_endian {
+                if need_swap {
                     self.sc.buf.emit(a64::rev32(26, 26));
                 }
                 self.stub_call_raw(StubId::SlowWrite32);
@@ -5202,24 +5620,34 @@ impl IrA64Emitter<'_> {
                     _ => self.sc.buf.mov_imm64(25, 0),
                 }
                 self.sc.buf.emit(a64::mov32(27, 16));
-                if big_endian {
+                if need_swap {
                     self.sc.buf.emit(rev64(25, 25));
                 }
                 self.sc.buf.emit(a64::stp64_pre(25, ZR, SP, -16));
-                self.sc.buf.emit(a64::mov32(26, 25));
+                if is_ppc32 {
+                    self.sc.buf.emit(a64::lsr64_imm(26, 25, 32));
+                } else {
+                    self.sc.buf.emit(a64::mov32(26, 25));
+                }
                 self.stub_call_raw(StubId::SlowWrite32);
                 self.sc.buf.emit(a64::ldp64_post(25, ZR, SP, 16));
                 self.sc.buf.emit(a64::add32_imm(16, 27, 4, false));
-                self.sc.buf.emit(a64::lsr64_imm(26, 25, 32));
+                if is_ppc32 {
+                    self.sc.buf.emit(a64::mov32(26, 25));
+                } else {
+                    self.sc.buf.emit(a64::lsr64_imm(26, 25, 32));
+                }
                 self.stub_call_raw(StubId::SlowWrite32);
             }
         }
     }
 
     fn emit_cold_read_fp(&mut self, dst: VLoc, double: bool, big_endian: bool) {
+        let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+        let need_swap = if is_ppc32 { !big_endian } else { big_endian };
         if !double {
             self.stub_call_raw(StubId::SlowRead32);
-            if big_endian {
+            if need_swap {
                 self.sc.buf.emit(a64::rev32(26, 26));
             }
             match dst {
@@ -5237,9 +5665,11 @@ impl IrA64Emitter<'_> {
             self.sc.buf.emit(a64::add32_imm(16, 27, 4, false));
             self.stub_call_raw(StubId::SlowRead32);
             self.sc.buf.emit(a64::ldp64_post(16, ZR, SP, 16));
-            if big_endian {
+            if need_swap {
                 self.sc.buf.emit(a64::rev32(16, 16));
                 self.sc.buf.emit(a64::rev32(26, 26));
+            }
+            if is_ppc32 != need_swap {
                 self.sc.buf.emit(a64::mov32(25, 26));
                 self.sc.buf.emit(a64::mov32(26, 16));
             } else {
@@ -5260,6 +5690,8 @@ impl IrA64Emitter<'_> {
     }
 
     fn emit_cold_write_fp(&mut self, src: VLoc, double: bool, big_endian: bool) {
+        let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+        let need_swap = if is_ppc32 { !big_endian } else { big_endian };
         if !double {
             match src {
                 VLoc::GuestFpS(s) => {
@@ -5269,7 +5701,7 @@ impl IrA64Emitter<'_> {
                 VLoc::Const { val, .. } => self.sc.buf.mov_imm32(26, val as u32),
                 _ => self.sc.buf.mov_imm32(26, 0),
             };
-            if big_endian {
+            if need_swap {
                 self.sc.buf.emit(a64::rev32(26, 26));
             }
             self.stub_call_raw(StubId::SlowWrite32);
@@ -5295,9 +5727,11 @@ impl IrA64Emitter<'_> {
                     self.sc.buf.mov_imm32(25, 0);
                 }
             }
-            if big_endian {
+            if need_swap {
                 self.sc.buf.emit(a64::rev32(26, 26));
                 self.sc.buf.emit(a64::rev32(25, 25));
+            }
+            if is_ppc32 != need_swap {
                 self.sc.buf.emit(a64::stp64_pre(26, ZR, SP, -16));
                 self.sc.buf.emit(a64::mov32(26, 25));
             } else {
@@ -5317,6 +5751,7 @@ impl IrA64Emitter<'_> {
         gid: u16,
         end_hw_valid: bool,
     ) {
+        let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
         let info = self.func.page_groups[gid as usize];
         let save_hw = self.hw_nzcv_valid;
         self.hw_nzcv_valid = true;
@@ -5338,6 +5773,7 @@ impl IrA64Emitter<'_> {
                     }
                     let dloc = self.vloc(dst);
                     if width == IrWidth::W64 {
+                        let need_swap = if is_ppc32 { !big_endian } else { big_endian };
                         // Save element address `addr0` (w16) below `sp` while `x27` stays intact.
                         self.sc.buf.emit(a64::stp64_pre(16, ZR, SP, -16));
                         self.stub_call_raw(StubId::SlowRead32);
@@ -5346,9 +5782,14 @@ impl IrA64Emitter<'_> {
                         self.sc.buf.emit(a64::add32_imm(16, 16, 4, false));
                         self.stub_call_raw(StubId::SlowRead32);
                         self.sc.buf.emit(a64::ldp64_post(16, ZR, SP, 16));
-                        self.sc.buf.emit(a64::mov32(25, 16));
-                        self.sc.buf.emit(a64::bfi64(25, 26, 32, 32));
-                        if big_endian {
+                        if is_ppc32 {
+                            self.sc.buf.emit(a64::mov32(25, 26));
+                            self.sc.buf.emit(a64::bfi64(25, 16, 32, 32));
+                        } else {
+                            self.sc.buf.emit(a64::mov32(25, 16));
+                            self.sc.buf.emit(a64::bfi64(25, 26, 32, 32));
+                        }
+                        if need_swap {
                             self.sc.buf.emit(rev64(25, 25));
                         }
                         self.commit_vloc64(25, dloc);
@@ -5385,6 +5826,7 @@ impl IrA64Emitter<'_> {
                     }
                     let dloc = self.vloc(dst);
                     if double {
+                        let need_swap = if is_ppc32 { !big_endian } else { big_endian };
                         // Save element address `addr0` (w16) below `sp` while `x27` stays intact.
                         self.sc.buf.emit(a64::stp64_pre(16, ZR, SP, -16));
                         self.stub_call_raw(StubId::SlowRead32);
@@ -5393,9 +5835,11 @@ impl IrA64Emitter<'_> {
                         self.sc.buf.emit(a64::add32_imm(16, 16, 4, false));
                         self.stub_call_raw(StubId::SlowRead32);
                         self.sc.buf.emit(a64::ldp64_post(16, ZR, SP, 16));
-                        if big_endian {
+                        if need_swap {
                             self.sc.buf.emit(a64::rev32(16, 16));
                             self.sc.buf.emit(a64::rev32(26, 26));
+                        }
+                        if is_ppc32 != need_swap {
                             self.sc.buf.emit(a64::mov32(25, 26));
                             self.sc.buf.emit(a64::mov32(26, 16));
                         } else {
@@ -6572,10 +7016,10 @@ impl IrA64Emitter<'_> {
                         _ => {}
                     }
                 } else {
-                    self.sc.buf.emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_save_s30_s31();
                     self.sc.buf.emit(ldr_d_reg_uxtw(30, 20, idx_reg));
                     self.store_fp_d_from(dst, 30);
-                    self.sc.buf.emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_restore_s30_s31();
                 }
             }
             return;
@@ -6701,10 +7145,10 @@ impl IrA64Emitter<'_> {
                     if idx_reg != 25 {
                         self.sc.buf.emit(a64::mov32(25, idx_reg));
                     }
-                    self.sc.buf.emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_save_s30_s31();
                     self.load_fp_d_into(30, src);
                     self.sc.buf.emit(str_d_reg_uxtw(30, 20, 25));
-                    self.sc.buf.emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_restore_s30_s31();
                 }
             }
             return;
@@ -6804,7 +7248,7 @@ impl IrA64Emitter<'_> {
             .emit(a64::subs64_reg(ZR, x_val, 17, Shift::Lsl, 0));
         let j_le = self.sc.buf.emit(a64::nop());
         self.sc.buf.mov_imm32(25, 1);
-        self.sc.buf.emit(a64::strb_uoff(25, 19, offsets::CTX_Q));
+        self.sc.buf.emit(a64::strb_uoff(25, 19, arm32_offsets::CTX_Q));
         self.sc.buf.emit(a64::mov32(rd, 17));
         let j_done1 = self.sc.buf.emit(a64::nop());
 
@@ -6818,7 +7262,7 @@ impl IrA64Emitter<'_> {
             .emit(a64::subs64_reg(ZR, x_val, 17, Shift::Lsl, 0));
         let j_ge = self.sc.buf.emit(a64::nop());
         self.sc.buf.mov_imm32(25, 1);
-        self.sc.buf.emit(a64::strb_uoff(25, 19, offsets::CTX_Q));
+        self.sc.buf.emit(a64::strb_uoff(25, 19, arm32_offsets::CTX_Q));
         self.sc.buf.emit(a64::mov32(rd, 17));
         let j_done2 = self.sc.buf.emit(a64::nop());
 
@@ -6847,20 +7291,30 @@ impl IrA64Emitter<'_> {
         if !self.options.verify_return_pc || pure_return {
             return;
         }
-        let expected_pc = link & !1;
-        self.sc.buf.mov_imm32(16, expected_pc);
-        self.sc
-            .buf
-            .emit(a64::sub32_reg(16, 15, 16, Shift::Lsl, 0));
-        self.sc
-            .buf
-            .emit(a64::ldrb_uoff(17, 19, offsets::CTX_THUMB));
-        if caller_thumb {
-            self.sc.buf.emit(a64::eor32_imm(17, 17, 1).unwrap());
+        let expected_pc = if self.abi.has_thumb { link & !1 } else { link & !3 };
+        if self.abi.sync_arm32_pins {
+            self.sc.buf.mov_imm32(16, expected_pc);
+            self.sc
+                .buf
+                .emit(a64::sub32_reg(16, 15, 16, Shift::Lsl, 0));
+        } else {
+            self.sc.buf.emit(a64::ldr32_uoff(16, 19, self.abi.pc_offset));
+            self.sc.buf.mov_imm32(17, expected_pc);
+            self.sc
+                .buf
+                .emit(a64::sub32_reg(16, 16, 17, Shift::Lsl, 0));
         }
-        self.sc
-            .buf
-            .emit(a64::orr32_reg(16, 16, 17, Shift::Lsl, 0));
+        if self.abi.has_thumb {
+            self.sc
+                .buf
+                .emit(a64::ldrb_uoff(17, 19, self.abi.ctx_thumb));
+            if caller_thumb {
+                self.sc.buf.emit(a64::eor32_imm(17, 17, 1).unwrap());
+            }
+            self.sc
+                .buf
+                .emit(a64::orr32_reg(16, 16, 17, Shift::Lsl, 0));
+        }
         if self.extra_frame > 0 {
             self.sc.buf.emit(a64::cbz32(16, 3));
             self.sc.buf.emit(a64::mov_sp(SP, 29));
@@ -6881,7 +7335,7 @@ impl IrA64Emitter<'_> {
         let vmla = self.vmla_scratch.map(|(r0, r1, _)| (r0, r1));
         self.sc
             .buf
-            .emit(a64::ldr64_uoff(16, 19, offsets::CTX_FPSCR));
+            .emit(a64::ldr64_uoff(16, 19, self.abi.ctx_fpscr));
         self.sc.buf.emit(a64::ldr32_uoff(16, 16, 0));
         self.sc.buf.emit(a64::ubfx32(16, 16, 16, 3));
         let cbnz_patch = self.sc.buf.emit(a64::nop());
@@ -6925,6 +7379,18 @@ impl IrA64Emitter<'_> {
         match op {
             // --- Guest state ---
             IrOp::ReadGuestGpr { dst, reg } => {
+                if !self.abi.sync_arm32_pins {
+                    debug_assert!(
+                        reg.0 < self.abi.num_inline_gprs,
+                        "PPC32 backend received GuestReg({}) >= {}",
+                        reg.0, self.abi.num_inline_gprs
+                    );
+                    self.sc
+                        .buf
+                        .emit(a64::ldr32_uoff(16, 19, self.abi.ctx_r0 + (reg.0 as u16) * 4));
+                    self.commit_gpr32(16, dst);
+                    return true;
+                }
                 if matches!(self.vloc(dst), VLoc::GuestGpr(g) if g == reg.0) {
                     return true;
                 }
@@ -6936,6 +7402,18 @@ impl IrA64Emitter<'_> {
                 true
             }
             IrOp::WriteGuestGpr { reg, src } => {
+                if !self.abi.sync_arm32_pins {
+                    debug_assert!(
+                        reg.0 < self.abi.num_inline_gprs,
+                        "PPC32 backend received GuestReg({}) >= {}",
+                        reg.0, self.abi.num_inline_gprs
+                    );
+                    let r = self.read_gpr32(src, 16);
+                    self.sc
+                        .buf
+                        .emit(a64::str32_uoff(r, 19, self.abi.ctx_r0 + (reg.0 as u16) * 4));
+                    return true;
+                }
                 if matches!(self.vloc(src), VLoc::GuestGpr(g) if g == reg.0) {
                     return true;
                 }
@@ -6954,6 +7432,19 @@ impl IrA64Emitter<'_> {
                 true
             }
             IrOp::ReadGuestFp { dst, reg, double } => {
+                if !self.abi.sync_arm32_pins {
+                    if let VLoc::Spill(slot) = self.vloc(dst) {
+                        self.sc.buf.emit(a64::ldr64_uoff(17, 19, self.abi.ctx_vfp));
+                        if double {
+                            self.sc.buf.emit(a64::ldr64_uoff(16, 17, (reg as u16) * 8));
+                            self.emit_str_spill64(16, slot);
+                        } else {
+                            self.sc.buf.emit(a64::ldr32_uoff(16, 17, (reg as u16) * 4));
+                            self.emit_str_spill32(16, slot);
+                        }
+                    }
+                    return true;
+                }
                 if !double {
                     self.restore_vmla_if_uses_s(reg);
                     if matches!(self.vloc(dst), VLoc::GuestFpS(s) if s == reg) {
@@ -6978,6 +7469,21 @@ impl IrA64Emitter<'_> {
                 true
             }
             IrOp::WriteGuestFp { reg, src, double } => {
+                if !self.abi.sync_arm32_pins {
+                    self.sc.buf.emit(a64::ldr64_uoff(17, 19, self.abi.ctx_vfp));
+                    if double {
+                        match self.vloc(src) {
+                            VLoc::Spill(slot) => self.emit_ldr_spill64(16, slot),
+                            VLoc::Const { val, .. } => self.sc.buf.mov_imm64(16, val),
+                            _ => self.sc.buf.mov_imm64(16, 0),
+                        }
+                        self.sc.buf.emit(a64::str64_uoff(16, 17, (reg as u16) * 8));
+                    } else {
+                        self.load_fp_s_bits(src, 16);
+                        self.sc.buf.emit(a64::str32_uoff(16, 17, (reg as u16) * 4));
+                    }
+                    return true;
+                }
                 if !double {
                     self.restore_vmla_if_uses_s(reg);
                     match self.vloc(src) {
@@ -7064,7 +7570,7 @@ impl IrA64Emitter<'_> {
             }
             IrOp::ReadGuestQ { dst } => {
                 let (d, spill) = self.dst_gpr32(dst, 16);
-                self.sc.buf.emit(a64::ldrb_uoff(d, 19, offsets::CTX_Q));
+                self.sc.buf.emit(a64::ldrb_uoff(d, 19, arm32_offsets::CTX_Q));
                 if let Some(s) = spill {
                     self.emit_str_spill32(d, s);
                 }
@@ -7073,12 +7579,12 @@ impl IrA64Emitter<'_> {
             IrOp::WriteGuestQ { src } => {
                 let s = self.read_gpr32(src, 16);
                 self.sc.buf.emit(a64::and32_imm(16, s, 1).unwrap());
-                self.sc.buf.emit(a64::strb_uoff(16, 19, offsets::CTX_Q));
+                self.sc.buf.emit(a64::strb_uoff(16, 19, arm32_offsets::CTX_Q));
                 true
             }
             IrOp::ReadGuestGe { dst } => {
                 let (d, spill) = self.dst_gpr32(dst, 16);
-                self.sc.buf.emit(a64::ldrb_uoff(d, 19, offsets::CTX_GE));
+                self.sc.buf.emit(a64::ldrb_uoff(d, 19, arm32_offsets::CTX_GE));
                 if let Some(s) = spill {
                     self.emit_str_spill32(d, s);
                 }
@@ -7087,12 +7593,12 @@ impl IrA64Emitter<'_> {
             IrOp::WriteGuestGe { src } => {
                 let s = self.read_gpr32(src, 16);
                 self.sc.buf.emit(a64::and32_imm(16, s, 0xF).unwrap());
-                self.sc.buf.emit(a64::strb_uoff(16, 19, offsets::CTX_GE));
+                self.sc.buf.emit(a64::strb_uoff(16, 19, arm32_offsets::CTX_GE));
                 true
             }
             IrOp::ReadGuestTls { dst } => {
                 let (d, spill) = self.dst_gpr32(dst, 16);
-                self.sc.buf.emit(a64::ldr32_uoff(d, 19, offsets::CTX_TLS));
+                self.sc.buf.emit(a64::ldr32_uoff(d, 19, arm32_offsets::CTX_TLS));
                 if let Some(s) = spill {
                     self.emit_str_spill32(d, s);
                 }
@@ -7102,7 +7608,7 @@ impl IrA64Emitter<'_> {
                 let (d, spill) = self.dst_gpr32(dst, 16);
                 self.sc
                     .buf
-                    .emit(a64::ldr64_uoff(17, 19, offsets::CTX_FPSCR));
+                    .emit(a64::ldr64_uoff(17, 19, self.abi.ctx_fpscr));
                 self.sc.buf.emit(a64::ldr32_uoff(d, 17, 0));
                 if let Some(s) = spill {
                     self.emit_str_spill32(d, s);
@@ -7118,34 +7624,53 @@ impl IrA64Emitter<'_> {
                 }
                 self.sc
                     .buf
-                    .emit(a64::ldr64_uoff(17, 19, offsets::CTX_FPSCR));
+                    .emit(a64::ldr64_uoff(17, 19, self.abi.ctx_fpscr));
                 self.sc.buf.emit(a64::str32_uoff(16, 17, 0));
                 self.sc.buf.emit(a64::mrs_fpcr(17));
                 self.sc.buf.mov_imm32(25, 0x03C0_0000);
                 self.sc
                     .buf
                     .emit(a64::bic64_reg(17, 17, 25, Shift::Lsl, 0));
-                self.sc
-                    .buf
-                    .emit(a64::and32_reg(25, 16, 25, Shift::Lsl, 0));
-                self.sc
-                    .buf
-                    .emit(a64::orr64_reg(17, 17, 25, Shift::Lsl, 0));
+                if self.abi.ppc_fpscr_mode {
+                    // Translate PPC FPSCR.RN[1:0] (00=RN, 01=RZ, 10=+Inf, 11=-Inf)
+                    // to AArch64 FPCR[23:22] (00=RN, 01=+Inf, 10=-Inf, 11=RZ):
+                    // a1 = b0, a0 = b0 ^ b1.
+                    self.sc.buf.emit(a64::and32_imm(25, 16, 1).unwrap());
+                    self.sc
+                        .buf
+                        .emit(a64::eor32_reg(16, 25, 16, Shift::Lsr, 1));
+                    self.sc.buf.emit(a64::and32_imm(16, 16, 1).unwrap());
+                    self.sc
+                        .buf
+                        .emit(a64::orr32_reg(25, 16, 25, Shift::Lsl, 1));
+                    self.sc
+                        .buf
+                        .emit(a64::orr64_reg(17, 17, 25, Shift::Lsl, 22));
+                } else {
+                    self.sc
+                        .buf
+                        .emit(a64::and32_reg(25, 16, 25, Shift::Lsl, 0));
+                    self.sc
+                        .buf
+                        .emit(a64::orr64_reg(17, 17, 25, Shift::Lsl, 0));
+                }
                 self.sc.buf.emit(a64::msr_fpcr(17));
                 true
             }
             IrOp::WriteGuestThumb { thumb } => {
-                if thumb {
-                    self.sc.buf.mov_imm32(16, 1);
-                    self.sc
-                        .buf
-                        .emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
-                } else {
-                    self.sc
-                        .buf
-                        .emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+                if self.abi.has_thumb {
+                    if thumb {
+                        self.sc.buf.mov_imm32(16, 1);
+                        self.sc
+                            .buf
+                            .emit(a64::strb_uoff(16, 19, self.abi.ctx_thumb));
+                    } else {
+                        self.sc
+                            .buf
+                            .emit(a64::strb_uoff(ZR, 19, self.abi.ctx_thumb));
+                    }
+                    self.thumb_dirty = true;
                 }
-                self.thumb_dirty = true;
                 true
             }
 
@@ -7658,9 +8183,7 @@ impl IrA64Emitter<'_> {
                         // Load both operands into GPRs first so `(Spill, GuestFpS(30))` never aliases.
                         self.load_fp_s_bits(lhs, 16);
                         self.load_fp_s_bits(rhs, 17);
-                        self.sc
-                            .buf
-                            .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_save_s30_s31();
                         self.sc.buf.emit(a64::fmov_s_from_w(30, 16));
                         self.sc.buf.emit(a64::fmov_s_from_w(31, 17));
                         let ins = match fop {
@@ -7673,7 +8196,7 @@ impl IrA64Emitter<'_> {
                         self.sc.buf.emit(ins);
                         match self.vloc(dst) {
                             VLoc::GuestFpS(s) if s >= 30 => {
-                                let off = offsets::SCRATCH_FP as u16 + ((s - 30) as u16) * 4;
+                                let off = arm32_offsets::SCRATCH_FP as u16 + ((s - 30) as u16) * 4;
                                 self.sc.buf.emit(a64::str_s_uoff(30, 19, off));
                             }
                             VLoc::GuestFpS(s) => {
@@ -7685,9 +8208,7 @@ impl IrA64Emitter<'_> {
                             }
                             _ => {}
                         }
-                        self.sc
-                            .buf
-                            .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_restore_s30_s31();
                     } else {
                         let VLoc::GuestFpS(s1) = self.vloc(lhs) else { unreachable!() };
                         let VLoc::GuestFpS(s2) = self.vloc(rhs) else { unreachable!() };
@@ -7706,9 +8227,7 @@ impl IrA64Emitter<'_> {
                     }
                 } else {
                     self.restore_vmla_scratch();
-                    self.sc
-                        .buf
-                        .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_save_s30_s31();
                     self.load_fp_d_into(30, lhs);
                     self.load_fp_d_into(31, rhs);
                     let ins = match fop {
@@ -7720,9 +8239,7 @@ impl IrA64Emitter<'_> {
                     };
                     self.sc.buf.emit(ins);
                     self.store_fp_d_from(dst, 30);
-                    self.sc
-                        .buf
-                        .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_restore_s30_s31();
                 }
                 true
             }
@@ -7733,9 +8250,7 @@ impl IrA64Emitter<'_> {
                     let need_tmp = !s_is_s || !d_is_s;
                     if need_tmp {
                         self.restore_vmla_scratch();
-                        self.sc
-                            .buf
-                            .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_save_s30_s31();
                     }
                     let ss = match self.vloc(src) {
                         VLoc::GuestFpS(s) => {
@@ -7780,25 +8295,19 @@ impl IrA64Emitter<'_> {
                         self.sc.buf.emit(a64::fmov_w_from_s(16, sd));
                         self.emit_str_spill32(16, slot);
                     } else if need_tmp && sd >= 30 {
-                        let off = offsets::SCRATCH_FP as u16 + ((sd - 30) as u16) * 4;
+                        let off = arm32_offsets::SCRATCH_FP as u16 + ((sd - 30) as u16) * 4;
                         self.sc.buf.emit(a64::str_s_uoff(sd, 19, off));
                     }
                     if need_tmp {
-                        self.sc
-                            .buf
-                            .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_restore_s30_s31();
                     }
                 } else if fop == FpUnaryOp::Sqrt {
                     self.restore_vmla_scratch();
-                    self.sc
-                        .buf
-                        .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_save_s30_s31();
                     self.load_fp_d_into(30, src);
                     self.sc.buf.emit(a64::fsqrt_d(30, 30));
                     self.store_fp_d_from(dst, 30);
-                    self.sc
-                        .buf
-                        .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_restore_s30_s31();
                 } else {
                     // Bitwise double MOV / ABS / NEG preserving subnormals.
                     self.restore_vmla_scratch();
@@ -7905,9 +8414,7 @@ impl IrA64Emitter<'_> {
                         self.load_fp_s_bits(lhs, 16);
                         self.load_fp_s_bits(rhs, 17);
                         self.load_fp_s_bits(acc, 25);
-                        self.sc
-                            .buf
-                            .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_save_s30_s31();
                         self.sc.buf.emit(a64::fmov_w_from_s(26, 29));
                         self.sc.buf.emit(a64::fmov_s_from_w(30, 16));
                         self.sc.buf.emit(a64::fmov_s_from_w(31, 17));
@@ -7926,9 +8433,7 @@ impl IrA64Emitter<'_> {
                         }
                         self.sc.buf.emit(a64::fmov_w_from_s(16, 30));
                         self.sc.buf.emit(a64::fmov_s_from_w(29, 26));
-                        self.sc
-                            .buf
-                            .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_restore_s30_s31();
                         match self.vloc(dst) {
                             VLoc::GuestFpS(sd) => {
                                 self.sc.buf.emit(a64::fmov_s_from_w(sd, 16));
@@ -7939,9 +8444,7 @@ impl IrA64Emitter<'_> {
                     }
                 } else {
                     self.restore_vmla_scratch();
-                    self.sc
-                        .buf
-                        .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_save_s30_s31();
                     self.load_fp_d_into(30, lhs);
                     self.load_fp_d_into(31, rhs);
                     if mop == FpMlaOp::NMla {
@@ -7959,9 +8462,7 @@ impl IrA64Emitter<'_> {
                         };
                     }
                     self.store_fp_d_from(dst, 30);
-                    self.sc
-                        .buf
-                        .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_restore_s30_s31();
                 }
                 true
             }
@@ -7981,9 +8482,7 @@ impl IrA64Emitter<'_> {
                         if rhs.is_some() {
                             self.load_fp_s_bits(rhs, 17);
                         }
-                        self.sc
-                            .buf
-                            .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_save_s30_s31();
                         self.sc.buf.emit(a64::fmov_s_from_w(30, 16));
                         if rhs.is_none() {
                             self.sc.buf.emit(a64::fcmp_s_zero(30));
@@ -7991,9 +8490,7 @@ impl IrA64Emitter<'_> {
                             self.sc.buf.emit(a64::fmov_s_from_w(31, 17));
                             self.sc.buf.emit(a64::fcmp_s(30, 31));
                         }
-                        self.sc
-                            .buf
-                            .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_restore_s30_s31();
                     } else {
                         let VLoc::GuestFpS(s1) = self.vloc(lhs) else { unreachable!() };
                         if rhs.is_none() {
@@ -8004,9 +8501,7 @@ impl IrA64Emitter<'_> {
                         }
                     }
                 } else {
-                    self.sc
-                        .buf
-                        .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_save_s30_s31();
                     self.load_fp_d_into(30, lhs);
                     if rhs.is_none() {
                         self.sc.buf.emit(a64::fcmp_d_zero(30));
@@ -8014,16 +8509,14 @@ impl IrA64Emitter<'_> {
                         self.load_fp_d_into(31, rhs);
                         self.sc.buf.emit(a64::fcmp_d(30, 31));
                     }
-                    self.sc
-                        .buf
-                        .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                    self.emit_restore_s30_s31();
                 }
                 // Update `(*ctx.fpscr)[31:28]` only; keep `hw_nzcv_valid = false` so guest `NZCV`
                 // stays preserved in `w23` until restored by `ensure_hw_flags()` (or overwritten by `VMRS`).
                 self.sc.buf.emit(a64::mrs_nzcv(16));
                 self.sc
                     .buf
-                    .emit(a64::ldr64_uoff(17, 19, offsets::CTX_FPSCR));
+                    .emit(a64::ldr64_uoff(17, 19, self.abi.ctx_fpscr));
                 self.sc.buf.emit(a64::ldr32_uoff(25, 17, 0));
                 self.sc
                     .buf
@@ -8038,12 +8531,10 @@ impl IrA64Emitter<'_> {
                 self.restore_vmla_scratch();
                 match kind {
                     FpCvtKind::F32ToF64 => {
-                        self.sc
-                            .buf
-                            .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_save_s30_s31();
                         match self.vloc(src) {
                             VLoc::GuestFpS(s) if s >= 30 => {
-                                let slot = offsets::SCRATCH_FP as u16 + ((s - 30) as u16) * 4;
+                                let slot = arm32_offsets::SCRATCH_FP as u16 + ((s - 30) as u16) * 4;
                                 self.sc.buf.emit(a64::ldr_s_uoff(30, 19, slot));
                                 self.sc.buf.emit(a64::fcvt_d_from_s(30, 30));
                             }
@@ -8059,19 +8550,15 @@ impl IrA64Emitter<'_> {
                             }
                         }
                         self.store_fp_d_from(dst, 30);
-                        self.sc
-                            .buf
-                            .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_restore_s30_s31();
                     }
                     FpCvtKind::F64ToF32 => {
-                        self.sc
-                            .buf
-                            .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_save_s30_s31();
                         self.load_fp_d_into(30, src);
                         match self.vloc(dst) {
                             VLoc::GuestFpS(s) if s >= 30 => {
                                 self.sc.buf.emit(a64::fcvt_s_from_d(30, 30));
-                                let slot = offsets::SCRATCH_FP as u16 + ((s - 30) as u16) * 4;
+                                let slot = arm32_offsets::SCRATCH_FP as u16 + ((s - 30) as u16) * 4;
                                 self.sc.buf.emit(a64::str_s_uoff(30, 19, slot));
                             }
                             VLoc::GuestFpS(s) => {
@@ -8083,17 +8570,21 @@ impl IrA64Emitter<'_> {
                             }
                             _ => {}
                         }
-                        self.sc
-                            .buf
-                            .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_restore_s30_s31();
+                    }
+                    FpCvtKind::RoundF32 => {
+                        self.emit_save_s30_s31();
+                        self.load_fp_d_into(30, src);
+                        self.sc.buf.emit(a64::fcvt_s_from_d(30, 30));
+                        self.sc.buf.emit(a64::fcvt_d_from_s(30, 30));
+                        self.store_fp_d_from(dst, 30);
+                        self.emit_restore_s30_s31();
                     }
                     FpCvtKind::F32ToS32 | FpCvtKind::F32ToU32 | FpCvtKind::S32ToF32 | FpCvtKind::U32ToF32 => {
                         let need_tmp = !matches!(self.vloc(src), VLoc::GuestFpS(_))
                             || !matches!(self.vloc(dst), VLoc::GuestFpS(_));
                         if need_tmp {
-                            self.sc
-                                .buf
-                                .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                            self.emit_save_s30_s31();
                         }
                         let ss = match self.vloc(src) {
                             VLoc::GuestFpS(s) => s,
@@ -8119,19 +8610,15 @@ impl IrA64Emitter<'_> {
                             self.sc.buf.emit(a64::fmov_w_from_s(16, sd));
                             self.emit_str_spill32(16, slot);
                         } else if need_tmp && sd >= 30 {
-                            let off = offsets::SCRATCH_FP as u16 + ((sd - 30) as u16) * 4;
+                            let off = arm32_offsets::SCRATCH_FP as u16 + ((sd - 30) as u16) * 4;
                             self.sc.buf.emit(a64::str_s_uoff(sd, 19, off));
                         }
                         if need_tmp {
-                            self.sc
-                                .buf
-                                .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                            self.emit_restore_s30_s31();
                         }
                     }
                     FpCvtKind::F64ToS32 | FpCvtKind::F64ToU32 => {
-                        self.sc
-                            .buf
-                            .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_save_s30_s31();
                         self.load_fp_d_into(30, src);
                         let ins = if kind == FpCvtKind::F64ToS32 {
                             a64::fcvtzs_w_from_d(16, 30)
@@ -8139,9 +8626,7 @@ impl IrA64Emitter<'_> {
                             a64::fcvtzu_w_from_d(16, 30)
                         };
                         self.sc.buf.emit(ins);
-                        self.sc
-                            .buf
-                            .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_restore_s30_s31();
                         match self.vloc(dst) {
                             VLoc::GuestFpS(sd) => {
                                 self.sc.buf.emit(a64::fmov_s_from_w(sd, 16));
@@ -8152,9 +8637,7 @@ impl IrA64Emitter<'_> {
                     }
                     FpCvtKind::S32ToF64 | FpCvtKind::U32ToF64 => {
                         self.load_fp_s_bits(src, 16);
-                        self.sc
-                            .buf
-                            .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_save_s30_s31();
                         let ins = if kind == FpCvtKind::S32ToF64 {
                             a64::scvtf_d_from_w(30, 16)
                         } else {
@@ -8162,9 +8645,7 @@ impl IrA64Emitter<'_> {
                         };
                         self.sc.buf.emit(ins);
                         self.store_fp_d_from(dst, 30);
-                        self.sc
-                            .buf
-                            .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+                        self.emit_restore_s30_s31();
                     }
                 }
                 true
@@ -8287,7 +8768,7 @@ impl IrA64Emitter<'_> {
                 self.ensure_hw_flags();
                 self.sc
                     .buf
-                    .emit(a64::ldr64_uoff(16, 19, offsets::STALE_PTR));
+                    .emit(a64::ldr64_uoff(16, 19, self.abi.stale_ptr));
                 self.sc.buf.emit(a64::cbz64(16, 2));
                 let j_stale = self.sc.buf.emit(a64::nop());
                 let resume_entry = self.sc.buf.pos();
@@ -8307,38 +8788,69 @@ impl IrA64Emitter<'_> {
                 self.emit_arm_vfp_to_int(guest_pc, opcode);
                 true
             }
+            IrOp::PpcHelper { kind, arg0, arg1, imm } => {
+                let packed = ((kind as u32) << 29) | (imm & 0x1FFF_FFFF);
+                self.flush_ext_cache_invalidate();
+                self.restore_vmla_scratch();
+                let a0 = if arg0.is_some() { self.read_gpr32(arg0, 16) } else { ZR };
+                if a0 != 16 {
+                    self.sc.buf.emit(a64::mov32(16, a0));
+                }
+                let a1 = if arg1.is_some() { self.read_gpr32(arg1, 17) } else { ZR };
+                if a1 != 17 {
+                    self.sc.buf.emit(a64::mov32(17, a1));
+                }
+                self.sc.buf.mov_imm32(26, packed);
+                self.ensure_hw_flags();
+                self.stub_call_raw(StubId::PpcHelper);
+                self.hw_nzcv_valid = true;
+                self.emit_check_unwind();
+                true
+            }
             IrOp::Interpret { guest_pc, opcode } => {
                 self.emit_interpret(guest_pc, opcode);
+                if !self.abi.sync_arm32_pins {
+                    if self.extra_frame > 0 {
+                        self.sc.buf.emit(a64::mov_sp(SP, 29));
+                    }
+                    self.stub_jump(StubId::IndirectJump);
+                    return false;
+                }
                 true
             }
             IrOp::Svc { next_pc, imm } => {
                 self.flush_ext_cache_invalidate();
                 self.restore_vmla_scratch();
                 self.ensure_hw_flags();
-                self.sc.buf.mov_imm32(15, next_pc);
+                if self.abi.sync_arm32_pins {
+                    self.sc.buf.mov_imm32(15, next_pc);
+                } else {
+                    self.sc.buf.mov_imm32(16, next_pc);
+                    self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.pc_offset));
+                }
                 self.sc.buf.mov_imm32(16, imm);
-                self.sc.buf.emit(a64::str32_uoff(16, 19, offsets::CTX_SVC));
+                self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.ctx_svc));
                 self.sc.buf.mov_imm32(28, EXIT_SVC);
                 self.emit_epilogue_jump();
                 false
             }
             IrOp::ClearExclusive => {
-                self.sc.buf.emit(a64::strb_uoff(ZR, 19, offsets::CTX_EXCLUSIVE));
+                self.sc.buf.emit(a64::strb_uoff(ZR, 19, self.abi.ctx_exclusive));
                 true
             }
             IrOp::SetExclusive { addr } => {
                 let r_addr = self.read_gpr32(addr, 16);
                 self.sc.buf.mov_imm32(17, 1);
-                self.sc.buf.emit(a64::strb_uoff(17, 19, offsets::CTX_EXCLUSIVE));
-                self.sc.buf.emit(a64::str32_uoff(r_addr, 19, offsets::CTX_EXCL_ADDR));
+                self.sc.buf.emit(a64::strb_uoff(17, 19, self.abi.ctx_exclusive));
+                self.sc.buf.emit(a64::str32_uoff(r_addr, 19, self.abi.ctx_excl_addr));
                 true
             }
             IrOp::CheckAndClearExclusive { dst, addr } => {
                 let r_addr = self.read_gpr32(addr, 16);
-                self.sc.buf.emit(a64::ldrb_uoff(17, 19, offsets::CTX_EXCLUSIVE));
-                self.sc.buf.emit(a64::strb_uoff(ZR, 19, offsets::CTX_EXCLUSIVE));
+                self.sc.buf.emit(a64::ldrb_uoff(17, 19, self.abi.ctx_exclusive));
+                self.sc.buf.emit(a64::strb_uoff(ZR, 19, self.abi.ctx_exclusive));
                 let j_fail1 = self.sc.buf.emit(a64::nop());
-                self.sc.buf.emit(a64::ldr32_uoff(17, 19, offsets::CTX_EXCL_ADDR));
+                self.sc.buf.emit(a64::ldr32_uoff(17, 19, self.abi.ctx_excl_addr));
                 // Non-flag-setting `sub` preserves live hardware NZCV.
                 self.sc.buf.emit(a64::sub32_reg(17, 17, r_addr, Shift::Lsl, 0));
                 let j_fail2 = self.sc.buf.emit(a64::nop());
@@ -8469,28 +8981,36 @@ impl IrA64Emitter<'_> {
                 self.flush_ext_cache_invalidate();
                 self.restore_vmla_scratch();
                 self.ensure_hw_flags();
-                let link = if caller_thumb { link_pc | 1 } else { link_pc };
-                let target = target_key & !1;
+                let pc_mask = if self.abi.has_thumb { !1u32 } else { !3u32 };
+                let link = if self.abi.has_thumb && caller_thumb { link_pc | 1 } else { link_pc };
+                let target = target_key & pc_mask;
                 let is_direct = self.known_targets.contains(target_key);
                 let is_leaf = is_direct && self.leaf_targets.contains(target_key);
                 let pure_return = is_leaf
                     && caller_thumb == callee_thumb
                     && self.pure_return_targets.contains(target_key);
 
-                self.sc.buf.mov_imm32(14, link);
-                if !is_direct {
-                    self.sc.buf.mov_imm32(15, target);
+                if self.abi.guest_arch == GuestArch::Arm32 {
+                    self.sc.buf.mov_imm32(14, link);
                 }
-                if callee_thumb != caller_thumb {
+                if !is_direct {
+                    if self.abi.sync_arm32_pins {
+                        self.sc.buf.mov_imm32(15, target);
+                    } else {
+                        self.sc.buf.mov_imm32(16, target);
+                        self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.pc_offset));
+                    }
+                }
+                if self.abi.has_thumb && callee_thumb != caller_thumb {
                     if callee_thumb {
                         self.sc.buf.mov_imm32(16, 1);
                         self.sc
                             .buf
-                            .emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
+                            .emit(a64::strb_uoff(16, 19, self.abi.ctx_thumb));
                     } else {
                         self.sc
                             .buf
-                            .emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+                            .emit(a64::strb_uoff(ZR, 19, self.abi.ctx_thumb));
                     }
                 }
                 if !is_leaf {
@@ -8519,16 +9039,16 @@ impl IrA64Emitter<'_> {
                     self.sc.buf.emit(a64::sub32_imm(24, 24, 1, false));
                 }
                 self.emit_post_call_guard(link, caller_thumb, pure_return);
-                if !self.options.verify_return_pc && callee_thumb != caller_thumb {
+                if self.abi.has_thumb && !self.options.verify_return_pc && callee_thumb != caller_thumb {
                     if caller_thumb {
                         self.sc.buf.mov_imm32(16, 1);
                         self.sc
                             .buf
-                            .emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
+                            .emit(a64::strb_uoff(16, 19, self.abi.ctx_thumb));
                     } else {
                         self.sc
                             .buf
-                            .emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+                            .emit(a64::strb_uoff(ZR, 19, self.abi.ctx_thumb));
                     }
                 }
                 true
@@ -8537,16 +9057,17 @@ impl IrA64Emitter<'_> {
                 self.flush_ext_cache_invalidate();
                 self.restore_vmla_scratch();
                 self.ensure_hw_flags();
-                if target_thumb != cur_thumb {
+                let pc_mask = if self.abi.has_thumb { !1u32 } else { !3u32 };
+                if self.abi.has_thumb && target_thumb != cur_thumb {
                     if target_thumb {
                         self.sc.buf.mov_imm32(16, 1);
                         self.sc
                             .buf
-                            .emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
+                            .emit(a64::strb_uoff(16, 19, self.abi.ctx_thumb));
                     } else {
                         self.sc
                             .buf
-                            .emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+                            .emit(a64::strb_uoff(ZR, 19, self.abi.ctx_thumb));
                     }
                 }
                 if self.extra_frame > 0 {
@@ -8559,7 +9080,12 @@ impl IrA64Emitter<'_> {
                         kind: RelocKind::DirectTailJump(target_key),
                     });
                 } else {
-                    self.sc.buf.mov_imm32(15, target_key & !1);
+                    if self.abi.sync_arm32_pins {
+                        self.sc.buf.mov_imm32(15, target_key & pc_mask);
+                    } else {
+                        self.sc.buf.mov_imm32(16, target_key & pc_mask);
+                        self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.pc_offset));
+                    }
                     self.stub_jump(StubId::IndirectJump);
                 }
                 false
@@ -8572,19 +9098,26 @@ impl IrA64Emitter<'_> {
                 self.flush_ext_cache_invalidate();
                 self.restore_vmla_scratch();
                 self.ensure_hw_flags();
-                let link = if caller_thumb { link_pc | 1 } else { link_pc };
-                self.sc.buf.mov_imm32(14, link);
-                self.sc.buf.emit(a64::and32_imm(17, 16, 1).unwrap());
-                self.sc
-                    .buf
-                    .emit(a64::strb_uoff(17, 19, offsets::CTX_THUMB));
-                self.sc
-                    .buf
-                    .emit(a64::and32_imm(15, 16, !3u32).unwrap());
-                self.sc.buf.emit(a64::cbz32(17, 2));
-                self.sc
-                    .buf
-                    .emit(a64::and32_imm(15, 16, !1u32).unwrap());
+                let link = if self.abi.has_thumb && caller_thumb { link_pc | 1 } else { link_pc };
+                if self.abi.guest_arch == GuestArch::Arm32 {
+                    self.sc.buf.mov_imm32(14, link);
+                }
+                if self.abi.has_thumb {
+                    self.sc.buf.emit(a64::and32_imm(17, 16, 1).unwrap());
+                    self.sc
+                        .buf
+                        .emit(a64::strb_uoff(17, 19, self.abi.ctx_thumb));
+                    self.sc
+                        .buf
+                        .emit(a64::and32_imm(15, 16, !3u32).unwrap());
+                    self.sc.buf.emit(a64::cbz32(17, 2));
+                    self.sc
+                        .buf
+                        .emit(a64::and32_imm(15, 16, !1u32).unwrap());
+                } else {
+                    self.sc.buf.emit(a64::and32_imm(16, 16, !3u32).unwrap());
+                    self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.pc_offset));
+                }
 
                 self.sc.buf.emit(a64::lsr32_imm(17, 24, 11));
                 self.sc.buf.emit(a64::cbz32(17, 3));
@@ -8597,16 +9130,16 @@ impl IrA64Emitter<'_> {
                 self.hw_nzcv_valid = true;
                 self.sc.buf.emit(a64::sub32_imm(24, 24, 1, false));
                 self.emit_post_call_guard(link, caller_thumb, false);
-                if !self.options.verify_return_pc {
+                if self.abi.has_thumb && !self.options.verify_return_pc {
                     if caller_thumb {
                         self.sc.buf.mov_imm32(16, 1);
                         self.sc
                             .buf
-                            .emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
+                            .emit(a64::strb_uoff(16, 19, self.abi.ctx_thumb));
                     } else {
                         self.sc
                             .buf
-                            .emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+                            .emit(a64::strb_uoff(ZR, 19, self.abi.ctx_thumb));
                     }
                 }
                 true
@@ -8619,17 +9152,22 @@ impl IrA64Emitter<'_> {
                 self.flush_ext_cache_invalidate();
                 self.restore_vmla_scratch();
                 self.ensure_hw_flags();
-                self.sc.buf.emit(a64::and32_imm(17, 16, 1).unwrap());
-                self.sc
-                    .buf
-                    .emit(a64::strb_uoff(17, 19, offsets::CTX_THUMB));
-                self.sc
-                    .buf
-                    .emit(a64::and32_imm(15, 16, !3u32).unwrap());
-                self.sc.buf.emit(a64::cbz32(17, 2));
-                self.sc
-                    .buf
-                    .emit(a64::and32_imm(15, 16, !1u32).unwrap());
+                if self.abi.has_thumb {
+                    self.sc.buf.emit(a64::and32_imm(17, 16, 1).unwrap());
+                    self.sc
+                        .buf
+                        .emit(a64::strb_uoff(17, 19, self.abi.ctx_thumb));
+                    self.sc
+                        .buf
+                        .emit(a64::and32_imm(15, 16, !3u32).unwrap());
+                    self.sc.buf.emit(a64::cbz32(17, 2));
+                    self.sc
+                        .buf
+                        .emit(a64::and32_imm(15, 16, !1u32).unwrap());
+                } else {
+                    self.sc.buf.emit(a64::and32_imm(16, 16, !3u32).unwrap());
+                    self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.pc_offset));
+                }
                 if self.extra_frame > 0 {
                     self.sc.buf.emit(a64::mov_sp(SP, 29));
                 }
@@ -8646,6 +9184,22 @@ impl IrA64Emitter<'_> {
                     }
                     self.sc.buf.emit(a64::ldp64_post(29, 30, SP, 16));
                     self.sc.buf.emit(a64::ret());
+                } else if !self.abi.has_thumb {
+                    let t = self.read_gpr32(target, 16);
+                    if t != 16 {
+                        self.sc.buf.emit(a64::mov32(16, t));
+                    }
+                    self.flush_ext_cache_invalidate();
+                    self.restore_vmla_scratch();
+                    self.ensure_hw_flags();
+                    self.sc.buf.emit(a64::and32_imm(16, 16, !3u32).unwrap());
+                    self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.pc_offset));
+                    if self.extra_frame == 0 {
+                        self.sc.buf.emit(a64::ldp64_post(29, 30, SP, 16));
+                        self.sc.buf.emit(a64::ret());
+                    } else {
+                        self.emit_epilogue_jump();
+                    }
                 } else {
                     let t = self.read_gpr32(target, 16);
                     if t != 16 {
@@ -8660,7 +9214,7 @@ impl IrA64Emitter<'_> {
                             self.sc.buf.mov_imm32(17, 1);
                             self.sc
                                 .buf
-                                .emit(a64::strb_uoff(17, 19, offsets::CTX_THUMB));
+                                .emit(a64::strb_uoff(17, 19, self.abi.ctx_thumb));
                             self.sc
                                 .buf
                                 .emit(a64::and32_imm(15, 16, !1u32).unwrap());
@@ -8677,7 +9231,7 @@ impl IrA64Emitter<'_> {
                             let tbnz_pos = self.sc.buf.emit(a64::nop());
                             self.sc
                                 .buf
-                                .emit(a64::strb_uoff(ZR, 19, offsets::CTX_THUMB));
+                                .emit(a64::strb_uoff(ZR, 19, self.abi.ctx_thumb));
                             self.sc
                                 .buf
                                 .emit(a64::and32_imm(15, 16, !3u32).unwrap());
@@ -8701,7 +9255,7 @@ impl IrA64Emitter<'_> {
                         self.sc.buf.emit(a64::and32_imm(17, 16, 1).unwrap());
                         self.sc
                             .buf
-                            .emit(a64::strb_uoff(17, 19, offsets::CTX_THUMB));
+                            .emit(a64::strb_uoff(17, 19, self.abi.ctx_thumb));
                         self.sc
                             .buf
                             .emit(a64::and32_imm(15, 16, !3u32).unwrap());
@@ -10398,16 +10952,12 @@ impl IrA64Emitter<'_> {
             _ => None,
         };
         if let Some(vec_op) = neon_insn {
-            self.sc
-                .buf
-                .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+            self.emit_save_s30_s31();
             self.sc.buf.emit(a64::fmov_s_from_w(30, n));
             self.sc.buf.emit(a64::fmov_s_from_w(31, m));
             self.sc.buf.emit(vec_op);
             self.sc.buf.emit(a64::fmov_w_from_s(rd as u8, 30));
-            self.sc
-                .buf
-                .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+            self.emit_restore_s30_s31();
             return;
         }
 
@@ -10454,9 +11004,7 @@ impl IrA64Emitter<'_> {
             }
         } else {
             let rm = dreg(opcode & 0xF, (opcode & (1 << 5)) != 0);
-            self.sc
-                .buf
-                .emit(a64::stp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+            self.emit_save_s30_s31();
             self.emit_load_guest_d(30, rm);
             if !round_zero {
                 self.sc.buf.emit(a64::frinti_d(30, 30));
@@ -10466,9 +11014,7 @@ impl IrA64Emitter<'_> {
             } else {
                 self.sc.buf.emit(a64::fcvtzu_w_from_d(16, 30));
             }
-            self.sc
-                .buf
-                .emit(a64::ldp_s_off(30, 31, 19, offsets::SCRATCH_FP));
+            self.emit_restore_s30_s31();
             self.sc.buf.emit(a64::fmov_s_from_w(dst, 16));
         }
     }
@@ -11152,6 +11698,7 @@ mod tests {
                 ..CompileOptions::default()
             },
             false,
+            false,
             &mut sc,
         );
         assert_ne!(
@@ -11205,6 +11752,7 @@ mod tests {
                 memory_mode: MemoryMode::Fastmem { mask: None },
                 ..CompileOptions::default()
             },
+            false,
             false,
             &mut sc64,
         );
@@ -11367,7 +11915,7 @@ mod tests {
             f.end_block(b0);
 
             let mut sc = FnScratch::new();
-            let _ = analyze_and_allocate_vregs(&f, opts, false, &mut sc);
+            let _ = analyze_and_allocate_vregs(&f, opts, false, false, &mut sc);
             if let VLoc::TempGpr(reg) = sc.vloc[t.index()] {
                 assert!(
                     !forbidden_temps.contains(&reg),
@@ -11440,7 +11988,7 @@ mod tests {
         fg.end_block(b0);
         fg.page_groups.push(PageGroupInfo { base: r1, min_disp: 0, span: 8, is_write: false, count: 2 });
         let mut scg = FnScratch::new();
-        let _ = analyze_and_allocate_vregs(&fg, opts_pt, false, &mut scg);
+        let _ = analyze_and_allocate_vregs(&fg, opts_pt, false, false, &mut scg);
         assert!(
             !matches!(scg.vloc[t.index()], VLoc::TempGpr(_)),
             "unrelated value must not live in TempGpr across PageTable page_group, got {:?}",
@@ -11504,7 +12052,7 @@ mod tests {
         });
 
         let mut sc = FnScratch::new();
-        let spills = analyze_and_allocate_vregs(&f, opts_pt, false, &mut sc);
+        let spills = analyze_and_allocate_vregs(&f, opts_pt, false, false, &mut sc);
         assert_eq!(spills, 0, "expected zero spills across push page_group");
         assert!(sc.fused_skip[sub_idx], "expected AluImm(Sub, old_sp, 16) to be skipped");
         assert_eq!(
@@ -11588,7 +12136,7 @@ mod tests {
             f.end_block(b0);
 
             let mut sc = FnScratch::new();
-            let _ = analyze_and_allocate_vregs(&f, opts, false, &mut sc);
+            let _ = analyze_and_allocate_vregs(&f, opts, false, false, &mut sc);
             sc.vloc[t.index()]
         };
 
@@ -11659,7 +12207,7 @@ mod tests {
         fb.push_op(IrOp::Return { target: lr1 });
         fb.end_block(b1);
         let mut scb = FnScratch::new();
-        let _ = analyze_and_allocate_vregs(&fb, opts_fm, false, &mut scb);
+        let _ = analyze_and_allocate_vregs(&fb, opts_fm, false, false, &mut scb);
         assert_ne!(scb.vloc[t.index()], VLoc::GuestGpr(2));
 
         // Active ReadGuestGpr(2) interval overlapping `t` while `r2` is written later in the block.
@@ -11697,7 +12245,7 @@ mod tests {
         fo.push_op(IrOp::Return { target: lr });
         fo.end_block(ob0);
         let mut sco = FnScratch::new();
-        let _ = analyze_and_allocate_vregs(&fo, opts_fm, false, &mut sco);
+        let _ = analyze_and_allocate_vregs(&fo, opts_fm, false, false, &mut sco);
         assert_ne!(sco.vloc[t.index()], VLoc::GuestGpr(2));
     }
 
@@ -11758,7 +12306,7 @@ mod tests {
             count: 2,
         });
         let mut sc = FnScratch::new();
-        let _ = analyze_and_allocate_vregs(&f, opts_pt, false, &mut sc);
+        let _ = analyze_and_allocate_vregs(&f, opts_pt, false, false, &mut sc);
         assert_ne!(
             sc.vloc[d.index()],
             VLoc::TempGpr(27),
@@ -11815,7 +12363,7 @@ mod tests {
         });
         let empty = AddrBitSet::empty();
         let mut scw = FnScratch::new();
-        emit_ir_function(&f64w, opts_pt, &empty, &empty, &empty, false, false, None, &mut scw);
+        emit_ir_function(&f64w, opts_pt, &empty, &empty, &empty, false, false, None, ContextOffsets::ARM32, &mut scw);
         assert_eq!(
             scw.vloc[d.index()],
             VLoc::TempGpr(27),

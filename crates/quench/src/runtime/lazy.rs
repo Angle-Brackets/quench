@@ -8,7 +8,14 @@ use std::time::Instant;
 
 use crate::arch::arm32::abi::Arm32Context;
 use crate::arch::arm32::discover::{explore_single, Mode};
+use crate::arch::ppc32::abi::Ppc32Context;
+use crate::arch::ppc32::discover::explore_single as explore_ppc32_single;
+use crate::arch::ppc32::lift as ppc32_lift;
+use crate::arch::GuestArch;
+#[cfg(not(target_os = "horizon"))]
+use crate::backend::abi::ContextOffsets;
 use crate::backend::{ir_a64, ir_x64, rt_a64, rt_x64, HostArch};
+use crate::ir::IrArena;
 use crate::runtime::cache::{
     CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET,
 };
@@ -60,12 +67,12 @@ pub enum CodeReader {
 
 impl CodeReader {
     #[inline]
-    fn read_bytes(
+    fn read_bytes_from_pages(
         &self,
         addr: u32,
         out: &mut [u8],
         flags: u16,
-        ctx: Option<&Arm32Context>,
+        read_pages: Option<*const *mut u8>,
     ) -> usize {
         if out.is_empty() {
             return 0;
@@ -75,14 +82,14 @@ impl CodeReader {
                 if (flags & CACHE_FLAG_FASTMEM) != 0 {
                     return 0;
                 }
-                let Some(ctx) = ctx else {
+                let Some(read_pages) = read_pages else {
                     return 0;
                 };
-                if ctx.read_pages.is_null() {
+                if read_pages.is_null() {
                     return 0;
                 }
                 let page_idx = (addr >> 12) as usize;
-                let page = unsafe { *ctx.read_pages.add(page_idx) };
+                let page = unsafe { *read_pages.add(page_idx) };
                 if page.is_null() {
                     return 0;
                 }
@@ -107,6 +114,28 @@ impl CodeReader {
             }
             CodeReader::Custom(reader) => reader(addr, out).min(out.len()),
         }
+    }
+
+    #[inline]
+    fn read_bytes(
+        &self,
+        addr: u32,
+        out: &mut [u8],
+        flags: u16,
+        ctx: Option<&Arm32Context>,
+    ) -> usize {
+        self.read_bytes_from_pages(addr, out, flags, ctx.map(|c| c.read_pages))
+    }
+
+    #[inline]
+    fn read_bytes_ppc32(
+        &self,
+        addr: u32,
+        out: &mut [u8],
+        flags: u16,
+        ctx: Option<&Ppc32Context>,
+    ) -> usize {
+        self.read_bytes_from_pages(addr, out, flags, ctx.map(|c| c.read_pages))
     }
 }
 
@@ -256,26 +285,36 @@ struct ActiveSlab {
 
 #[cfg(not(target_os = "horizon"))]
 impl ActiveSlab {
-    fn new(capacity: usize, host_arch: HostArch, options: CompileOptions) -> Result<Self, String> {
+    fn new(
+        capacity: usize,
+        guest_arch: GuestArch,
+        host_arch: HostArch,
+        options: CompileOptions,
+    ) -> Result<Self, String> {
         let mut slab = JitSlab::new(capacity)?;
-        let stubs = Self::emit_header_into(&mut slab, host_arch, options)?;
+        let stubs = Self::emit_header_into(&mut slab, guest_arch, host_arch, options)?;
         Ok(Self { slab, stubs })
     }
 
     fn emit_header_into(
         slab: &mut JitSlab,
+        guest_arch: GuestArch,
         host_arch: HostArch,
         options: CompileOptions,
     ) -> Result<SlabStubs, String> {
+        let abi = match guest_arch {
+            GuestArch::Arm32 => ContextOffsets::ARM32,
+            GuestArch::Ppc32 => ContextOffsets::PPC32,
+        };
         match host_arch {
             HostArch::X86_64 => {
-                let hdr = rt_x64::emit_stub_header(options);
+                let hdr = rt_x64::emit_stub_header_for(options, abi);
                 let (off, _) = slab.append_aligned(16, &hdr.bytes)?;
                 debug_assert_eq!(off, 0);
                 Ok(SlabStubs::X64(hdr.stubs))
             }
             HostArch::AArch64 => {
-                let hdr = rt_a64::emit_stub_header();
+                let hdr = rt_a64::emit_stub_header_for(abi);
                 let (off, _) = slab.append_aligned(4, &hdr.bytes)?;
                 debug_assert_eq!(off, 0);
                 Ok(SlabStubs::A64(hdr.stubs))
@@ -362,6 +401,8 @@ struct LazyState {
     pending_gc: bool,
     ir_x64_scratch: Option<Box<ir_x64::LazyIrScratch>>,
     ir_a64_scratch: Option<Box<ir_a64::LazyIrScratch>>,
+    ppc32_arena: Option<Box<IrArena>>,
+    ppc32_lift_scratch: Option<Box<ppc32_lift::LiftScratch>>,
     stats: LazyStats,
 }
 
@@ -689,6 +730,151 @@ impl LazyRuntime {
 
         let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.commit_compiled(
+            GuestArch::Arm32,
+            &mut unpatched,
+            host_arch,
+            options,
+            in_enter,
+            gen_before,
+            elapsed_ns,
+        )
+    }
+
+    pub(crate) fn compile_on_miss_ppc32(
+        &self,
+        host_arch: HostArch,
+        flags: u16,
+        module_fastmem_mask: Option<u32>,
+        in_enter: bool,
+        key: u32,
+        ctx: Option<&Ppc32Context>,
+    ) -> LazyLookup {
+        if !self.enabled.get() || self.compiling.get() {
+            return LazyLookup::MissTransient { reclaimed: false };
+        }
+        if in_enter && unsafe { (*self.state.get()).pending_gc } {
+            return LazyLookup::MissTransient { reclaimed: false };
+        }
+        if Some(host_arch) != HostArch::native() {
+            return LazyLookup::MissCacheable { reclaimed: false };
+        }
+        if (flags & CACHE_FLAG_FASTMEM) != 0 && matches!(self.reader, CodeReader::PageTable) {
+            return LazyLookup::MissCacheable { reclaimed: false };
+        }
+        if matches!(self.reader, CodeReader::PageTable) && ctx.is_none() {
+            return LazyLookup::MissTransient { reclaimed: false };
+        }
+        let Some(mut options) =
+            self.compile_options_for_module(host_arch, flags, module_fastmem_mask)
+        else {
+            return LazyLookup::MissCacheable { reclaimed: false };
+        };
+
+        let addr = key & !3;
+        if !self.code_ranges.is_empty()
+            && !self
+                .code_ranges
+                .iter()
+                .any(|&(s, e)| s < e && addr >= s && addr < e)
+        {
+            unsafe {
+                let state = &mut *self.state.get();
+                state.stats.rejected_misses = state.stats.rejected_misses.saturating_add(1);
+            }
+            return LazyLookup::MissCacheable { reclaimed: false };
+        }
+
+        struct CompileGuard<'a>(&'a Cell<bool>);
+        impl Drop for CompileGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        self.compiling.set(true);
+        let _guard = CompileGuard(&self.compiling);
+
+        let gen_before = unsafe { (*self.state.get()).invalidate_gen };
+        let start = Instant::now();
+        let reader = &self.reader;
+        let mut read_byte = |guest_addr: u32| -> Option<u8> {
+            let mut b = [0u8; 1];
+            (reader.read_bytes_ppc32(guest_addr, &mut b, flags, ctx) == 1).then_some(b[0])
+        };
+        let Some(explored) = explore_ppc32_single(
+            addr,
+            &mut read_byte,
+            self.params.max_insns_per_fn,
+            self.params.max_span_bytes,
+            &self.code_ranges,
+        ) else {
+            unsafe {
+                let state = &mut *self.state.get();
+                state.stats.rejected_misses = state.stats.rejected_misses.saturating_add(1);
+            }
+            return LazyLookup::MissCacheable { reclaimed: false };
+        };
+
+        if explored.hit_unmapped {
+            options.fold_text_literals = false;
+        }
+
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        for &(insn_pc, _) in &explored.func.instructions {
+            let start = insn_pc & !3;
+            let end = start.saturating_add(4);
+            if let Some(last) = spans.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            spans.push((start, end));
+        }
+
+        let mut unpatched = {
+            let state = unsafe { &mut *self.state.get() };
+            let arena = state
+                .ppc32_arena
+                .get_or_insert_with(|| Box::new(IrArena::new()));
+            let lift_scratch = state
+                .ppc32_lift_scratch
+                .get_or_insert_with(|| Box::new(ppc32_lift::LiftScratch::new()));
+            let known_fn = |k: u32| (k & !3) == addr;
+            ppc32_lift::lift_function_with_scratch(
+                addr,
+                &explored.func,
+                u32::MAX,
+                &explored.segment,
+                &known_fn,
+                options,
+                arena,
+                lift_scratch,
+            );
+            match host_arch {
+                HostArch::X86_64 => {
+                    let scratch = state
+                        .ir_x64_scratch
+                        .get_or_insert_with(|| Box::new(ir_x64::LazyIrScratch::new()));
+                    let mut u =
+                        ir_x64::compile_ppc32_single_ir_unpatched_with_scratch(arena, options, scratch);
+                    u.spans = spans;
+                    UnpatchedLazyFn::X64(u)
+                }
+                HostArch::AArch64 => {
+                    let scratch = state
+                        .ir_a64_scratch
+                        .get_or_insert_with(|| Box::new(ir_a64::LazyIrScratch::new()));
+                    let mut u =
+                        ir_a64::compile_ppc32_single_ir_unpatched_with_scratch(arena, options, scratch);
+                    u.spans = spans;
+                    UnpatchedLazyFn::A64(u)
+                }
+            }
+        };
+
+        let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.commit_compiled(
+            GuestArch::Ppc32,
             &mut unpatched,
             host_arch,
             options,
@@ -699,8 +885,10 @@ impl LazyRuntime {
     }
 
     #[cfg(target_os = "horizon")]
+    #[allow(clippy::too_many_arguments)]
     fn commit_compiled(
         &self,
+        _guest_arch: GuestArch,
         _unpatched: &mut UnpatchedLazyFn,
         _host_arch: HostArch,
         _options: CompileOptions,
@@ -716,8 +904,10 @@ impl LazyRuntime {
     }
 
     #[cfg(not(target_os = "horizon"))]
+    #[allow(clippy::too_many_arguments)]
     fn commit_compiled(
         &self,
+        guest_arch: GuestArch,
         unpatched: &mut UnpatchedLazyFn,
         host_arch: HostArch,
         options: CompileOptions,
@@ -751,6 +941,7 @@ impl LazyRuntime {
                 } else {
                     self.commit_into_slabs(
                         state,
+                        guest_arch,
                         unpatched,
                         host_arch,
                         options,
@@ -775,6 +966,7 @@ impl LazyRuntime {
     fn commit_into_slabs(
         &self,
         state: &mut LazyState,
+        guest_arch: GuestArch,
         unpatched: &mut UnpatchedLazyFn,
         host_arch: HostArch,
         options: CompileOptions,
@@ -793,34 +985,36 @@ impl LazyRuntime {
             .is_some();
         if !fits_last {
             if state.slabs.len() < self.params.max_slabs {
-                let new_slab = match ActiveSlab::new(self.params.slab_bytes, host_arch, options) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        state.stats.rejected_misses =
-                            state.stats.rejected_misses.saturating_add(1);
-                        return (
-                            LazyLookup::MissTransient { reclaimed },
-                            Some(format!("failed to allocate lazy JitSlab: {err}")),
-                        );
-                    }
-                };
+                let new_slab =
+                    match ActiveSlab::new(self.params.slab_bytes, guest_arch, host_arch, options) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            state.stats.rejected_misses =
+                                state.stats.rejected_misses.saturating_add(1);
+                            return (
+                                LazyLookup::MissTransient { reclaimed },
+                                Some(format!("failed to allocate lazy JitSlab: {err}")),
+                            );
+                        }
+                    };
                 state.stub_header_len = Some(new_slab.slab.len());
                 state.slabs.push(new_slab);
                 state.stats.slab_count = state.slabs.len();
             } else if !in_enter {
                 state.reclaim_slabs();
                 reclaimed = true;
-                let new_slab = match ActiveSlab::new(self.params.slab_bytes, host_arch, options) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        state.stats.rejected_misses =
-                            state.stats.rejected_misses.saturating_add(1);
-                        return (
-                            LazyLookup::MissTransient { reclaimed },
-                            Some(format!("failed to reallocate lazy JitSlab after GC: {err}")),
-                        );
-                    }
-                };
+                let new_slab =
+                    match ActiveSlab::new(self.params.slab_bytes, guest_arch, host_arch, options) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            state.stats.rejected_misses =
+                                state.stats.rejected_misses.saturating_add(1);
+                            return (
+                                LazyLookup::MissTransient { reclaimed },
+                                Some(format!("failed to reallocate lazy JitSlab after GC: {err}")),
+                            );
+                        }
+                    };
                 state.stub_header_len = Some(new_slab.slab.len());
                 state.slabs.push(new_slab);
                 state.stats.slab_count = state.slabs.len();

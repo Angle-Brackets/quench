@@ -1,0 +1,26 @@
+[package]
+name = "quench-ppc-fuzz"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+authors = ["Soupa"]
+publish = false
+description = "Standalone differential fuzzer comparing Quench PPC32 against Unicorn (PPC32 BE) plus a Gekko Paired-Singles / PSQ reference checker"
+
+[workspace]
+
+[dependencies]
+quench = { path = "../quench" }
+unicorn-engine = "2.1.5"
+
+[profile.dev.package.quench]
+opt-level = 3
+
+[profile.test.package.quench]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

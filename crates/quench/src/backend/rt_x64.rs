@@ -2,8 +2,10 @@
 //! and lazy unpatched function descriptor used by [`crate::backend::ir_x64`] and
 //! [`crate::runtime`].
 
-use crate::arch::arm32::abi::{offsets, EXIT_UNWIND};
+use crate::arch::arm32::abi::EXIT_UNWIND;
 use crate::arch::arm32::discover::{build_origins, Segment};
+use crate::arch::GuestArch;
+use crate::backend::abi::ContextOffsets;
 use crate::backend::x64::{
     cc, AluOp, ShiftOp, X64Buf, R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI,
     RDX, RSI, RSP, XMM3,
@@ -138,21 +140,29 @@ impl FxU32Map {
     }
 }
 
+const MAX_BITSET_SPAN: usize = 64 * 1024 * 1024; // 8 MiB bitset cap
+
 pub(crate) struct AddrBitSet {
     base: u32,
     bit_len: usize,
     words: Vec<u64>,
     overflow: Vec<u32>,
+    overflow_sorted: bool,
 }
 
 impl AddrBitSet {
     pub(crate) fn for_segment(text: &Segment) -> Self {
-        let bit_len = text.bytes.len().saturating_add(2);
+        Self::for_range(text.base, text.bytes.len())
+    }
+
+    pub(crate) fn for_range(base: u32, span: usize) -> Self {
+        let bit_len = span.saturating_add(4).clamp(1, MAX_BITSET_SPAN);
         Self {
-            base: text.base,
+            base,
             bit_len,
             words: vec![0u64; bit_len.div_ceil(64).max(1)],
             overflow: Vec::new(),
+            overflow_sorted: true,
         }
     }
 
@@ -163,6 +173,7 @@ impl AddrBitSet {
             bit_len: 1,
             words: Vec::new(),
             overflow: Vec::new(),
+            overflow_sorted: true,
         }
     }
 
@@ -172,35 +183,52 @@ impl AddrBitSet {
             if addr == self.base {
                 return;
             }
-            if !self.overflow.contains(&addr) {
-                self.overflow.push(addr);
-            }
+            self.overflow.push(addr);
+            self.overflow_sorted = false;
             return;
         }
-        if addr >= self.base {
-            let off = (addr - self.base) as usize;
-            if off < self.bit_len {
-                self.words[off >> 6] |= 1u64 << (off & 63);
-                return;
-            }
+        let off = addr.wrapping_sub(self.base) as usize;
+        if off < self.bit_len {
+            self.words[off >> 6] |= 1u64 << (off & 63);
+            return;
         }
-        if !self.overflow.contains(&addr) {
-            self.overflow.push(addr);
+        self.overflow.push(addr);
+        self.overflow_sorted = false;
+    }
+
+    pub(crate) fn finalize(&mut self) {
+        if !self.overflow.is_empty() && !self.overflow_sorted {
+            self.overflow.sort_unstable();
+            self.overflow.dedup();
+            self.overflow_sorted = true;
         }
     }
 
     #[inline(always)]
     pub(crate) fn contains(&self, addr: u32) -> bool {
         if self.words.is_empty() && self.bit_len == 1 {
-            return addr == self.base || self.overflow.contains(&addr);
-        }
-        if addr >= self.base {
-            let off = (addr - self.base) as usize;
-            if off < self.bit_len {
-                return ((self.words[off >> 6] >> (off & 63)) & 1) != 0;
+            if addr == self.base {
+                return true;
             }
+            return if self.overflow.is_empty() {
+                false
+            } else if self.overflow_sorted {
+                self.overflow.binary_search(&addr).is_ok()
+            } else {
+                self.overflow.contains(&addr)
+            };
         }
-        self.overflow.contains(&addr)
+        let off = addr.wrapping_sub(self.base) as usize;
+        if off < self.bit_len {
+            return ((self.words[off >> 6] >> (off & 63)) & 1) != 0;
+        }
+        if self.overflow.is_empty() {
+            false
+        } else if self.overflow_sorted {
+            self.overflow.binary_search(&addr).is_ok()
+        } else {
+            self.overflow.contains(&addr)
+        }
     }
 }
 
@@ -239,6 +267,7 @@ pub(crate) enum StubId {
     VfpVector,
     #[allow(dead_code)]
     VfpToInt,
+    PpcHelper,
     ShiftLslC,
     ShiftLsrC,
     ShiftAsrC,
@@ -262,6 +291,7 @@ pub(crate) struct RuntimeStubs {
     pub(crate) media_parallel: usize,
     pub(crate) vfp_vector: usize,
     pub(crate) vfp_to_int: usize,
+    pub(crate) ppc_helper: usize,
     pub(crate) shift_lsl_c: usize,
     pub(crate) shift_lsr_c: usize,
     pub(crate) shift_asr_c: usize,
@@ -286,6 +316,7 @@ impl RuntimeStubs {
             StubId::MediaParallel => self.media_parallel,
             StubId::VfpVector => self.vfp_vector,
             StubId::VfpToInt => self.vfp_to_int,
+            StubId::PpcHelper => self.ppc_helper,
             StubId::ShiftLslC => self.shift_lsl_c,
             StubId::ShiftLsrC => self.shift_lsr_c,
             StubId::ShiftAsrC => self.shift_asr_c,
@@ -314,72 +345,122 @@ pub(crate) struct Reloc {
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-pub(crate) fn emit_stmxcsr_scratch_buf(buf: &mut X64Buf) {
+pub(crate) fn emit_stmxcsr_scratch_for(buf: &mut X64Buf, abi: ContextOffsets) {
     // stmxcsr dword ptr [rbx + SCRATCH_FP]
     buf.emit_u8(0x0F);
     buf.emit_u8(0xAE);
     buf.emit_u8(0x9B);
-    buf.emit_u32((offsets::SCRATCH_FP as i32) as u32);
+    buf.emit_u32((abi.scratch_fp as i32) as u32);
 }
 
 #[inline(always)]
-pub(crate) fn emit_ldmxcsr_scratch_buf(buf: &mut X64Buf) {
+pub(crate) fn emit_ldmxcsr_scratch_for(buf: &mut X64Buf, abi: ContextOffsets) {
     // ldmxcsr dword ptr [rbx + SCRATCH_FP]
     buf.emit_u8(0x0F);
     buf.emit_u8(0xAE);
     buf.emit_u8(0x93);
-    buf.emit_u32((offsets::SCRATCH_FP as i32) as u32);
+    buf.emit_u32((abi.scratch_fp as i32) as u32);
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn emit_stmxcsr_scratch_buf(buf: &mut X64Buf) {
+    emit_stmxcsr_scratch_for(buf, ContextOffsets::ARM32);
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn emit_ldmxcsr_scratch_buf(buf: &mut X64Buf) {
+    emit_ldmxcsr_scratch_for(buf, ContextOffsets::ARM32);
 }
 
 /// Syncs x86_64 MXCSR FTZ/DAZ/RC from guest `FPSCR` held in `eax`
 /// (clobbers ONLY `rcx`, `rdx`, `r10`; preserves `rdi`, `rsi`, `r8`, `r9`, `r11`).
-pub(crate) fn emit_sync_mxcsr_from_eax(buf: &mut X64Buf) {
-    emit_stmxcsr_scratch_buf(buf);
-    buf.ldr_r32_mem(RCX, RBX, offsets::SCRATCH_FP as i32);
+pub(crate) fn emit_sync_mxcsr_from_eax_for(buf: &mut X64Buf, abi: ContextOffsets) {
+    emit_stmxcsr_scratch_for(buf, abi);
+    buf.ldr_r32_mem(RCX, RBX, abi.scratch_fp as i32);
     buf.alu_r32_imm32(AluOp::And, RCX, !0xE040u32 as i32);
-    buf.mov_r32_imm32(RDX, 0x8040);
-    buf.mov_r32_imm32(R10, 0);
-    buf.test_r32_imm32(RAX, 1 << 24);
-    buf.cmovcc_r32_r32(cc::Z, RDX, R10);
-    buf.alu_r32_r32(AluOp::Or, RCX, RDX);
-    // Map ARM RMode FPSCR[23:22] (00=RN, 01=+Inf, 10=-Inf, 11=RZ)
-    // to x86 MXCSR RC[14:13]   (00=RN, 01=-Inf, 10=+Inf, 11=RZ) by swapping the 2 bits.
-    buf.mov_r32_r32(RDX, RAX);
-    buf.shift_r32_imm(ShiftOp::Shr, RDX, 22);
-    buf.alu_r32_imm32(AluOp::And, RDX, 3);
-    buf.mov_r32_r32(R10, RDX);
-    buf.alu_r32_imm32(AluOp::And, RDX, 1);
-    buf.shift_r32_imm(ShiftOp::Shl, RDX, 1);
-    buf.shift_r32_imm(ShiftOp::Shr, R10, 1);
-    buf.alu_r32_r32(AluOp::Or, RDX, R10);
-    buf.shift_r32_imm(ShiftOp::Shl, RDX, 13);
-    buf.alu_r32_r32(AluOp::Or, RCX, RDX);
-    buf.str_r32_mem(RCX, RBX, offsets::SCRATCH_FP as i32);
-    emit_ldmxcsr_scratch_buf(buf);
+    if abi.ppc_fpscr_mode {
+        // Translate PPC FPSCR.RN[1:0] (00=RN, 01=RZ, 10=+Inf, 11=-Inf)
+        // to x86 MXCSR RC[14:13]     (00=RN, 01=-Inf, 10=+Inf, 11=RZ):
+        // a0 = b0, a1 = b0 ^ b1. Leave FTZ/DAZ off for IEEE parity.
+        buf.mov_r32_r32(RDX, RAX);
+        buf.alu_r32_imm32(AluOp::And, RDX, 1);
+        buf.mov_r32_r32(R10, RAX);
+        buf.shift_r32_imm(ShiftOp::Shr, R10, 1);
+        buf.alu_r32_imm32(AluOp::And, R10, 1);
+        buf.alu_r32_r32(AluOp::Xor, R10, RDX);
+        buf.shift_r32_imm(ShiftOp::Shl, R10, 1);
+        buf.alu_r32_r32(AluOp::Or, RDX, R10);
+        buf.shift_r32_imm(ShiftOp::Shl, RDX, 13);
+        buf.alu_r32_r32(AluOp::Or, RCX, RDX);
+    } else {
+        buf.mov_r32_imm32(RDX, 0x8040);
+        buf.mov_r32_imm32(R10, 0);
+        buf.test_r32_imm32(RAX, 1 << 24);
+        buf.cmovcc_r32_r32(cc::Z, RDX, R10);
+        buf.alu_r32_r32(AluOp::Or, RCX, RDX);
+        // Map ARM RMode FPSCR[23:22] (00=RN, 01=+Inf, 10=-Inf, 11=RZ)
+        // to x86 MXCSR RC[14:13]   (00=RN, 01=-Inf, 10=+Inf, 11=RZ) by swapping the 2 bits.
+        buf.mov_r32_r32(RDX, RAX);
+        buf.shift_r32_imm(ShiftOp::Shr, RDX, 22);
+        buf.alu_r32_imm32(AluOp::And, RDX, 3);
+        buf.mov_r32_r32(R10, RDX);
+        buf.alu_r32_imm32(AluOp::And, RDX, 1);
+        buf.shift_r32_imm(ShiftOp::Shl, RDX, 1);
+        buf.shift_r32_imm(ShiftOp::Shr, R10, 1);
+        buf.alu_r32_r32(AluOp::Or, RDX, R10);
+        buf.shift_r32_imm(ShiftOp::Shl, RDX, 13);
+        buf.alu_r32_r32(AluOp::Or, RCX, RDX);
+    }
+    buf.str_r32_mem(RCX, RBX, abi.scratch_fp as i32);
+    emit_ldmxcsr_scratch_for(buf, abi);
+}
+
+#[allow(dead_code)]
+pub(crate) fn emit_sync_mxcsr_from_eax(buf: &mut X64Buf) {
+    emit_sync_mxcsr_from_eax_for(buf, ContextOffsets::ARM32);
 }
 
 /// Syncs x86_64 MXCSR FTZ/DAZ/RC from `*ctx.fpscr`
 /// (clobbers ONLY `rax`, `rcx`, `rdx`, `r10`; preserves `rdi`, `rsi`, `r8`, `r9`, `r11`).
-pub(crate) fn emit_sync_mxcsr_from_fpscr(buf: &mut X64Buf) {
-    buf.ldr_r64_mem(RAX, RBX, offsets::CTX_FPSCR as i32);
+pub(crate) fn emit_sync_mxcsr_from_fpscr_for(buf: &mut X64Buf, abi: ContextOffsets) {
+    buf.ldr_r64_mem(RAX, RBX, abi.ctx_fpscr as i32);
     buf.ldr_r32_mem(RAX, RAX, 0);
-    emit_sync_mxcsr_from_eax(buf);
+    emit_sync_mxcsr_from_eax_for(buf, abi);
+}
+
+#[allow(dead_code)]
+pub(crate) fn emit_sync_mxcsr_from_fpscr(buf: &mut X64Buf) {
+    emit_sync_mxcsr_from_fpscr_for(buf, ContextOffsets::ARM32);
 }
 
 #[inline(always)]
-pub(crate) fn emit_save_host_mxcsr_buf(buf: &mut X64Buf) {
-    emit_stmxcsr_scratch_buf(buf);
-    buf.ldr_r32_mem(RAX, RBX, offsets::SCRATCH_FP as i32);
-    buf.str_r32_mem(RAX, RBX, offsets::HOST_MXCSR as i32);
+pub(crate) fn emit_save_host_mxcsr_for(buf: &mut X64Buf, abi: ContextOffsets) {
+    emit_stmxcsr_scratch_for(buf, abi);
+    buf.ldr_r32_mem(RAX, RBX, abi.scratch_fp as i32);
+    buf.str_r32_mem(RAX, RBX, abi.host_mxcsr as i32);
 }
 
 #[inline(always)]
-pub(crate) fn emit_restore_host_mxcsr_buf(buf: &mut X64Buf) {
+pub(crate) fn emit_restore_host_mxcsr_for(buf: &mut X64Buf, abi: ContextOffsets) {
     // ldmxcsr dword ptr [rbx + HOST_MXCSR]
     buf.emit_u8(0x0F);
     buf.emit_u8(0xAE);
     buf.emit_u8(0x93);
-    buf.emit_u32((offsets::HOST_MXCSR as i32) as u32);
+    buf.emit_u32((abi.host_mxcsr as i32) as u32);
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn emit_save_host_mxcsr_buf(buf: &mut X64Buf) {
+    emit_save_host_mxcsr_for(buf, ContextOffsets::ARM32);
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn emit_restore_host_mxcsr_buf(buf: &mut X64Buf) {
+    emit_restore_host_mxcsr_for(buf, ContextOffsets::ARM32);
 }
 
 #[allow(dead_code)]
@@ -390,14 +471,19 @@ pub(crate) struct X64StubHeader {
 }
 
 #[allow(dead_code)]
-pub(crate) fn emit_stub_header(options: CompileOptions) -> X64StubHeader {
+pub(crate) fn emit_stub_header_for(options: CompileOptions, abi: ContextOffsets) -> X64StubHeader {
     let mut buf = X64Buf::with_capacity(4096);
-    let stubs = emit_runtime_stubs(&mut buf, options.emit_budget_checks);
+    let stubs = emit_runtime_stubs_for(&mut buf, options.emit_budget_checks, abi.sync_arm32_pins, abi);
     X64StubHeader {
         enter_offset: stubs.enter as u32,
         bytes: buf.into_bytes(),
         stubs,
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn emit_stub_header(options: CompileOptions) -> X64StubHeader {
+    emit_stub_header_for(options, ContextOffsets::ARM32)
 }
 
 pub(crate) fn patch_relocs(
@@ -447,8 +533,9 @@ pub(crate) fn finalize_entries_and_origins(
     (entries, origins)
 }
 
+#[allow(dead_code)]
 pub(crate) fn emit_runtime_stubs(buf: &mut X64Buf, emit_budget_checks: bool) -> RuntimeStubs {
-    emit_runtime_stubs_with_pins(buf, emit_budget_checks, true)
+    emit_runtime_stubs_for(buf, emit_budget_checks, true, ContextOffsets::ARM32)
 }
 
 pub(crate) fn emit_runtime_stubs_with_pins(
@@ -456,16 +543,26 @@ pub(crate) fn emit_runtime_stubs_with_pins(
     emit_budget_checks: bool,
     sync_arm32_pins: bool,
 ) -> RuntimeStubs {
-    let r14_off = if emit_budget_checks { offsets::CTX_BUDGET } else { offsets::CTX_DEPTH };
-    // 1. sync_out: flushes r15d (NZCV), r14d (budget or depth), and (when
-    //    `sync_arm32_pins`) pinned GPRs (r0=edi, r1=esi, r2=ebp, r3=r13d, r4=r9d, r13=r8d).
+    emit_runtime_stubs_for(buf, emit_budget_checks, sync_arm32_pins, ContextOffsets::ARM32)
+}
+
+pub(crate) fn emit_runtime_stubs_for(
+    buf: &mut X64Buf,
+    emit_budget_checks: bool,
+    sync_arm32_pins: bool,
+    abi: ContextOffsets,
+) -> RuntimeStubs {
+    let r14_off = if emit_budget_checks { abi.ctx_budget } else { abi.ctx_depth };
+    // 1. sync_out: flushes r15d (NZCV), r14d (budget or depth), and pinned GPRs:
+    //    - PPC32: r3=edi, r4=esi, r5=ebp, r6=r13d, r1=r8d, lr=r9d
+    //    - ARM32 (`sync_arm32_pins`): r0=edi, r1=esi, r2=ebp, r3=r13d, r4=r9d, r13=r8d
     //    Uses ONLY RAX so RCX, RDX, RSI, RDI, RBP, R13, R8, R9, R10, R11 are preserved.
     let sync_out = buf.pos();
     for (shift, off) in [
-        (31u8, offsets::CTX_N),
-        (30, offsets::CTX_Z),
-        (29, offsets::CTX_C),
-        (28, offsets::CTX_V),
+        (31u8, abi.ctx_n),
+        (30, abi.ctx_z),
+        (29, abi.ctx_c),
+        (28, abi.ctx_v),
     ] {
         buf.mov_r32_r32(RAX, R15);
         buf.shift_r32_imm(ShiftOp::Shr, RAX, shift);
@@ -475,25 +572,32 @@ pub(crate) fn emit_runtime_stubs_with_pins(
         buf.str_r8_mem(RAX, RBX, off as i32);
     }
     buf.str_r32_mem(R14, RBX, r14_off as i32);
-    if sync_arm32_pins {
-        buf.str_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
-        buf.str_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
-        buf.str_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
-        buf.str_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
-        buf.str_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
-        buf.str_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
+    if abi.guest_arch == GuestArch::Ppc32 {
+        buf.str_r32_mem(RDI, RBX, (abi.ctx_r0 + 3 * 4) as i32);
+        buf.str_r32_mem(RSI, RBX, (abi.ctx_r0 + 4 * 4) as i32);
+        buf.str_r32_mem(RBP, RBX, (abi.ctx_r0 + 5 * 4) as i32);
+        buf.str_r32_mem(R13, RBX, (abi.ctx_r0 + 6 * 4) as i32);
+        buf.str_r32_mem(R8, RBX, (abi.ctx_r0 + 4) as i32);
+        buf.str_r32_mem(R9, RBX, (abi.ctx_r0 + 33 * 4) as i32);
+    } else if sync_arm32_pins {
+        buf.str_r32_mem(RDI, RBX, abi.ctx_r0 as i32);
+        buf.str_r32_mem(RSI, RBX, (abi.ctx_r0 + 4) as i32);
+        buf.str_r32_mem(RBP, RBX, (abi.ctx_r0 + 2 * 4) as i32);
+        buf.str_r32_mem(R13, RBX, (abi.ctx_r0 + 3 * 4) as i32);
+        buf.str_r32_mem(R9, RBX, (abi.ctx_r0 + 4 * 4) as i32);
+        buf.str_r32_mem(R8, RBX, (abi.ctx_r0 + 13 * 4) as i32);
     }
     buf.ret();
 
     // 2. sync_in: reloads r15d (NZCV), r14d (budget or depth), r12 (read_pages / fastmem base),
-    //    and (when `sync_arm32_pins`) pinned GPRs (r0, r1, r2, r3, r4, r13).
+    //    and pinned GPRs matching `sync_out`.
     //    Uses ONLY RAX so caller-held scratch registers remain intact.
     let sync_in = buf.pos();
     for (i, (shift, off)) in [
-        (31u8, offsets::CTX_N),
-        (30, offsets::CTX_Z),
-        (29, offsets::CTX_C),
-        (28, offsets::CTX_V),
+        (31u8, abi.ctx_n),
+        (30, abi.ctx_z),
+        (29, abi.ctx_c),
+        (28, abi.ctx_v),
     ]
     .into_iter()
     .enumerate()
@@ -508,14 +612,21 @@ pub(crate) fn emit_runtime_stubs_with_pins(
         }
     }
     buf.ldr_r32_mem(R14, RBX, r14_off as i32);
-    buf.ldr_r64_mem(R12, RBX, offsets::CTX_READ_PAGES as i32);
-    if sync_arm32_pins {
-        buf.ldr_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
-        buf.ldr_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
-        buf.ldr_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
-        buf.ldr_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
-        buf.ldr_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
-        buf.ldr_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
+    buf.ldr_r64_mem(R12, RBX, abi.ctx_read_pages as i32);
+    if abi.guest_arch == GuestArch::Ppc32 {
+        buf.ldr_r32_mem(RDI, RBX, (abi.ctx_r0 + 3 * 4) as i32);
+        buf.ldr_r32_mem(RSI, RBX, (abi.ctx_r0 + 4 * 4) as i32);
+        buf.ldr_r32_mem(RBP, RBX, (abi.ctx_r0 + 5 * 4) as i32);
+        buf.ldr_r32_mem(R13, RBX, (abi.ctx_r0 + 6 * 4) as i32);
+        buf.ldr_r32_mem(R8, RBX, (abi.ctx_r0 + 4) as i32);
+        buf.ldr_r32_mem(R9, RBX, (abi.ctx_r0 + 33 * 4) as i32);
+    } else if sync_arm32_pins {
+        buf.ldr_r32_mem(RDI, RBX, abi.ctx_r0 as i32);
+        buf.ldr_r32_mem(RSI, RBX, (abi.ctx_r0 + 4) as i32);
+        buf.ldr_r32_mem(RBP, RBX, (abi.ctx_r0 + 2 * 4) as i32);
+        buf.ldr_r32_mem(R13, RBX, (abi.ctx_r0 + 3 * 4) as i32);
+        buf.ldr_r32_mem(R9, RBX, (abi.ctx_r0 + 4 * 4) as i32);
+        buf.ldr_r32_mem(R8, RBX, (abi.ctx_r0 + 13 * 4) as i32);
     }
     buf.ret();
 
@@ -538,18 +649,18 @@ pub(crate) fn emit_runtime_stubs_with_pins(
     buf.mov_r64_r64(R11, RSI);
     // Preserve outer `ec.HOST_MXCSR` on the native stack so nested `enter()` calls
     // (via `call_original`) never clobber the outer frame's saved MXCSR (L1).
-    buf.ldr_r32_mem(RAX, RBX, offsets::HOST_MXCSR as i32);
+    buf.ldr_r32_mem(RAX, RBX, abi.host_mxcsr as i32);
     buf.str_r32_mem(RAX, RSP, 0);
     // Preserve caller host MXCSR in `ec.HOST_MXCSR` and sync MXCSR from `*ctx.fpscr`.
-    emit_save_host_mxcsr_buf(buf);
-    emit_sync_mxcsr_from_fpscr(buf);
+    emit_save_host_mxcsr_for(buf, abi);
+    emit_sync_mxcsr_from_fpscr_for(buf, abi);
     buf.call_to(sync_in);
     buf.call_to(invoke_r11);
     buf.call_to(sync_out);
     // Always restore caller host MXCSR and outer `ec.HOST_MXCSR` on return.
-    emit_restore_host_mxcsr_buf(buf);
+    emit_restore_host_mxcsr_for(buf, abi);
     buf.ldr_r32_mem(RAX, RSP, 0);
-    buf.str_r32_mem(RAX, RBX, offsets::HOST_MXCSR as i32);
+    buf.str_r32_mem(RAX, RBX, abi.host_mxcsr as i32);
     buf.alu_r64_imm32(AluOp::Add, RSP, 8);
     buf.pop_r64(R15);
     buf.pop_r64(R14);
@@ -573,11 +684,11 @@ pub(crate) fn emit_runtime_stubs_with_pins(
         buf.call_to(sync_out);
         buf.mov_r64_r64(RDI, RBX);
         buf.mov_r32_r32(RSI, R10);
-        emit_restore_host_mxcsr_buf(buf);
+        emit_restore_host_mxcsr_for(buf, abi);
         buf.call_mem64(RBX, fn_off as i32);
         buf.str_r32_mem(RAX, RSP, 16);
         buf.call_to(sync_in);
-        emit_sync_mxcsr_from_fpscr(buf);
+        emit_sync_mxcsr_from_fpscr_for(buf, abi);
         for i in 0..VFP_SLOTS as u8 {
             buf.movsd_load(VFP_BASE_XMM + i, RSP, 32 + (i as i32) * 8);
         }
@@ -589,9 +700,9 @@ pub(crate) fn emit_runtime_stubs_with_pins(
         buf.ret();
         start
     };
-    let slow_read8 = emit_slow_read(buf, offsets::FN_SLOW_READ8);
-    let slow_read16 = emit_slow_read(buf, offsets::FN_SLOW_READ16);
-    let slow_read32 = emit_slow_read(buf, offsets::FN_SLOW_READ32);
+    let slow_read8 = emit_slow_read(buf, abi.fn_slow_read8);
+    let slow_read16 = emit_slow_read(buf, abi.fn_slow_read16);
+    let slow_read32 = emit_slow_read(buf, abi.fn_slow_read32);
 
     // 5. Slow write / interpret / VFP helper stubs (input: r10d = arg1, r11d = arg2;
     //    preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15)
@@ -609,12 +720,12 @@ pub(crate) fn emit_runtime_stubs_with_pins(
         buf.mov_r32_r32(RSI, R10);
         buf.mov_r32_r32(RDX, R11);
         if use_host_mxcsr {
-            emit_restore_host_mxcsr_buf(buf);
+            emit_restore_host_mxcsr_for(buf, abi);
         }
         buf.call_mem64(RBX, fn_off as i32);
         buf.call_to(sync_in);
         if use_host_mxcsr {
-            emit_sync_mxcsr_from_fpscr(buf);
+            emit_sync_mxcsr_from_fpscr_for(buf, abi);
         }
         for i in 0..VFP_SLOTS as u8 {
             buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
@@ -626,22 +737,26 @@ pub(crate) fn emit_runtime_stubs_with_pins(
         buf.ret();
         start
     };
-    let slow_write8 = emit_slow_write(buf, offsets::FN_SLOW_WRITE8, true);
-    let slow_write16 = emit_slow_write(buf, offsets::FN_SLOW_WRITE16, true);
-    let slow_write32 = emit_slow_write(buf, offsets::FN_SLOW_WRITE32, true);
+    let slow_write8 = emit_slow_write(buf, abi.fn_slow_write8, true);
+    let slow_write16 = emit_slow_write(buf, abi.fn_slow_write16, true);
+    let slow_write32 = emit_slow_write(buf, abi.fn_slow_write32, true);
 
     // 6. Indirect call & indirect jump (uses 8192-slot direct-mapped icache; preserves RDI/RSI/RBP/R13/R8/R9)
     let indirect_call = buf.pos();
     buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
     let indirect_jump = buf.pos();
-    buf.ldr_r32_mem(RAX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
-    buf.ldr_u8_mem(RCX, RBX, offsets::CTX_THUMB as i32);
-    buf.alu_r32_r32(AluOp::Or, RAX, RCX); // eax = key (zero-extended in rax)
+    buf.ldr_r32_mem(RAX, RBX, abi.pc_offset as i32);
+    if abi.has_thumb {
+        buf.ldr_u8_mem(RCX, RBX, abi.ctx_thumb as i32);
+        buf.alu_r32_r32(AluOp::Or, RAX, RCX); // eax = key (zero-extended in rax)
+    } else {
+        buf.alu_r32_imm32(AluOp::And, RAX, !3u32 as i32);
+    }
     buf.mov_r32_imm32(RDX, 0x9E37_79B1);
     buf.imul_r32_r32(RDX, RAX);
     buf.shift_r32_imm(ShiftOp::Shr, RDX, 19);
     buf.shift_r32_imm(ShiftOp::Shl, RDX, 4); // 16 bytes/slot
-    buf.ldr_r64_mem(RCX, RBX, offsets::ICACHE_PTR as i32);
+    buf.ldr_r64_mem(RCX, RBX, abi.icache_ptr as i32);
     buf.alu_r64_r64(AluOp::Add, RCX, RDX);
     buf.ldr_r64_mem(R10, RCX, 0);
     buf.ldr_r64_mem(R11, RCX, 8);
@@ -658,11 +773,11 @@ pub(crate) fn emit_runtime_stubs_with_pins(
     buf.call_to(sync_out);
     buf.mov_r64_r64(RDI, RBX);
     buf.ldr_r32_mem(RSI, RSP, 0);
-    emit_restore_host_mxcsr_buf(buf);
-    buf.call_mem64(RBX, offsets::FN_LOOKUP_BODY as i32);
+    emit_restore_host_mxcsr_for(buf, abi);
+    buf.call_mem64(RBX, abi.fn_lookup_body as i32);
     buf.str_r64_mem(RAX, RSP, 0);
     buf.call_to(sync_in);
-    emit_sync_mxcsr_from_fpscr(buf);
+    emit_sync_mxcsr_from_fpscr_for(buf, abi);
     buf.ldr_r64_mem(R11, RSP, 0);
     buf.alu_r64_imm32(AluOp::Add, RSP, 16);
     buf.test_r64_r64(R11, R11);
@@ -672,43 +787,82 @@ pub(crate) fn emit_runtime_stubs_with_pins(
     let unwind_pos = buf.pos();
     buf.patch_rel32(j_unw1, unwind_pos);
     buf.patch_rel32(j_unw2, unwind_pos);
-    buf.str_imm32_mem(RBX, offsets::CTX_EXIT as i32, EXIT_UNWIND);
+    buf.str_imm32_mem(RBX, abi.ctx_exit as i32, EXIT_UNWIND);
     buf.alu_r64_imm32(AluOp::Add, RSP, 8);
     buf.ret();
 
     // 7. Interpret stub (input: r10d = addr, r11d = op)
-    let interpret = emit_slow_write(buf, offsets::FN_INTERPRET, true);
+    let interpret = emit_slow_write(buf, abi.fn_interpret, true);
 
     // 8. Media parallel helper stub (input: eax = packed, r10d = a, r11d = b -> eax = res;
     //    preserves RDI, RSI, RBP, R13, R8, R9, XMM3..XMM15 via sync_out/sync_in + stack spill)
-    let media_parallel = buf.pos();
-    buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
-    buf.alu_r64_imm32(AluOp::Sub, RSP, 128);
-    buf.str_r32_mem(RAX, RSP, 0);
-    for i in 0..VFP_SLOTS as u8 {
-        buf.movsd_store(RSP, 16 + (i as i32) * 8, VFP_BASE_XMM + i);
-    }
-    buf.call_to(sync_out);
-    buf.mov_r64_r64(RDI, RBX);
-    buf.ldr_r32_mem(RSI, RSP, 0);
-    buf.mov_r32_r32(RDX, R10);
-    buf.mov_r32_r32(RCX, R11);
-    emit_restore_host_mxcsr_buf(buf);
-    buf.call_mem64(RBX, offsets::FN_MEDIA_PARALLEL as i32);
-    buf.str_r32_mem(RAX, RSP, 0);
-    buf.call_to(sync_in);
-    emit_sync_mxcsr_from_fpscr(buf);
-    for i in 0..VFP_SLOTS as u8 {
-        buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
-    }
-    buf.ldr_r32_mem(RAX, RSP, 0);
-    buf.alu_r64_imm32(AluOp::Add, RSP, 128);
-    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
-    buf.ret();
+    let media_parallel = if abi.fn_media_parallel != 0 {
+        let start = buf.pos();
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 128);
+        buf.str_r32_mem(RAX, RSP, 0);
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_store(RSP, 16 + (i as i32) * 8, VFP_BASE_XMM + i);
+        }
+        buf.call_to(sync_out);
+        buf.mov_r64_r64(RDI, RBX);
+        buf.ldr_r32_mem(RSI, RSP, 0);
+        buf.mov_r32_r32(RDX, R10);
+        buf.mov_r32_r32(RCX, R11);
+        emit_restore_host_mxcsr_for(buf, abi);
+        buf.call_mem64(RBX, abi.fn_media_parallel as i32);
+        buf.str_r32_mem(RAX, RSP, 0);
+        buf.call_to(sync_in);
+        emit_sync_mxcsr_from_fpscr_for(buf, abi);
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
+        }
+        buf.ldr_r32_mem(RAX, RSP, 0);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 128);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+        buf.ret();
+        start
+    } else {
+        0
+    };
 
     // 9. VFP vector & float-to-int helper stubs (input: r10d = packed)
-    let vfp_vector = emit_slow_write(buf, offsets::FN_VFP_VECTOR, false);
-    let vfp_to_int = emit_slow_write(buf, offsets::FN_VFP_TO_INT, true);
+    let vfp_vector = if abi.fn_vfp_vector != 0 {
+        emit_slow_write(buf, abi.fn_vfp_vector, false)
+    } else {
+        0
+    };
+    let vfp_to_int = if abi.fn_vfp_to_int != 0 {
+        emit_slow_write(buf, abi.fn_vfp_to_int, true)
+    } else {
+        0
+    };
+
+    // 9b. PPC32 helper stub (input: r10d = arg0, r11d = arg1, eax = packed_imm).
+    //     Caller flushes GPR and FP caches before invoking.
+    let ppc_helper = if abi.fn_ppc_helper != 0 {
+        let start = buf.pos();
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 32);
+        buf.str_r32_mem(RAX, RSP, 0);
+        buf.str_r32_mem(R10, RSP, 8);
+        buf.str_r32_mem(R11, RSP, 16);
+        buf.call_to(sync_out);
+        buf.mov_r64_r64(RDI, RBX);
+        buf.ldr_r32_mem(RSI, RSP, 8);
+        buf.ldr_r32_mem(RDX, RSP, 16);
+        buf.ldr_r32_mem(RCX, RSP, 0);
+        emit_restore_host_mxcsr_for(buf, abi);
+        buf.call_mem64(RBX, abi.fn_ppc_helper as i32);
+        buf.call_to(sync_in);
+        emit_sync_mxcsr_from_fpscr_for(buf, abi);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 32);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+        buf.ret();
+        start
+    } else {
+        0
+    };
 
     // 10. Pure-scratch register-shift-with-carry subroutines.
     //     Input: eax = val, ecx = raw Rs, r15d = NZCV<<28.
@@ -791,12 +945,16 @@ pub(crate) fn emit_runtime_stubs_with_pins(
     buf.ldr_u8_sib(RAX, RAX, RCX, 1, 0);
     buf.test_r32_r32(RAX, RAX);
     let j_not_stale = buf.jcc_rel8(cc::Z);
-    buf.mov_r32_r32(RAX, RDX);
-    buf.alu_r32_imm32(AluOp::And, RAX, 1);
-    buf.str_r8_mem(RAX, RBX, offsets::CTX_THUMB as i32);
-    buf.alu_r32_imm32(AluOp::And, RDX, !1u32 as i32);
-    buf.str_r32_mem(RDX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
-    buf.str_imm32_mem(RBX, offsets::CTX_EXIT as i32, EXIT_UNWIND);
+    if abi.has_thumb {
+        buf.mov_r32_r32(RAX, RDX);
+        buf.alu_r32_imm32(AluOp::And, RAX, 1);
+        buf.str_r8_mem(RAX, RBX, abi.ctx_thumb as i32);
+        buf.alu_r32_imm32(AluOp::And, RDX, !1u32 as i32);
+    } else {
+        buf.alu_r32_imm32(AluOp::And, RDX, !3u32 as i32);
+    }
+    buf.str_r32_mem(RDX, RBX, abi.pc_offset as i32);
+    buf.str_imm32_mem(RBX, abi.ctx_exit as i32, EXIT_UNWIND);
     buf.alu_r64_imm32(AluOp::Add, RSP, 16);
     buf.ret();
     buf.patch_rel8(j_not_stale, buf.pos());
@@ -818,6 +976,7 @@ pub(crate) fn emit_runtime_stubs_with_pins(
         media_parallel,
         vfp_vector,
         vfp_to_int,
+        ppc_helper,
         shift_lsl_c,
         shift_lsr_c,
         shift_asr_c,
@@ -832,69 +991,95 @@ pub(crate) fn emit_override_wrapper(
     raw_body_byte_offset: u32,
     f_key: u32,
 ) -> (usize, usize, Vec<Reloc>) {
+    emit_override_wrapper_for(buf, ovr_idx, raw_body_byte_offset, f_key, ContextOffsets::ARM32)
+}
+
+pub(crate) fn emit_override_wrapper_for(
+    buf: &mut X64Buf,
+    ovr_idx: usize,
+    raw_body_byte_offset: u32,
+    f_key: u32,
+    abi: ContextOffsets,
+) -> (usize, usize, Vec<Reloc>) {
     let mut relocs = Vec::new();
     let prologue = buf.pos();
     buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
     let body = buf.pos();
 
-    buf.ldr_r64_mem(RAX, RBX, (offsets::OVERRIDES_BASE + (ovr_idx as u16) * 8) as i32);
+    buf.ldr_r64_mem(RAX, RBX, (abi.overrides_base + (ovr_idx as u16) * 8) as i32);
     buf.test_r64_r64(RAX, RAX);
     let j_null = buf.jcc_rel32(cc::Z);
 
     let s1 = buf.call_rel32();
     relocs.push(Reloc { local_disp_pos: s1 as u32, kind: RelocKind::StubCall(StubId::SyncOut) });
 
-    // Record the callee entry (pc, thumb) so hooks always observe the real entry PC and
-    // we can reliably detect whether a hook returned without calling `call_original` or
+    // Record the callee entry PC (and thumb on ARM32) so hooks always observe the real entry PC
+    // and we can reliably detect whether a hook returned without calling `call_original` or
     // manually redirecting control flow.
-    let entry_pc = f_key & !1;
+    let entry_pc = if abi.has_thumb { f_key & !1 } else { f_key & !3 };
     let entry_thumb = (f_key & 1) as u8;
-    buf.str_imm32_mem(RBX, (offsets::CTX_R0 + 15 * 4) as i32, entry_pc);
-    buf.str_imm8_mem(RBX, offsets::CTX_THUMB as i32, entry_thumb);
+    buf.str_imm32_mem(RBX, abi.pc_offset as i32, entry_pc);
+    if abi.has_thumb {
+        buf.str_imm8_mem(RBX, abi.ctx_thumb as i32, entry_thumb);
+    }
 
     buf.mov_r64_r64(RDI, RBX);
-    buf.ldr_r64_mem(RSI, RBX, offsets::RX_BASE as i32);
+    buf.ldr_r64_mem(RSI, RBX, abi.rx_base as i32);
     buf.mov_r32_imm32(RAX, raw_body_byte_offset);
     buf.alu_r64_r64(AluOp::Add, RSI, RAX);
-    emit_restore_host_mxcsr_buf(buf);
-    buf.call_mem64(RBX, (offsets::OVERRIDES_BASE + (ovr_idx as u16) * 8) as i32);
+    emit_restore_host_mxcsr_for(buf, abi);
+    buf.call_mem64(RBX, (abi.overrides_base + (ovr_idx as u16) * 8) as i32);
 
     let s2 = buf.call_rel32();
     relocs.push(Reloc { local_disp_pos: s2 as u32, kind: RelocKind::StubCall(StubId::SyncIn) });
-    emit_sync_mxcsr_from_fpscr(buf);
+    emit_sync_mxcsr_from_fpscr_for(buf, abi);
 
-    // If override left ctx.exit == 0 and did not update (pc, thumb) from entry key,
-    // advance pc/thumb from lr (ctx.r[14]) with interworking.
-    buf.ldr_r32_mem(RAX, RBX, offsets::CTX_EXIT as i32);
+    // If override left ctx.exit == 0 and did not update (pc[, thumb]) from entry key,
+    // advance pc from lr (ARM32: ctx.r[14] with interworking; PPC32: ctx.lr at r0 + 33*4).
+    buf.ldr_r32_mem(RAX, RBX, abi.ctx_exit as i32);
     buf.test_r32_r32(RAX, RAX);
     let j_skip_exit = buf.jcc_rel8(cc::NZ);
-    buf.ldr_r32_mem(RAX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
+    buf.ldr_r32_mem(RAX, RBX, abi.pc_offset as i32);
     buf.alu_r32_imm32(AluOp::Cmp, RAX, entry_pc as i32);
     let j_skip_pc = buf.jcc_rel8(cc::NE);
-    buf.ldr_u8_mem(RAX, RBX, offsets::CTX_THUMB as i32);
-    buf.alu_r32_imm32(AluOp::Cmp, RAX, entry_thumb as i32);
-    let j_skip_thumb = buf.jcc_rel8(cc::NE);
-
-    buf.ldr_r32_mem(RAX, RBX, (offsets::CTX_R0 + 14 * 4) as i32);
-    buf.mov_r32_r32(RCX, RAX);
-    buf.alu_r32_imm32(AluOp::And, RCX, 1);
-    buf.str_r8_mem(RCX, RBX, offsets::CTX_THUMB as i32);
-    buf.shift_r32_imm(ShiftOp::Shl, RCX, 1);
-    buf.alu_r32_imm32(AluOp::Or, RCX, !3u32 as i32);
-    buf.alu_r32_r32(AluOp::And, RAX, RCX);
-    buf.str_r32_mem(RAX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
+    let j_skip_thumb = if abi.has_thumb {
+        buf.ldr_u8_mem(RAX, RBX, abi.ctx_thumb as i32);
+        buf.alu_r32_imm32(AluOp::Cmp, RAX, entry_thumb as i32);
+        let j = buf.jcc_rel8(cc::NE);
+        buf.ldr_r32_mem(RAX, RBX, (abi.ctx_r0 + 14 * 4) as i32);
+        buf.mov_r32_r32(RCX, RAX);
+        buf.alu_r32_imm32(AluOp::And, RCX, 1);
+        buf.str_r8_mem(RCX, RBX, abi.ctx_thumb as i32);
+        buf.shift_r32_imm(ShiftOp::Shl, RCX, 1);
+        buf.alu_r32_imm32(AluOp::Or, RCX, !3u32 as i32);
+        buf.alu_r32_r32(AluOp::And, RAX, RCX);
+        buf.str_r32_mem(RAX, RBX, abi.pc_offset as i32);
+        Some(j)
+    } else {
+        let lr_off = if abi.guest_arch == GuestArch::Ppc32 {
+            abi.ctx_r0 + 33 * 4
+        } else {
+            abi.ctx_r0 + 14 * 4
+        };
+        buf.ldr_r32_mem(RAX, RBX, lr_off as i32);
+        buf.alu_r32_imm32(AluOp::And, RAX, !3u32 as i32);
+        buf.str_r32_mem(RAX, RBX, abi.pc_offset as i32);
+        None
+    };
 
     let done = buf.pos();
     buf.patch_rel8(j_skip_exit, done);
     buf.patch_rel8(j_skip_pc, done);
-    buf.patch_rel8(j_skip_thumb, done);
+    if let Some(j) = j_skip_thumb {
+        buf.patch_rel8(j, done);
+    }
 
     buf.alu_r64_imm32(AluOp::Add, RSP, 8);
     buf.ret();
 
     // Null override slot fallback (e.g. modded `.code` without attached override):
     buf.patch_rel32(j_null, buf.pos());
-    buf.ldr_r64_mem(RAX, RBX, offsets::RX_BASE as i32);
+    buf.ldr_r64_mem(RAX, RBX, abi.rx_base as i32);
     buf.mov_r32_imm32(RCX, raw_body_byte_offset);
     buf.alu_r64_r64(AluOp::Add, RAX, RCX);
     buf.jmp_r64(RAX);

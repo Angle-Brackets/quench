@@ -484,6 +484,7 @@ fn pass1_forward_local(
                 | IrOp::ArmMediaParallel { .. }
                 | IrOp::ArmVfpVectorGuard { .. }
                 | IrOp::ArmVfpToInt { .. }
+                | IrOp::PpcHelper { .. }
                 | IrOp::BudgetCheck { .. }
                 | IrOp::StaleCheck { .. } => {
                     ge = scratch.next_guest_epoch();
@@ -1209,6 +1210,7 @@ fn pass3_liveness_and_dce(
                 | IrOp::ArmMediaParallel { .. }
                 | IrOp::ArmVfpVectorGuard { .. }
                 | IrOp::ArmVfpToInt { .. }
+                | IrOp::PpcHelper { .. }
                 | IrOp::BudgetCheck { .. }
                 | IrOp::StaleCheck { .. }
                 | IrOp::Branch { .. }

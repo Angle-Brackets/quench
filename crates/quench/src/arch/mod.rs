@@ -3,6 +3,7 @@
 use std::fmt;
 
 pub mod arm32;
+pub mod ppc32;
 
 /// Guest CPU architecture compiled by Quench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -11,6 +12,8 @@ pub mod arm32;
 pub enum GuestArch {
     /// ARMv6K + Thumb-1 + VFPv2 (32-bit little-endian).
     Arm32 = 1,
+    /// PowerPC 32-bit Gekko / Broadway (GameCube & Wii, big-endian).
+    Ppc32 = 2,
 }
 
 impl GuestArch {
@@ -18,6 +21,7 @@ impl GuestArch {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::Arm32),
+            2 => Some(Self::Ppc32),
             _ => None,
         }
     }
@@ -26,6 +30,7 @@ impl GuestArch {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Arm32 => "arm32",
+            Self::Ppc32 => "ppc32",
         }
     }
 }

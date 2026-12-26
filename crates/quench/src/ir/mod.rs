@@ -390,6 +390,19 @@ pub enum FpCvtKind {
     U32ToF32,
     S32ToF64,
     U32ToF64,
+    /// Single-op `f64 -> f32 -> f64` rounding, bit-exact with `F64ToF32` followed by `F32ToF64`.
+    RoundF32,
+}
+
+/// PowerPC helper callback kind invoked via [`IrOp::PpcHelper`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PpcHelperKind {
+    PsqLoad = 0,
+    PsqStore = 1,
+    Fres = 2,
+    Frsqrte = 3,
+    Dcbz = 4,
 }
 
 /// Flat micro-IR instruction. Kept `Copy` and `<= 32` bytes for cache-friendly arenas.
@@ -531,6 +544,7 @@ pub enum IrOp {
     ArmMediaParallel { guest_pc: u32, opcode: u32 },
     ArmVfpVectorGuard { guest_pc: u32, opcode: u32 },
     ArmVfpToInt { guest_pc: u32, opcode: u32 },
+    PpcHelper { kind: PpcHelperKind, arg0: VReg, arg1: VReg, imm: u32 },
     Interpret { guest_pc: u32, opcode: u32 },
     Svc { next_pc: u32, imm: u32 },
     Branch { target_block: u32 },
@@ -624,6 +638,7 @@ impl IrOp {
             | IrOp::ArmMediaParallel { .. }
             | IrOp::ArmVfpVectorGuard { .. }
             | IrOp::ArmVfpToInt { .. }
+            | IrOp::PpcHelper { .. }
             | IrOp::Interpret { .. }
             | IrOp::Svc { .. }
             | IrOp::Branch { .. }
@@ -686,6 +701,7 @@ impl IrOp {
                 [src, amount, VReg::NONE, VReg::NONE]
             }
             IrOp::BitInsert { dst_in, src, .. } => [dst_in, src, VReg::NONE, VReg::NONE],
+            IrOp::PpcHelper { arg0, arg1, .. } => [arg0, arg1, VReg::NONE, VReg::NONE],
             IrOp::Store { base, src, .. } | IrOp::StoreFp { base, src, .. } => {
                 [base, src, VReg::NONE, VReg::NONE]
             }
@@ -775,6 +791,10 @@ impl IrOp {
             IrOp::BitInsert { dst_in, src, .. } => {
                 remap(dst_in, &mut f);
                 remap(src, &mut f);
+            }
+            IrOp::PpcHelper { arg0, arg1, .. } => {
+                remap(arg0, &mut f);
+                remap(arg1, &mut f);
             }
             IrOp::Store { base, src, .. } | IrOp::StoreFp { base, src, .. } => {
                 remap(base, &mut f);
@@ -932,6 +952,7 @@ impl IrOp {
             | IrOp::ArmMediaParallel { .. }
             | IrOp::ArmVfpVectorGuard { .. }
             | IrOp::ArmVfpToInt { .. }
+            | IrOp::PpcHelper { .. }
             | IrOp::Interpret { .. }
             | IrOp::Svc { .. }
             | IrOp::Branch { .. }
@@ -961,6 +982,7 @@ impl IrOp {
                 | IrOp::ArmMediaParallel { .. }
                 | IrOp::ArmVfpVectorGuard { .. }
                 | IrOp::ArmVfpToInt { .. }
+                | IrOp::PpcHelper { .. }
                 | IrOp::Interpret { .. }
                 | IrOp::Svc { .. }
                 | IrOp::Branch { .. }
@@ -1010,6 +1032,7 @@ impl IrOp {
             | IrOp::ArmMediaParallel { .. }
             | IrOp::ArmVfpVectorGuard { .. }
             | IrOp::ArmVfpToInt { .. }
+            | IrOp::PpcHelper { .. }
             | IrOp::Interpret { .. }
             | IrOp::Svc { .. }
             | IrOp::TailJumpDirect { .. }

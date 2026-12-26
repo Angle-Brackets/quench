@@ -6,6 +6,7 @@ members = [
 ]
 exclude = [
     "crates/quench-dynarmic-fuzz",
+    "crates/quench-ppc-fuzz",
 ]
 
 [workspace.package]

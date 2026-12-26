@@ -15,14 +15,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use quench::arch::arm32::discover;
+use quench::arch::ppc32::discover as ppc32_discover;
 use quench::{
-    compile_layout, compile_program, BinaryLayout, CompileOptions, CompiledImage,
-    HostArch, MemoryMode, Program, SeedSource, Segment, SegmentDesc, CACHE_FLAG_FASTMEM,
-    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE,
-    CACHE_FLAG_NO_VERIFY_RET,
+    compile_layout, compile_ppc32_program, compile_program, BinaryLayout, CompileOptions,
+    CompiledImage, GuestArch, HostArch, MemoryMode, Program, SeedSource, Segment, SegmentDesc,
+    CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
+    CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET,
 };
 #[cfg(not(target_os = "horizon"))]
-use quench::{Arm32Context, Arm32Host, CodeReader, LazyConfig, LoadedModule, EXIT_NONE};
+use quench::{
+    Arm32Context, Arm32Host, CodeReader, LazyConfig, LoadedModule, Ppc32Context, Ppc32Host,
+    EXIT_NONE,
+};
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 use quench::FastmemArena;
 
@@ -108,8 +112,9 @@ USAGE:
 
 SUBCOMMANDS:
     bench [OPTIONS]
-        Generate a realistic synthetic ARM32 + Thumb-1 + VFPv2 corpus and
-        benchmark discovery and compilation throughput.
+        Generate a realistic synthetic corpus and benchmark discovery and
+        compilation throughput.
+          --arch <arm32|ppc32>   Guest architecture (default: arm32)
           --size-mb <N>          Synthetic guest code size in MiB (default: 4)
           --target <T>           native | x64 | a64 | both (default: native)
           --threads <N>          Worker thread count (default: platform auto)
@@ -432,6 +437,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
 const MAX_BENCH_SIZE_MB: usize = 256;
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut guest_arch = GuestArch::Arm32;
     let mut size_mb: usize = 4;
     let mut target = TargetSpec::Native;
     let mut threads: Option<usize> = None;
@@ -447,6 +453,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "-h" | "--help" => {
                 print_help();
                 return Ok(());
+            }
+            "--arch" => {
+                guest_arch = match next_arg(args, &mut i, a)? {
+                    "arm32" => GuestArch::Arm32,
+                    "ppc32" => GuestArch::Ppc32,
+                    other => {
+                        return Err(format!(
+                            "invalid --arch '{other}' (expected arm32 or ppc32)"
+                        ));
+                    }
+                };
             }
             "--size-mb" => {
                 size_mb = parse_usize(next_arg(args, &mut i, a)?, "--size-mb")?;
@@ -485,6 +502,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
 
     let targets = target.resolve()?;
+
+    if guest_arch == GuestArch::Ppc32 {
+        return run_bench_ppc32(size_mb, &targets, threads, compare_cc, lazy_bench);
+    }
 
     println!("Quench Synthetic Benchmark (ARMv6K + Thumb-1 + VFPv2 corpus)");
     println!("============================================================");
@@ -3179,6 +3200,924 @@ fn run_lazy_bench(threads: Option<usize>) -> Result<(), String> {
         "Note: percentages show Lazy throughput relative to matching AOT mode (100% = parity). Pure-lazy modules compile with `LazyConfig::default()` (`fold_literals=false`, `StaticSlice` reader); Turbo uses `CompileOptions::turbo_fastmem(None)` with `emit_vfp_vectors=false`."
     );
     if let Some(reason) = turbo_skip_reason {
+        println!("Note: `Turbo` columns skipped ({reason}).");
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `--arch ppc32`: synthetic big-endian Gekko/Broadway corpus & benchmarks
+// ---------------------------------------------------------------------------
+
+const PPC_DEFAULT_BASE: u32 = 0x8000_0000;
+#[cfg(not(target_os = "horizon"))]
+const PPC_RAM_BASE: u32 = 0x8020_0000;
+#[cfg(not(target_os = "horizon"))]
+const PPC_RAM_SIZE: usize = 256 * 1024;
+#[cfg(not(target_os = "horizon"))]
+const PPC_MAT_ADDR: u32 = PPC_RAM_BASE + 0x1_0000;
+#[cfg(not(target_os = "horizon"))]
+const PPC_VEC_ADDR: u32 = PPC_RAM_BASE + 0x1_0040;
+#[cfg(not(target_os = "horizon"))]
+const PPC_ZERO_VEC_ADDR: u32 = PPC_VEC_ADDR + 16;
+#[cfg(not(target_os = "horizon"))]
+const PPC_OUT_VEC_ADDR: u32 = PPC_ZERO_VEC_ADDR + 16;
+#[cfg(not(target_os = "horizon"))]
+const PPC_STACK_TOP: u32 = PPC_RAM_BASE + 0x3_FFF0;
+
+#[inline]
+fn ppc_d(op: u32, rd: u32, ra: u32, imm: i16) -> u32 {
+    (op << 26) | ((rd & 31) << 21) | ((ra & 31) << 16) | ((imm as u16) as u32)
+}
+#[inline]
+fn ppc_du(op: u32, rs: u32, ra: u32, uimm: u16) -> u32 {
+    (op << 26) | ((rs & 31) << 21) | ((ra & 31) << 16) | (uimm as u32)
+}
+#[inline]
+fn ppc_x(op: u32, rd: u32, ra: u32, rb: u32, xo: u32, rc: bool) -> u32 {
+    (op << 26) | ((rd & 31) << 21) | ((ra & 31) << 16) | ((rb & 31) << 11) | (xo << 1) | (rc as u32)
+}
+#[inline]
+fn ppc_xo(rd: u32, ra: u32, rb: u32, xo: u32, rc: bool) -> u32 {
+    (31 << 26) | ((rd & 31) << 21) | ((ra & 31) << 16) | ((rb & 31) << 11) | (xo << 1) | (rc as u32)
+}
+#[inline]
+fn ppc_rlwinm(rs: u32, ra: u32, sh: u32, mb: u32, me: u32, rc: bool) -> u32 {
+    (21 << 26)
+        | ((rs & 31) << 21)
+        | ((ra & 31) << 16)
+        | ((sh & 31) << 11)
+        | ((mb & 31) << 6)
+        | ((me & 31) << 1)
+        | (rc as u32)
+}
+#[inline]
+fn ppc_i(cur: u32, target: u32, lk: bool) -> u32 {
+    let li = target.wrapping_sub(cur);
+    (18 << 26) | (li & 0x03FF_FFFC) | (lk as u32)
+}
+#[inline]
+fn ppc_bc(bo: u32, bi: u32, cur: u32, target: u32) -> u32 {
+    let bd = target.wrapping_sub(cur);
+    (16 << 26) | ((bo & 31) << 21) | ((bi & 31) << 16) | (bd & 0xFFFC)
+}
+#[inline]
+fn ppc_a(op: u32, frd: u32, fra: u32, frb: u32, frc: u32, xo: u32) -> u32 {
+    (op << 26) | ((frd & 31) << 21) | ((fra & 31) << 16) | ((frb & 31) << 11) | ((frc & 31) << 6) | (xo << 1)
+}
+#[inline]
+fn ppc_psq(op: u32, fr: u32, ra: u32, w: u32, gqr: u32, disp: i16) -> u32 {
+    (op << 26) | ((fr & 31) << 21) | ((ra & 31) << 16) | ((w & 1) << 15) | ((gqr & 7) << 12) | (((disp as u16) as u32) & 0xFFF)
+}
+#[inline]
+fn ppc_mfspr(rd: u32, spr: u32) -> u32 {
+    ppc_x(31, rd, spr & 31, (spr >> 5) & 31, 339, false)
+}
+#[inline]
+fn ppc_mtspr(spr: u32, rs: u32) -> u32 {
+    ppc_x(31, rs, spr & 31, (spr >> 5) & 31, 467, false)
+}
+#[inline]
+fn ppc_blr() -> u32 {
+    0x4E80_0020
+}
+#[inline]
+fn ppc_mr(rd: u32, rs: u32) -> u32 {
+    ppc_x(31, rs, rd, rs, 444, false)
+}
+#[inline]
+fn ppc_li32(b: &mut PpcCodeBuilder, rd: u32, val: u32) {
+    b.emit(ppc_d(15, rd, 0, (val >> 16) as i16));
+    if (val & 0xFFFF) != 0 {
+        b.emit(ppc_du(24, rd, rd, val as u16));
+    }
+}
+
+struct PpcCodeBuilder {
+    base: u32,
+    bytes: Vec<u8>,
+}
+
+impl PpcCodeBuilder {
+    fn new(base: u32, cap: usize) -> Self {
+        Self { base, bytes: Vec::with_capacity(cap) }
+    }
+    fn here(&self) -> u32 {
+        self.base + self.bytes.len() as u32
+    }
+    fn emit(&mut self, insn: u32) -> u32 {
+        let a = self.here();
+        self.bytes.extend_from_slice(&insn.to_be_bytes());
+        a
+    }
+    fn patch(&mut self, addr: u32, insn: u32) {
+        let off = (addr - self.base) as usize;
+        self.bytes[off..off + 4].copy_from_slice(&insn.to_be_bytes());
+    }
+}
+
+fn emit_synthetic_ppc32_fn(
+    b: &mut PpcCodeBuilder,
+    seeds: &mut Vec<(u32, SeedSource)>,
+    fn_addrs: &mut Vec<u32>,
+    idx: u32,
+) {
+    let fn_addr = b.here();
+    let src = if idx == 0 { SeedSource::Entry } else { SeedSource::Hint };
+    seeds.push((fn_addr, src));
+    fn_addrs.push(fn_addr);
+
+    match idx % 6 {
+        0 => {
+            // ALU + rotate/shift loop
+            b.emit(ppc_d(14, 5, 0, ((idx & 0x1F) + 4) as i16)); // li r5, count
+            b.emit(ppc_d(15, 6, 0, 0x0100)); // lis r6, 0x0100
+            b.emit(ppc_du(24, 6, 6, 0x0193)); // ori r6, r6, 0x0193
+            let hdr = b.here();
+            b.emit(ppc_rlwinm(3, 7, 19, 13, 31, false)); // srwi r7, r3, 13
+            b.emit(ppc_x(31, 3, 3, 7, 316, false)); // xor r3, r3, r7
+            b.emit(ppc_xo(3, 3, 6, 235, false)); // mullw r3, r3, r6
+            b.emit(ppc_xo(3, 3, 5, 266, false)); // add r3, r3, r5
+            b.emit(ppc_d(13, 5, 5, -1)); // addic. r5, r5, -1
+            let back = b.here();
+            b.emit(ppc_bc(4, 2, back, hdr)); // bne hdr
+            b.emit(ppc_blr());
+        }
+        1 => {
+            // Conditional diamond + big-endian memory + stack frame
+            b.emit(ppc_d(37, 1, 1, -16)); // stwu r1, -16(r1)
+            b.emit(ppc_d(32, 5, 3, 0)); // lwz r5, 0(r3)
+            b.emit(ppc_d(11, 0, 5, (idx & 0x7F) as i16)); // cmpwi r5, imm
+            let j_else = b.emit(0);
+            b.emit(ppc_d(32, 6, 3, 4)); // lwz r6, 4(r3)
+            b.emit(ppc_xo(5, 5, 6, 266, false)); // add r5, r5, r6
+            b.emit(ppc_d(36, 5, 3, 8)); // stw r5, 8(r3)
+            let j_end = b.emit(0);
+            let else_pc = b.here();
+            b.emit(ppc_d(14, 5, 5, -((idx & 0x3F) as i16 + 1)));
+            b.emit(ppc_x(31, 5, 5, 4, 316, false)); // xor r5, r5, r4
+            b.emit(ppc_d(36, 5, 3, 12)); // stw r5, 12(r3)
+            let end_pc = b.here();
+            b.emit(ppc_mr(3, 5));
+            b.emit(ppc_d(14, 1, 1, 16)); // addi r1, r1, 16
+            b.emit(ppc_blr());
+            b.patch(j_else, ppc_bc(12, 2, j_else, else_pc));
+            b.patch(j_end, ppc_i(j_end, end_pc, false));
+        }
+        2 => {
+            // Direct `bl` caller
+            b.emit(ppc_d(37, 1, 1, -16));
+            b.emit(ppc_mfspr(0, 8));
+            b.emit(ppc_d(36, 0, 1, 20));
+            b.emit(ppc_d(36, 29, 1, 8));
+            b.emit(ppc_mr(29, 3));
+            if fn_addrs.len() >= 3 {
+                let t1 = fn_addrs[fn_addrs.len() - 2];
+                let t2 = fn_addrs[fn_addrs.len() - 3];
+                let c1 = b.here();
+                b.emit(ppc_i(c1, t1, true));
+                b.emit(ppc_d(36, 30, 1, 12));
+                b.emit(ppc_mr(30, 3));
+                b.emit(ppc_mr(3, 29));
+                let c2 = b.here();
+                b.emit(ppc_i(c2, t2, true));
+                b.emit(ppc_x(31, 3, 3, 30, 316, false));
+                b.emit(ppc_d(32, 30, 1, 12));
+            } else {
+                b.emit(ppc_d(14, 3, 29, 17));
+            }
+            b.emit(ppc_d(14, 3, 3, (idx & 0x7F) as i16));
+            b.emit(ppc_d(32, 29, 1, 8));
+            b.emit(ppc_d(32, 0, 1, 20));
+            b.emit(ppc_mtspr(8, 0));
+            b.emit(ppc_d(14, 1, 1, 16));
+            b.emit(ppc_blr());
+        }
+        3 => {
+            // Gekko Paired Singles + psq_l/psq_st kernel
+            b.emit(ppc_psq(56, 0, 3, 0, 0, 0)); // psq_l f0, 0(r3), 0, 0
+            b.emit(ppc_psq(56, 1, 3, 0, 0, 8)); // psq_l f1, 8(r3), 0, 0
+            b.emit(ppc_a(4, 2, 0, 0, 1, 25)); // ps_mul f2, f0, f1
+            b.emit(ppc_a(4, 3, 0, 2, 1, 29)); // ps_madd f3, f0, f1, f2
+            b.emit(ppc_a(4, 4, 3, 2, 0, 10)); // ps_sum0 f4, f3, f2, f0
+            b.emit(ppc_x(4, 5, 4, 3, 560, false)); // ps_merge01 f5, f4, f3
+            b.emit(ppc_psq(60, 5, 3, 0, 0, 16)); // psq_st f5, 16(r3), 0, 0
+            b.emit(ppc_d(32, 3, 3, 16));
+            b.emit(ppc_blr());
+        }
+        4 => {
+            // Scalar FP fmadd/fsel kernel
+            b.emit(ppc_d(48, 1, 3, 0)); // lfs f1, 0(r3)
+            b.emit(ppc_d(48, 2, 3, 4)); // lfs f2, 4(r3)
+            b.emit(ppc_d(50, 3, 3, 8)); // lfd f3, 8(r3)
+            b.emit(ppc_a(63, 4, 1, 3, 2, 29)); // fmadd f4, f1, f2, f3
+            b.emit(ppc_a(63, 5, 4, 1, 2, 23)); // fsel f5, f4, f2, f1
+            b.emit(ppc_a(63, 6, 5, 3, 0, 21)); // fadd f6, f5, f3
+            b.emit(ppc_d(52, 6, 3, 16)); // stfs f6, 16(r3)
+            b.emit(ppc_d(32, 3, 3, 16));
+            b.emit(ppc_blr());
+        }
+        _ => {
+            // Stack-frame ALU with rlwinm/srawi/cr update
+            b.emit(ppc_d(37, 1, 1, -32));
+            b.emit(ppc_d(36, 3, 1, 8));
+            b.emit(ppc_d(36, 4, 1, 12));
+            b.emit(ppc_d(32, 5, 1, 8));
+            b.emit(ppc_d(32, 6, 1, 12));
+            b.emit(ppc_rlwinm(5, 7, 5, 0, 26, false));
+            b.emit(ppc_xo(7, 7, 6, 266, false));
+            b.emit(ppc_x(31, 7, 8, 2, 824, true)); // srawi. r8, r7, 2
+            b.emit(ppc_d(11, 0, 8, (idx & 0xFF) as i16));
+            let j_le = b.emit(0);
+            b.emit(ppc_d(14, 8, 8, 13));
+            let j_done = b.emit(0);
+            let le_pc = b.here();
+            b.emit(ppc_d(14, 8, 8, -7));
+            let done_pc = b.here();
+            b.emit(ppc_x(31, 8, 3, 5, 444, false));
+            b.emit(ppc_d(14, 1, 1, 32));
+            b.emit(ppc_blr());
+            b.patch(j_le, ppc_bc(4, 1, j_le, le_pc));
+            b.patch(j_done, ppc_i(j_done, done_pc, false));
+        }
+    }
+}
+
+fn generate_synthetic_ppc32_corpus(base: u32, target_bytes: usize) -> Program {
+    let target_bytes = (target_bytes + 3) & !3;
+    let mut b = PpcCodeBuilder::new(base, target_bytes + 256);
+    let mut seeds = Vec::with_capacity(target_bytes / 48);
+    let mut fn_addrs = Vec::with_capacity(target_bytes / 48);
+    let mut idx = 0u32;
+    while b.bytes.len() + 128 <= target_bytes {
+        emit_synthetic_ppc32_fn(&mut b, &mut seeds, &mut fn_addrs, idx);
+        idx += 1;
+    }
+    while b.bytes.len() < target_bytes {
+        b.emit(ppc_blr());
+    }
+    Program::new(Segment::new(base, b.bytes), seeds)
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn generate_lazy_ppc32_corpus(base: u32, func_count: usize) -> Program {
+    let mut b = PpcCodeBuilder::new(base, func_count * 64);
+    let mut seeds = Vec::with_capacity(func_count);
+    let mut fn_addrs = Vec::with_capacity(func_count);
+    for idx in 0..func_count as u32 {
+        emit_synthetic_ppc32_fn(&mut b, &mut seeds, &mut fn_addrs, idx);
+    }
+    Program::new(Segment::new(base, b.bytes), seeds)
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn build_exec_bench_ppc32(base: u32) -> (Program, [u32; 4]) {
+    let mut b = PpcCodeBuilder::new(base, 512);
+    let mut seeds = Vec::with_capacity(4);
+
+    // 1. ALU mix (r3 = iters, r4 = seed -> r3)
+    let alu_addr = b.here();
+    seeds.push((alu_addr, SeedSource::Entry));
+    b.emit(ppc_mr(5, 4)); // h = seed
+    b.emit(ppc_mr(6, 4)); // s = seed
+    ppc_li32(&mut b, 7, 0x0100_0193); // prime
+    ppc_li32(&mut b, 8, 0x9E37_79B9); // mix
+    b.emit(ppc_d(11, 0, 3, 0)); // cmpwi r3, 0
+    let alu_beq = b.emit(0);
+    let alu_hdr = b.here();
+    b.emit(ppc_rlwinm(5, 9, 19, 13, 31, false)); // t = h >> 13
+    b.emit(ppc_x(31, 5, 5, 9, 316, false)); // h ^= t
+    b.emit(ppc_xo(5, 5, 7, 235, false)); // h *= prime
+    b.emit(ppc_rlwinm(5, 9, 5, 0, 26, false)); // t = h << 5
+    b.emit(ppc_x(31, 9, 9, 3, 316, false)); // t ^= i
+    b.emit(ppc_xo(5, 5, 9, 266, false)); // h += t
+    b.emit(ppc_rlwinm(5, 9, 7, 0, 24, false)); // t = h << 7
+    b.emit(ppc_x(31, 6, 6, 9, 316, false)); // s ^= t
+    b.emit(ppc_xo(6, 6, 8, 266, false)); // s += mix
+    b.emit(ppc_rlwinm(6, 9, 21, 11, 31, false)); // t = s >> 11
+    b.emit(ppc_x(31, 5, 5, 9, 316, false)); // h ^= t
+    b.emit(ppc_d(13, 3, 3, -1)); // addic. r3, r3, -1
+    let alu_back = b.here();
+    b.emit(ppc_bc(4, 2, alu_back, alu_hdr)); // bne alu_hdr
+    let alu_done = b.here();
+    b.emit(ppc_x(31, 5, 3, 6, 316, false)); // xor r3, r5, r6
+    b.emit(ppc_blr());
+    b.patch(alu_beq, ppc_bc(12, 2, alu_beq, alu_done));
+
+    // 2. Recursive fib(28) (r3 = n -> r3)
+    let fib_addr = b.here();
+    seeds.push((fib_addr, SeedSource::Hint));
+    b.emit(ppc_d(11, 0, 3, 1)); // cmpwi r3, 1
+    b.emit(0x4C81_0020); // blelr (BO=4, BI=1)
+    b.emit(ppc_d(37, 1, 1, -16)); // stwu r1, -16(r1)
+    b.emit(ppc_mfspr(0, 8));
+    b.emit(ppc_d(36, 0, 1, 20));
+    b.emit(ppc_d(36, 29, 1, 8));
+    b.emit(ppc_d(36, 30, 1, 12));
+    b.emit(ppc_mr(29, 3));
+    b.emit(ppc_d(14, 3, 29, -1));
+    let fib_c1 = b.here();
+    b.emit(ppc_i(fib_c1, fib_addr, true));
+    b.emit(ppc_mr(30, 3));
+    b.emit(ppc_d(14, 3, 29, -2));
+    let fib_c2 = b.here();
+    b.emit(ppc_i(fib_c2, fib_addr, true));
+    b.emit(ppc_xo(3, 3, 30, 266, false));
+    b.emit(ppc_d(32, 30, 1, 12));
+    b.emit(ppc_d(32, 29, 1, 8));
+    b.emit(ppc_d(32, 0, 1, 20));
+    b.emit(ppc_mtspr(8, 0));
+    b.emit(ppc_d(14, 1, 1, 16));
+    b.emit(ppc_blr());
+
+    // 3. Big-endian memory stride sum (r3 = base, r4 = words, r5 = reps -> r3)
+    let mem_addr = b.here();
+    seeds.push((mem_addr, SeedSource::Hint));
+    b.emit(ppc_d(14, 6, 0, 0)); // sum = 0
+    b.emit(ppc_d(11, 0, 4, 0));
+    let mem_z1 = b.emit(0);
+    b.emit(ppc_d(11, 0, 5, 0));
+    let mem_z2 = b.emit(0);
+    let mem_outer = b.here();
+    b.emit(ppc_d(14, 7, 3, -4));
+    b.emit(ppc_mtspr(9, 4)); // mtctr r4
+    let mem_inner = b.here();
+    b.emit(ppc_d(33, 8, 7, 4)); // lwzu r8, 4(r7)
+    b.emit(ppc_xo(6, 6, 8, 266, false)); // add r6, r6, r8
+    let mem_bdnz = b.here();
+    b.emit(ppc_bc(16, 0, mem_bdnz, mem_inner)); // bdnz mem_inner
+    b.emit(ppc_d(13, 5, 5, -1)); // addic. r5, r5, -1
+    let mem_back = b.here();
+    b.emit(ppc_bc(4, 2, mem_back, mem_outer));
+    let mem_done = b.here();
+    b.emit(ppc_mr(3, 6));
+    b.emit(ppc_blr());
+    b.patch(mem_z1, ppc_bc(12, 2, mem_z1, mem_done));
+    b.patch(mem_z2, ppc_bc(12, 2, mem_z2, mem_done));
+
+    // 4. Paired-Singles 4x4 matvec (r3 = mat_addr, r4 = vec_addr, r5 = reps -> r3)
+    // Layout at vec_addr: v[0..4], zero[0..4] (+16), out[0..4] (+32).
+    let mv_addr = b.here();
+    seeds.push((mv_addr, SeedSource::Hint));
+    for r in 0..4u32 {
+        b.emit(ppc_psq(56, r * 2, 3, 0, 0, (r * 16) as i16));
+        b.emit(ppc_psq(56, r * 2 + 1, 3, 0, 0, (r * 16 + 8) as i16));
+    }
+    b.emit(ppc_psq(56, 8, 4, 0, 0, 0));   // v01
+    b.emit(ppc_psq(56, 9, 4, 0, 0, 8));   // v23
+    b.emit(ppc_psq(56, 10, 4, 0, 0, 16)); // acc01 = 0
+    b.emit(ppc_psq(56, 11, 4, 0, 0, 24)); // acc23 = 0
+    b.emit(ppc_d(11, 0, 5, 0));
+    let mv_z = b.emit(0);
+    b.emit(ppc_mtspr(9, 5)); // mtctr r5
+    let mv_loop = b.here();
+    for r in 0..4u32 {
+        let t = 12 + r;
+        b.emit(ppc_a(4, t, r * 2, 0, 8, 25));     // ps_mul t, row_lo, v01
+        b.emit(ppc_a(4, t, r * 2 + 1, t, 9, 29)); // ps_madd t, row_hi, v23, t
+        b.emit(ppc_a(4, t, t, t, 10, 10));        // ps_sum0 t, t, t, acc01 (ps0 = dot)
+    }
+    b.emit(ppc_x(4, 16, 12, 13, 528, false)); // ps_merge00 next01, s0, s1
+    b.emit(ppc_x(4, 17, 14, 15, 528, false)); // ps_merge00 next23, s2, s3
+    b.emit(ppc_a(4, 10, 10, 16, 0, 21)); // ps_add acc01, acc01, next01
+    b.emit(ppc_a(4, 11, 11, 17, 0, 21)); // ps_add acc23, acc23, next23
+    b.emit(ppc_x(4, 8, 0, 16, 72, false)); // ps_mr v01, next01
+    b.emit(ppc_x(4, 9, 0, 17, 72, false)); // ps_mr v23, next23
+    let mv_bdnz = b.here();
+    b.emit(ppc_bc(16, 0, mv_bdnz, mv_loop));
+    let mv_done = b.here();
+    b.emit(ppc_psq(60, 10, 4, 0, 0, 32));
+    b.emit(ppc_psq(60, 11, 4, 0, 0, 40));
+    b.emit(ppc_d(32, 3, 4, 32));
+    b.emit(ppc_d(32, 6, 4, 36));
+    b.emit(ppc_x(31, 3, 3, 6, 316, false));
+    b.emit(ppc_d(32, 6, 4, 40));
+    b.emit(ppc_x(31, 3, 3, 6, 316, false));
+    b.emit(ppc_d(32, 6, 4, 44));
+    b.emit(ppc_x(31, 3, 3, 6, 316, false));
+    b.emit(ppc_blr());
+    b.patch(mv_z, ppc_bc(12, 2, mv_z, mv_done));
+
+    (
+        Program::new(Segment::new(base, b.bytes), seeds),
+        [alu_addr, fib_addr, mem_addr, mv_addr],
+    )
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn ref_ppc_alu_mix(mut i: u32, seed: u32) -> u32 {
+    let mut h = seed;
+    let mut s = seed;
+    while i != 0 {
+        h ^= h >> 13;
+        h = h.wrapping_mul(0x0100_0193);
+        h = h.wrapping_add((h << 5) ^ i);
+        s ^= h << 7;
+        s = s.wrapping_add(0x9E37_79B9);
+        h ^= s >> 11;
+        i -= 1;
+    }
+    h ^ s
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn ref_ppc_fib(n: u32) -> u32 {
+    let (mut a, mut b) = (0u32, 1u32);
+    for _ in 0..n {
+        let c = a.wrapping_add(b);
+        a = b;
+        b = c;
+    }
+    a
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn ref_ppc_mem_sum(words: &[u32], reps: u32) -> u32 {
+    let mut sum = 0u32;
+    for _ in 0..reps {
+        for &w in words {
+            sum = sum.wrapping_add(w);
+        }
+    }
+    sum
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn ref_ppc_ps_matvec(mat: &[f32; 16], vec_in: &[f32; 4], reps: u32) -> u32 {
+    let f = |x: f32| x as f64;
+    let r = |x: f64| (x as f32) as f64;
+    let mut v = [f(vec_in[0]), f(vec_in[1]), f(vec_in[2]), f(vec_in[3])];
+    let mut acc = [0.0f64; 4];
+    for _ in 0..reps {
+        let mut next = [0.0f64; 4];
+        for row in 0..4 {
+            let m0 = f(mat[row * 4]);
+            let m1 = f(mat[row * 4 + 1]);
+            let m2 = f(mat[row * 4 + 2]);
+            let m3 = f(mat[row * 4 + 3]);
+            let t0 = r(m0 * v[0]);
+            let t1 = r(m1 * v[1]);
+            let u0 = r(m2 * v[2] + t0);
+            let u1 = r(m3 * v[3] + t1);
+            next[row] = r(u0 + u1);
+        }
+        for k in 0..4 {
+            acc[k] = r(acc[k] + next[k]);
+            v[k] = next[k];
+        }
+    }
+    let mut out = 0u32;
+    for &x in &acc {
+        out ^= (x as f32).to_bits();
+    }
+    out
+}
+
+#[cfg(not(target_os = "horizon"))]
+unsafe extern "C" fn ppc_stub_read8(_: *mut Ppc32Context, addr: u32) -> u8 {
+    panic!("unexpected PPC32 slow read8 at 0x{addr:08X}");
+}
+#[cfg(not(target_os = "horizon"))]
+unsafe extern "C" fn ppc_stub_read16(_: *mut Ppc32Context, addr: u32) -> u16 {
+    panic!("unexpected PPC32 slow read16 at 0x{addr:08X}");
+}
+#[cfg(not(target_os = "horizon"))]
+unsafe extern "C" fn ppc_stub_read32(_: *mut Ppc32Context, addr: u32) -> u32 {
+    panic!("unexpected PPC32 slow read32 at 0x{addr:08X}");
+}
+#[cfg(not(target_os = "horizon"))]
+unsafe extern "C" fn ppc_stub_write8(_: *mut Ppc32Context, addr: u32, _: u8) {
+    panic!("unexpected PPC32 slow write8 at 0x{addr:08X}");
+}
+#[cfg(not(target_os = "horizon"))]
+unsafe extern "C" fn ppc_stub_write16(_: *mut Ppc32Context, addr: u32, _: u16) {
+    panic!("unexpected PPC32 slow write16 at 0x{addr:08X}");
+}
+#[cfg(not(target_os = "horizon"))]
+unsafe extern "C" fn ppc_stub_write32(_: *mut Ppc32Context, addr: u32, _: u32) {
+    panic!("unexpected PPC32 slow write32 at 0x{addr:08X}");
+}
+#[cfg(not(target_os = "horizon"))]
+static PPC_BENCH_HOST: Ppc32Host = Ppc32Host::minimal(
+    ppc_stub_read8,
+    ppc_stub_read16,
+    ppc_stub_read32,
+    ppc_stub_write8,
+    ppc_stub_write16,
+    ppc_stub_write32,
+);
+
+#[cfg(not(target_os = "horizon"))]
+fn make_ppc_ctx(r3: u32, r4: u32, r5: u32, pages_ptr: *const *mut u8) -> Ppc32Context {
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[1] = PPC_STACK_TOP;
+    ctx.r[3] = r3;
+    ctx.r[4] = r4;
+    ctx.r[5] = r5;
+    ctx.budget = i32::MAX;
+    ctx.read_pages = pages_ptr;
+    ctx.write_pages = pages_ptr;
+    ctx.host = &PPC_BENCH_HOST;
+    ctx
+}
+
+fn run_bench_ppc32(
+    size_mb: usize,
+    targets: &[HostArch],
+    threads: Option<usize>,
+    compare_cc: bool,
+    lazy_bench: bool,
+) -> Result<(), String> {
+    println!("Quench Synthetic Benchmark (PPC32 Gekko/Broadway + Paired Singles corpus)");
+    println!("=========================================================================");
+    let target_bytes = size_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("--size-mb {size_mb} overflows byte count"))?;
+    let program = generate_synthetic_ppc32_corpus(PPC_DEFAULT_BASE, target_bytes);
+    let text_bytes = program.text.bytes.len();
+    let text_hash = program.text.hash();
+    let guest_mib = text_bytes as f64 / (1024.0 * 1024.0);
+
+    let t_disc = Instant::now();
+    let funcs = ppc32_discover::analyze(&program);
+    let disc_ms = t_disc.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "Input guest size  : {guest_mib:.2} MiB ({text_bytes} bytes, {} seeds)",
+        program.seeds.len()
+    );
+    println!(
+        "Discovered funcs  : {} (analysis: {disc_ms:.2} ms, {:.2} MB/s)",
+        funcs.len(),
+        (text_bytes as f64 / 1_000_000.0) / (disc_ms / 1000.0).max(1e-9)
+    );
+    println!();
+    println!(
+        "| Target | Entries | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Host (MB/s) | Output (MiB) | Ratio |"
+    );
+    println!(
+        "|--------|--------:|---------------:|-------------------:|-------------:|------------:|-------------:|------:|"
+    );
+
+    for &host_arch in targets {
+        let options = CompileOptions {
+            target: host_arch,
+            fold_text_literals: true,
+            emit_vfp_vectors: true,
+            threads,
+            ..CompileOptions::default()
+        };
+        let t_comp = Instant::now();
+        let image = compile_ppc32_program(0, text_hash, &program, &[], options, |_, _| {});
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+        let secs = (comp_ms / 1000.0).max(1e-9);
+        let out_bytes = image.code.len();
+        let out_mib = out_bytes as f64 / (1024.0 * 1024.0);
+        let guest_mbps = (text_bytes as f64 / 1_000_000.0) / secs;
+        let host_mbps = (out_bytes as f64 / 1_000_000.0) / secs;
+        let ratio = out_bytes as f64 / text_bytes as f64;
+        println!(
+            "| {host_arch:<6} | {:>7} | {disc_ms:>14.2} | {comp_ms:>18.2} | {guest_mbps:>12.2} | {host_mbps:>11.2} | {out_mib:>12.2} | {ratio:>4.2}x |",
+            image.entries.len(),
+        );
+    }
+
+    if compare_cc {
+        println!();
+        println!("Note: --compare-cc is currently implemented for --arch arm32 only.");
+    }
+
+    if lazy_bench {
+        println!();
+        run_lazy_bench_ppc32(threads)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "horizon")]
+fn run_lazy_bench_ppc32(_threads: Option<usize>) -> Result<(), String> {
+    println!("Lazy On-Demand Compilation Benchmark (PPC32)");
+    println!("--------------------------------------------");
+    println!("(skipped on Horizon target)");
+    Ok(())
+}
+
+#[cfg(not(target_os = "horizon"))]
+fn run_lazy_bench_ppc32(threads: Option<usize>) -> Result<(), String> {
+    let Some(native_arch) = HostArch::native() else {
+        println!("Lazy On-Demand Compilation Benchmark (PPC32)");
+        println!("--------------------------------------------");
+        println!("(skipped: unsupported native host architecture)");
+        return Ok(());
+    };
+
+    println!(
+        "Lazy On-Demand Compilation Benchmark (PPC32, native {native_arch}, Ppc32Host::minimal, zero interpreter)"
+    );
+    println!("-----------------------------------------------------------------------------------------");
+
+    // 1. Per-function first-miss latency across 200 distinct PPC32 + Paired Singles functions.
+    let corpus = generate_lazy_ppc32_corpus(PPC_DEFAULT_BASE, LAZY_BENCH_FUNCS);
+    let keys: Vec<u32> = corpus.seeds.iter().map(|&(addr, _)| addr).collect();
+    let code_arc: Arc<[u8]> = Arc::from(corpus.text.bytes.as_slice());
+    let default_opts = CompileOptions {
+        target: native_arch,
+        threads,
+        ..CompileOptions::default()
+    };
+    let loaded = LoadedModule::empty_lazy_for(
+        GuestArch::Ppc32,
+        default_opts,
+        LazyConfig::default().with_reader(CodeReader::StaticSlice {
+            base: PPC_DEFAULT_BASE,
+            bytes: code_arc,
+        }),
+    )?;
+
+    let ctx = make_ppc_ctx(0, 0, 0, std::ptr::null());
+    let mut latencies_ns = Vec::with_capacity(keys.len());
+    for &key in &keys {
+        let t0 = Instant::now();
+        let rx = black_box(loaded.lookup_with_ppc32_ctx(key, &ctx));
+        let ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if rx.is_none() {
+            return Err(format!("PPC32 lazy compilation failed for seed key 0x{key:08X}"));
+        }
+        latencies_ns.push(ns);
+    }
+    latencies_ns.sort_unstable();
+    let stats = loaded.lazy_stats();
+    println!();
+    println!(
+        "### First-Miss Compile Latency ({} distinct PPC32 + Paired Singles functions)",
+        keys.len()
+    );
+    println!();
+    println!(
+        "| Min (µs) | p50 (µs) | p95 (µs) | p99 (µs) | Max (µs) | Compiled | Emitted (KiB) | Slabs |"
+    );
+    println!(
+        "|---------:|---------:|---------:|---------:|---------:|---------:|--------------:|------:|"
+    );
+    println!(
+        "| {:>8.2} | {:>8.2} | {:>8.2} | {:>8.2} | {:>8.2} | {:>8} | {:>13.1} | {:>5} |",
+        percentile_us(&latencies_ns, 0),
+        percentile_us(&latencies_ns, 50),
+        percentile_us(&latencies_ns, 95),
+        percentile_us(&latencies_ns, 99),
+        percentile_us(&latencies_ns, 100),
+        stats.compiled_functions,
+        stats.compiled_bytes as f64 / 1024.0,
+        stats.slab_count,
+    );
+
+    // 2. Warm steady-state execution: AOT vs Pure-Lazy (Default & Turbo Fastmem).
+    let (ppc_prog, addrs) = build_exec_bench_ppc32(PPC_DEFAULT_BASE);
+    let kernel_bytes: Arc<[u8]> = Arc::from(ppc_prog.text.bytes.as_slice());
+
+    let aot_default = compile_ppc32_program(
+        0,
+        ppc_prog.text.hash(),
+        &ppc_prog,
+        &[],
+        default_opts,
+        |_, _| {},
+    )
+    .into_loaded_exec()?;
+    let lazy_default = LoadedModule::empty_lazy_for(
+        GuestArch::Ppc32,
+        default_opts,
+        LazyConfig::default().with_reader(CodeReader::StaticSlice {
+            base: PPC_DEFAULT_BASE,
+            bytes: Arc::clone(&kernel_bytes),
+        }),
+    )?;
+
+    let mut ram_words_u32 = vec![0u32; MEM_WORDS];
+    let mut ram_buf = vec![0u8; PPC_RAM_SIZE];
+    for (i, w) in ram_words_u32.iter_mut().enumerate() {
+        *w = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(17);
+        ram_buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    let matrix: [f32; 16] = [
+        0.5, 0.5, 0.5, -0.5, -0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.5, -0.5,
+    ];
+    let vec_in: [f32; 4] = [1.1, -0.3, 0.7, -0.9];
+    let mat_off = (PPC_MAT_ADDR - PPC_RAM_BASE) as usize;
+    for (i, &f) in matrix.iter().enumerate() {
+        ram_buf[mat_off + i * 4..mat_off + i * 4 + 4].copy_from_slice(&f.to_bits().to_be_bytes());
+    }
+    let vec_off = (PPC_VEC_ADDR - PPC_RAM_BASE) as usize;
+    for (i, &f) in vec_in.iter().enumerate() {
+        ram_buf[vec_off + i * 4..vec_off + i * 4 + 4].copy_from_slice(&f.to_bits().to_be_bytes());
+    }
+    let zero_off = (PPC_ZERO_VEC_ADDR - PPC_RAM_BASE) as usize;
+    ram_buf[zero_off..zero_off + 32].fill(0);
+    let _ = PPC_OUT_VEC_ADDR;
+
+    let mut pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
+    let ram_page_base = (PPC_RAM_BASE >> 12) as usize;
+    for p in 0..(PPC_RAM_SIZE / 4096) {
+        pages[ram_page_base + p] = unsafe { ram_buf.as_mut_ptr().add(p * 4096) };
+    }
+
+    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+    let turbo_pair: Result<(FastmemArena, LoadedModule, [*const u8; 4], LoadedModule), String> = (|| {
+        let mut arena = FastmemArena::new_4gb()?;
+        arena.map_ram(PPC_RAM_BASE, PPC_RAM_SIZE)?;
+        arena.write_slice(PPC_RAM_BASE, &ram_buf)?;
+        let mut turbo_opts = CompileOptions::turbo_fastmem(None);
+        turbo_opts.target = native_arch;
+        turbo_opts.threads = threads;
+        let aot_turbo = compile_ppc32_program(
+            0,
+            ppc_prog.text.hash(),
+            &ppc_prog,
+            &[],
+            turbo_opts,
+            |_, _| {},
+        )
+        .into_loaded_exec()?;
+        let mut aot_turbo_entries = [std::ptr::null::<u8>(); 4];
+        for (i, &addr) in addrs.iter().enumerate() {
+            aot_turbo_entries[i] = aot_turbo
+                .lookup(addr)
+                .ok_or_else(|| format!("missing PPC32 AOT turbo entry 0x{addr:08X}"))?;
+        }
+        let lazy_turbo = LoadedModule::empty_lazy_for(
+            GuestArch::Ppc32,
+            turbo_opts,
+            LazyConfig::default()
+                .with_emit_vfp_vectors(false)
+                .with_reader(CodeReader::StaticSlice {
+                    base: PPC_DEFAULT_BASE,
+                    bytes: Arc::clone(&kernel_bytes),
+                }),
+        )?;
+        Ok((arena, aot_turbo, aot_turbo_entries, lazy_turbo))
+    })();
+    #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+    let turbo_pair: Result<((), (), [*const u8; 4], ()), String> =
+        Err("4 GiB fastmem requires a 64-bit non-Horizon host".to_owned());
+
+    let (turbo, turbo_skip_reason) = match turbo_pair {
+        Ok(t) => (Some(t), None),
+        Err(reason) => (None, Some(reason)),
+    };
+
+    let warm_ctx = make_ppc_ctx(0, 0, 0, pages.as_ptr());
+    let mut aot_default_entries = [std::ptr::null::<u8>(); 4];
+    let mut lazy_default_entries = [std::ptr::null::<u8>(); 4];
+    for (i, &addr) in addrs.iter().enumerate() {
+        aot_default_entries[i] = aot_default
+            .lookup_with_ppc32_ctx(addr, &warm_ctx)
+            .ok_or_else(|| format!("missing PPC32 AOT default entry 0x{addr:08X}"))?;
+        lazy_default_entries[i] = lazy_default
+            .lookup_with_ppc32_ctx(addr, &warm_ctx)
+            .ok_or_else(|| format!("missing PPC32 lazy default entry 0x{addr:08X}"))?;
+    }
+
+    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+    let lazy_turbo_entries = if let Some((arena, _, _, lazy_turbo)) = &turbo {
+        let arena_ctx = make_ppc_ctx(0, 0, 0, arena.base_ptr() as *const *mut u8);
+        let mut entries = [std::ptr::null::<u8>(); 4];
+        for (i, &addr) in addrs.iter().enumerate() {
+            entries[i] = lazy_turbo
+                .lookup_with_ppc32_ctx(addr, &arena_ctx)
+                .ok_or_else(|| format!("missing PPC32 lazy turbo entry 0x{addr:08X}"))?;
+        }
+        Some(entries)
+    } else {
+        None
+    };
+
+    struct PpcKernelSpec {
+        name: &'static str,
+        idx: usize,
+        r3: u32,
+        r4: u32,
+        r5: u32,
+        expected: u32,
+    }
+    let specs = [
+        PpcKernelSpec {
+            name: "ALU mix (100k)",
+            idx: 0,
+            r3: ALU_ITERS,
+            r4: ALU_SEED,
+            r5: 0,
+            expected: ref_ppc_alu_mix(ALU_ITERS, ALU_SEED),
+        },
+        PpcKernelSpec {
+            name: "Recursive fib(28)",
+            idx: 1,
+            r3: FIB_N,
+            r4: 0,
+            r5: 0,
+            expected: ref_ppc_fib(FIB_N),
+        },
+        PpcKernelSpec {
+            name: "BE mem stride sum (64K x200)",
+            idx: 2,
+            r3: PPC_RAM_BASE,
+            r4: MEM_WORDS as u32,
+            r5: MEM_REPS,
+            expected: ref_ppc_mem_sum(&ram_words_u32, MEM_REPS),
+        },
+        PpcKernelSpec {
+            name: "Paired-Singles 4x4 matvec (25k)",
+            idx: 3,
+            r3: PPC_MAT_ADDR,
+            r4: PPC_VEC_ADDR,
+            r5: MATVEC_REPS,
+            expected: ref_ppc_ps_matvec(&matrix, &vec_in, MATVEC_REPS),
+        },
+    ];
+
+    println!();
+    println!(
+        "### Warm Steady-State Execution: PPC32 AOT vs Pure-Lazy (median of {BENCH_RUNS} runs after {BENCH_WARMUP} warmup)"
+    );
+    println!();
+    if turbo.is_some() {
+        println!(
+            "| Kernel | AOT (Default) | Lazy (Default) | AOT (Turbo) | Lazy (Turbo) | Checksum |"
+        );
+        println!(
+            "|--------|--------------:|---------------:|------------:|-------------:|----------|"
+        );
+    } else {
+        println!("| Kernel | AOT (Default) | Lazy (Default) | Checksum |");
+        println!("|--------|--------------:|---------------:|----------|");
+    }
+
+    for s in &specs {
+        let run_mod = |module: &LoadedModule,
+                       entry: *const u8,
+                       pages_ptr: *const *mut u8,
+                       label: &str|
+         -> (u32, f64) {
+            bench_fn(|| {
+                let mut ctx = make_ppc_ctx(
+                    black_box(s.r3),
+                    black_box(s.r4),
+                    black_box(s.r5),
+                    pages_ptr,
+                );
+                unsafe { module.enter_ppc32(&mut ctx, entry) };
+                assert_eq!(ctx.exit, EXIT_NONE, "{label} PPC32 kernel {} exited early: {}", s.idx, ctx.exit);
+                ctx.r[3]
+            })
+        };
+
+        let aot_d = run_mod(&aot_default, aot_default_entries[s.idx], pages.as_ptr(), "AOT default");
+        let lazy_d = run_mod(&lazy_default, lazy_default_entries[s.idx], pages.as_ptr(), "Lazy default");
+        if aot_d.0 != s.expected || lazy_d.0 != s.expected {
+            return Err(format!(
+                "PPC32 checksum mismatch in '{}': expected=0x{:08X}, AOT=0x{:08X}, Lazy=0x{:08X}",
+                s.name, s.expected, aot_d.0, lazy_d.0
+            ));
+        }
+
+        #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+        let turbo_res = if let (Some((arena, aot_t, aot_t_entries, lazy_t)), Some(lazy_t_entries)) =
+            (&turbo, &lazy_turbo_entries)
+        {
+            let arena_ptr = arena.base_ptr() as *const *mut u8;
+            let at = run_mod(aot_t, aot_t_entries[s.idx], arena_ptr, "AOT turbo");
+            let lt = run_mod(lazy_t, lazy_t_entries[s.idx], arena_ptr, "Lazy turbo");
+            if at.0 != s.expected || lt.0 != s.expected {
+                return Err(format!(
+                    "PPC32 turbo checksum mismatch in '{}': expected=0x{:08X}, AOT-T=0x{:08X}, Lazy-T=0x{:08X}",
+                    s.name, s.expected, at.0, lt.0
+                ));
+            }
+            Some((at, lt))
+        } else {
+            None
+        };
+        #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+        let turbo_res: Option<((u32, f64), (u32, f64))> = None;
+
+        if let Some((at, lt)) = turbo_res {
+            let d_pct = (aot_d.1 / lazy_d.1.max(1e-9)) * 100.0;
+            let t_pct = (at.1 / lt.1.max(1e-9)) * 100.0;
+            println!(
+                "| {} | {:.3} ms | {:.3} ms ({d_pct:.0}%) | {:.3} ms | {:.3} ms ({t_pct:.0}%) | `0x{:08X}` |",
+                s.name, aot_d.1, lazy_d.1, at.1, lt.1, s.expected
+            );
+        } else {
+            let d_pct = (aot_d.1 / lazy_d.1.max(1e-9)) * 100.0;
+            println!(
+                "| {} | {:.3} ms | {:.3} ms ({d_pct:.0}%) | `0x{:08X}` |",
+                s.name, aot_d.1, lazy_d.1, s.expected
+            );
+        }
+    }
+    if let Some(reason) = turbo_skip_reason {
+        println!();
         println!("Note: `Turbo` columns skipped ({reason}).");
     }
 

@@ -2,9 +2,11 @@
 //! and lazy unpatched function descriptor used by [`crate::backend::ir_a64`] and
 //! [`crate::runtime`].
 
-use crate::arch::arm32::abi::{offsets, EXIT_UNWIND};
+use crate::arch::arm32::abi::EXIT_UNWIND;
 use crate::arch::arm32::discover::{build_origins, Segment};
+use crate::arch::GuestArch;
 use crate::backend::a64::{self, cond, CodeBuf, Shift, SP, ZR};
+use crate::backend::abi::ContextOffsets;
 
 const RECOMP_DEPTH_LIMIT: u16 = 2048;
 const _: () = assert!(RECOMP_DEPTH_LIMIT == (1 << 11));
@@ -262,6 +264,7 @@ pub(crate) enum StubId {
     Interpret,
     MediaParallel,
     VfpVector,
+    PpcHelper,
     ShiftLslC,
     ShiftLsrC,
     ShiftAsrC,
@@ -283,6 +286,7 @@ pub(crate) struct RuntimeStubs {
     pub(crate) interpret: usize,
     pub(crate) media_parallel: usize,
     pub(crate) vfp_vector: usize,
+    pub(crate) ppc_helper: usize,
     pub(crate) shift_lsl_c: usize,
     pub(crate) shift_lsr_c: usize,
     pub(crate) shift_asr_c: usize,
@@ -305,6 +309,7 @@ impl RuntimeStubs {
             StubId::Interpret => self.interpret,
             StubId::MediaParallel => self.media_parallel,
             StubId::VfpVector => self.vfp_vector,
+            StubId::PpcHelper => self.ppc_helper,
             StubId::ShiftLslC => self.shift_lsl_c,
             StubId::ShiftLsrC => self.shift_lsr_c,
             StubId::ShiftAsrC => self.shift_asr_c,
@@ -321,14 +326,19 @@ pub(crate) struct A64StubHeader {
 }
 
 #[allow(dead_code)]
-pub(crate) fn emit_stub_header() -> A64StubHeader {
+pub(crate) fn emit_stub_header_for(abi: ContextOffsets) -> A64StubHeader {
     let mut buf = CodeBuf::with_capacity(1024);
-    let stubs = emit_runtime_stubs(&mut buf);
+    let stubs = emit_runtime_stubs_for(&mut buf, abi);
     A64StubHeader {
         enter_offset: (stubs.enter * 4) as u32,
         bytes: buf.into_bytes(),
         stubs,
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn emit_stub_header() -> A64StubHeader {
+    emit_stub_header_for(ContextOffsets::ARM32)
 }
 
 pub(crate) fn emit_call_veneer(buf: &mut CodeBuf, target_body_word: usize) -> usize {
@@ -372,62 +382,100 @@ pub(crate) fn entries_and_origins(
 }
 
 pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
+    emit_runtime_stubs_for(buf, ContextOffsets::ARM32)
+}
+
+pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> RuntimeStubs {
     // 1. sync_out (uses ONLY x16, x17 so x25, x26, x27 are preserved!)
     let sync_out = buf.pos();
-    for i in 0..8u8 {
-        buf.emit(a64::stp32_off(i * 2, i * 2 + 1, 19, (i as i16) * 8));
+    if abi.sync_arm32_pins {
+        for i in 0..8u8 {
+            buf.emit(a64::stp32_off(i * 2, i * 2 + 1, 19, (i as i16) * 8));
+        }
     }
     buf.emit(a64::mrs_nzcv(23));
     buf.emit(a64::ubfx32(16, 23, 31, 1));
-    buf.emit(a64::strb_uoff(16, 19, offsets::CTX_N));
+    buf.emit(a64::strb_uoff(16, 19, abi.ctx_n));
     buf.emit(a64::ubfx32(16, 23, 30, 1));
-    buf.emit(a64::strb_uoff(16, 19, offsets::CTX_Z));
+    buf.emit(a64::strb_uoff(16, 19, abi.ctx_z));
     buf.emit(a64::ubfx32(16, 23, 29, 1));
-    buf.emit(a64::strb_uoff(16, 19, offsets::CTX_C));
+    buf.emit(a64::strb_uoff(16, 19, abi.ctx_c));
     buf.emit(a64::ubfx32(16, 23, 28, 1));
-    buf.emit(a64::strb_uoff(16, 19, offsets::CTX_V));
-    buf.emit(a64::str32_uoff(22, 19, offsets::CTX_BUDGET));
-    buf.emit(a64::str32_uoff(28, 19, offsets::CTX_EXIT));
-    buf.emit(a64::str32_uoff(24, 19, offsets::CTX_DEPTH));
-    buf.emit(a64::ldr64_uoff(17, 19, offsets::CTX_VFP));
-    for i in 0..16u8 {
-        buf.emit(a64::stp_s_off(i * 2, i * 2 + 1, 17, (i as i16) * 8));
+    buf.emit(a64::strb_uoff(16, 19, abi.ctx_v));
+    buf.emit(a64::str32_uoff(22, 19, abi.ctx_budget));
+    buf.emit(a64::str32_uoff(28, 19, abi.ctx_exit));
+    buf.emit(a64::str32_uoff(24, 19, abi.ctx_depth));
+    if abi.sync_arm32_pins {
+        buf.emit(a64::ldr64_uoff(17, 19, abi.ctx_vfp));
+        for i in 0..16u8 {
+            buf.emit(a64::stp_s_off(i * 2, i * 2 + 1, 17, (i as i16) * 8));
+        }
     }
     // Restore caller host FPCR before calling any Rust helper or returning from `enter`.
-    buf.emit(a64::ldr64_uoff(16, 19, offsets::HOST_FPCR));
+    buf.emit(a64::ldr64_uoff(16, 19, abi.host_fpcr));
     buf.emit(a64::msr_fpcr(16));
     buf.emit(a64::ret());
 
     // 2. sync_in (uses ONLY x16, x17 so x25, x26, x27 are preserved, and sets hardware NZCV = w23!)
     let sync_in = buf.pos();
-    for i in 0..8u8 {
-        buf.emit(a64::ldp32_off(i * 2, i * 2 + 1, 19, (i as i16) * 8));
+    if abi.sync_arm32_pins {
+        for i in 0..8u8 {
+            buf.emit(a64::ldp32_off(i * 2, i * 2 + 1, 19, (i as i16) * 8));
+        }
     }
-    buf.emit(a64::ldrb_uoff(23, 19, offsets::CTX_N));
+    buf.emit(a64::ldrb_uoff(23, 19, abi.ctx_n));
     buf.emit(a64::lsl32_imm(23, 23, 31));
-    buf.emit(a64::ldrb_uoff(16, 19, offsets::CTX_Z));
+    buf.emit(a64::ldrb_uoff(16, 19, abi.ctx_z));
     buf.emit(a64::orr32_reg(23, 23, 16, Shift::Lsl, 30));
-    buf.emit(a64::ldrb_uoff(16, 19, offsets::CTX_C));
+    buf.emit(a64::ldrb_uoff(16, 19, abi.ctx_c));
     buf.emit(a64::orr32_reg(23, 23, 16, Shift::Lsl, 29));
-    buf.emit(a64::ldrb_uoff(16, 19, offsets::CTX_V));
+    buf.emit(a64::ldrb_uoff(16, 19, abi.ctx_v));
     buf.emit(a64::orr32_reg(23, 23, 16, Shift::Lsl, 28));
-    buf.emit(a64::ldrsw_uoff(22, 19, offsets::CTX_BUDGET));
-    buf.emit(a64::ldr32_uoff(28, 19, offsets::CTX_EXIT));
-    buf.emit(a64::ldr32_uoff(24, 19, offsets::CTX_DEPTH));
-    buf.emit(a64::ldr64_uoff(20, 19, offsets::CTX_READ_PAGES));
-    buf.emit(a64::ldr64_uoff(21, 19, offsets::CTX_WRITE_PAGES));
-    buf.emit(a64::ldr64_uoff(17, 19, offsets::CTX_VFP));
-    for i in 0..16u8 {
-        buf.emit(a64::ldp_s_off(i * 2, i * 2 + 1, 17, (i as i16) * 8));
+    buf.emit(a64::ldrsw_uoff(22, 19, abi.ctx_budget));
+    buf.emit(a64::ldr32_uoff(28, 19, abi.ctx_exit));
+    buf.emit(a64::ldr32_uoff(24, 19, abi.ctx_depth));
+    buf.emit(a64::ldr64_uoff(20, 19, abi.ctx_read_pages));
+    buf.emit(a64::ldr64_uoff(21, 19, abi.ctx_write_pages));
+    if abi.sync_arm32_pins {
+        buf.emit(a64::ldr64_uoff(17, 19, abi.ctx_vfp));
+        for i in 0..16u8 {
+            buf.emit(a64::ldp_s_off(i * 2, i * 2 + 1, 17, (i as i16) * 8));
+        }
     }
     // Sync hardware FPCR[25:22] (DN, FZ, RMode) from `*ctx.fpscr` using only x16/x17.
     buf.emit(a64::mrs_fpcr(17));
     buf.mov_imm32(16, 0x03C0_0000);
     buf.emit(a64::bic64_reg(17, 17, 16, Shift::Lsl, 0));
-    buf.emit(a64::ldr64_uoff(16, 19, offsets::CTX_FPSCR));
+    buf.emit(a64::ldr64_uoff(16, 19, abi.ctx_fpscr));
     buf.emit(a64::ldr32_uoff(16, 16, 0));
-    buf.emit(a64::and32_imm(16, 16, 0x03C0_0000).unwrap());
-    buf.emit(a64::orr64_reg(17, 17, 16, Shift::Lsl, 0));
+    if abi.ppc_fpscr_mode {
+        // Translate PPC FPSCR.RN[1:0] (00=RN, 01=RZ, 10=+Inf, 11=-Inf)
+        // to AArch64 FPCR[23:22] (00=RN, 01=+Inf, 10=-Inf, 11=RZ).
+        buf.emit(a64::and32_imm(16, 16, 3).unwrap());
+        let j_rn = buf.emit(a64::nop());
+        buf.emit(a64::cmp32_imm(16, 1));
+        let j_not_rz = buf.emit(a64::nop());
+        buf.mov_imm32(16, 3);
+        let j_apply1 = buf.emit(a64::nop());
+        let p_chk2 = buf.pos();
+        buf.patch(j_not_rz, a64::b_cond(cond::NE, p_chk2 as i32 - j_not_rz as i32));
+        buf.emit(a64::cmp32_imm(16, 2));
+        let j_not_pinf = buf.emit(a64::nop());
+        buf.mov_imm32(16, 1);
+        let j_apply2 = buf.emit(a64::nop());
+        let p_ninf = buf.pos();
+        buf.patch(j_not_pinf, a64::b_cond(cond::NE, p_ninf as i32 - j_not_pinf as i32));
+        buf.mov_imm32(16, 2);
+        let p_apply = buf.pos();
+        buf.patch(j_apply1, a64::b_rel(p_apply as i32 - j_apply1 as i32));
+        buf.patch(j_apply2, a64::b_rel(p_apply as i32 - j_apply2 as i32));
+        buf.emit(a64::orr64_reg(17, 17, 16, Shift::Lsl, 22));
+        let p_rn = buf.pos();
+        buf.patch(j_rn, a64::cbz32(16, p_rn as i32 - j_rn as i32));
+    } else {
+        buf.emit(a64::and32_imm(16, 16, 0x03C0_0000).unwrap());
+        buf.emit(a64::orr64_reg(17, 17, 16, Shift::Lsl, 0));
+    }
     buf.emit(a64::msr_fpcr(17));
     buf.emit(a64::msr_nzcv(23));
     buf.emit(a64::ret());
@@ -460,15 +508,15 @@ pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     buf.emit(a64::mov64(19, 0));
     buf.emit(a64::mov64(27, 1));
     // L1: Preserve outer `[x19, #HOST_FPCR]` across nested `enter` calls.
-    buf.emit(a64::ldr64_uoff(16, 19, offsets::HOST_FPCR));
+    buf.emit(a64::ldr64_uoff(16, 19, abi.host_fpcr));
     buf.emit(a64::str64_uoff(16, SP, 160));
     buf.emit(a64::mrs_fpcr(16));
-    buf.emit(a64::str64_uoff(16, 19, offsets::HOST_FPCR));
+    buf.emit(a64::str64_uoff(16, 19, abi.host_fpcr));
     bl_to(buf, sync_in);
     bl_to(buf, invoke_x27);
     bl_to(buf, sync_out);
     buf.emit(a64::ldr64_uoff(16, SP, 160));
-    buf.emit(a64::str64_uoff(16, 19, offsets::HOST_FPCR));
+    buf.emit(a64::str64_uoff(16, 19, abi.host_fpcr));
     buf.emit(a64::ldp_d_off(14, 15, SP, 144));
     buf.emit(a64::ldp_d_off(12, 13, SP, 128));
     buf.emit(a64::ldp_d_off(10, 11, SP, 112));
@@ -499,9 +547,9 @@ pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
         buf.emit(a64::ret());
         start
     };
-    let slow_read8 = emit_slow_read(buf, offsets::FN_SLOW_READ8);
-    let slow_read16 = emit_slow_read(buf, offsets::FN_SLOW_READ16);
-    let slow_read32 = emit_slow_read(buf, offsets::FN_SLOW_READ32);
+    let slow_read8 = emit_slow_read(buf, abi.fn_slow_read8);
+    let slow_read16 = emit_slow_read(buf, abi.fn_slow_read16);
+    let slow_read32 = emit_slow_read(buf, abi.fn_slow_read32);
 
     // 5. Slow memory write stubs (input: w16 = addr, w26 = val; preserves x27 & NZCV)
     let emit_slow_write = |buf: &mut CodeBuf, fn_off: u16| -> usize {
@@ -519,21 +567,31 @@ pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
         buf.emit(a64::ret());
         start
     };
-    let slow_write8 = emit_slow_write(buf, offsets::FN_SLOW_WRITE8);
-    let slow_write16 = emit_slow_write(buf, offsets::FN_SLOW_WRITE16);
-    let slow_write32 = emit_slow_write(buf, offsets::FN_SLOW_WRITE32);
+    let slow_write8 = emit_slow_write(buf, abi.fn_slow_write8);
+    let slow_write16 = emit_slow_write(buf, abi.fn_slow_write16);
+    let slow_write32 = emit_slow_write(buf, abi.fn_slow_write32);
 
     // 6. Indirect call & indirect jump (uses 8192-slot direct-mapped icache!)
     let indirect_call = buf.pos();
     buf.emit(a64::stp64_pre(29, 30, SP, -16));
     buf.emit(a64::mov_sp(29, SP));
     let indirect_jump = buf.pos();
-    buf.emit(a64::ldrb_uoff(16, 19, offsets::CTX_THUMB));
-    buf.emit(a64::orr32_reg(16, 15, 16, Shift::Lsl, 0)); // w16 = key (zero-extended in x16)
+    if abi.sync_arm32_pins && abi.has_thumb {
+        buf.emit(a64::ldrb_uoff(16, 19, abi.ctx_thumb));
+        buf.emit(a64::orr32_reg(16, 15, 16, Shift::Lsl, 0)); // w16 = key (zero-extended in x16)
+    } else {
+        buf.emit(a64::ldr32_uoff(16, 19, abi.pc_offset));
+        if abi.has_thumb {
+            buf.emit(a64::ldrb_uoff(17, 19, abi.ctx_thumb));
+            buf.emit(a64::orr32_reg(16, 16, 17, Shift::Lsl, 0));
+        } else {
+            buf.emit(a64::and32_imm(16, 16, !3u32).unwrap());
+        }
+    }
     buf.mov_imm32(17, 0x9E37_79B1);
     buf.emit(a64::mul32(17, 16, 17));
     buf.emit(a64::lsr32_imm(17, 17, 19)); // 8192 slots -> top 13 bits
-    buf.emit(a64::ldr64_uoff(25, 19, offsets::ICACHE_PTR));
+    buf.emit(a64::ldr64_uoff(25, 19, abi.icache_ptr));
     buf.emit(a64::add64_reg(25, 25, 17, Shift::Lsl, 4)); // 16 bytes/slot
     buf.emit(a64::ldp64_off(26, 27, 25, 0));
     buf.emit(a64::sub64_reg(26, 26, 16, Shift::Lsl, 0));
@@ -547,7 +605,7 @@ pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     bl_to(buf, sync_out);
     buf.emit(a64::mov64(0, 19));
     buf.emit(a64::ldp64_post(1, ZR, SP, 16));
-    buf.emit(a64::ldr64_uoff(16, 19, offsets::FN_LOOKUP_BODY));
+    buf.emit(a64::ldr64_uoff(16, 19, abi.fn_lookup_body));
     buf.emit(a64::blr(16));
     buf.emit(a64::stp64_pre(0, ZR, SP, -16));
     bl_to(buf, sync_in);
@@ -563,28 +621,58 @@ pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     buf.emit(a64::ret());
 
     // 7. Interpret stub (input: w16 = addr, w26 = op)
-    let interpret = emit_slow_write(buf, offsets::FN_INTERPRET);
+    let interpret = emit_slow_write(buf, abi.fn_interpret);
 
     // 8. Media parallel helper stub (input: w16 = packed, w17 = a, w26 = b; output: w26 = res)
-    let media_parallel = buf.pos();
-    buf.emit(a64::stp64_pre(29, 30, SP, -32));
-    buf.emit(a64::mov_sp(29, SP));
-    buf.emit(a64::stp32_off(16, 17, SP, 16));
-    buf.emit(a64::str32_uoff(26, SP, 24));
-    bl_to(buf, sync_out);
-    buf.emit(a64::mov64(0, 19));
-    buf.emit(a64::ldp32_off(1, 2, SP, 16));
-    buf.emit(a64::ldr32_uoff(3, SP, 24));
-    buf.emit(a64::ldr64_uoff(16, 19, offsets::FN_MEDIA_PARALLEL));
-    buf.emit(a64::blr(16));
-    buf.emit(a64::str32_uoff(0, SP, 16));
-    bl_to(buf, sync_in);
-    buf.emit(a64::ldr32_uoff(26, SP, 16));
-    buf.emit(a64::ldp64_post(29, 30, SP, 32));
-    buf.emit(a64::ret());
+    let media_parallel = if abi.fn_media_parallel != 0 {
+        let start = buf.pos();
+        buf.emit(a64::stp64_pre(29, 30, SP, -32));
+        buf.emit(a64::mov_sp(29, SP));
+        buf.emit(a64::stp32_off(16, 17, SP, 16));
+        buf.emit(a64::str32_uoff(26, SP, 24));
+        bl_to(buf, sync_out);
+        buf.emit(a64::mov64(0, 19));
+        buf.emit(a64::ldp32_off(1, 2, SP, 16));
+        buf.emit(a64::ldr32_uoff(3, SP, 24));
+        buf.emit(a64::ldr64_uoff(16, 19, abi.fn_media_parallel));
+        buf.emit(a64::blr(16));
+        buf.emit(a64::str32_uoff(0, SP, 16));
+        bl_to(buf, sync_in);
+        buf.emit(a64::ldr32_uoff(26, SP, 16));
+        buf.emit(a64::ldp64_post(29, 30, SP, 32));
+        buf.emit(a64::ret());
+        start
+    } else {
+        0
+    };
 
     // 9. VFP short-vector helper stub (input: w16 = packed_vfp)
-    let vfp_vector = emit_slow_write(buf, offsets::FN_VFP_VECTOR);
+    let vfp_vector = if abi.fn_vfp_vector != 0 {
+        emit_slow_write(buf, abi.fn_vfp_vector)
+    } else {
+        0
+    };
+
+    // 9b. PPC32 helper stub (input: w16 = arg0, w17 = arg1, w26 = packed_imm)
+    let ppc_helper = if abi.fn_ppc_helper != 0 {
+        let start = buf.pos();
+        buf.emit(a64::stp64_pre(29, 30, SP, -32));
+        buf.emit(a64::mov_sp(29, SP));
+        buf.emit(a64::stp32_off(16, 17, SP, 16));
+        buf.emit(a64::str32_uoff(26, SP, 24));
+        bl_to(buf, sync_out);
+        buf.emit(a64::mov64(0, 19));
+        buf.emit(a64::ldp32_off(1, 2, SP, 16));
+        buf.emit(a64::ldr32_uoff(3, SP, 24));
+        buf.emit(a64::ldr64_uoff(16, 19, abi.fn_ppc_helper));
+        buf.emit(a64::blr(16));
+        bl_to(buf, sync_in);
+        buf.emit(a64::ldp64_post(29, 30, SP, 32));
+        buf.emit(a64::ret());
+        start
+    } else {
+        0
+    };
 
     // 10. Pure-scratch register-shift-with-carry subroutines
     // Input: w16 = val, w17 = raw Rs, hw NZCV = guest flags. Output: w16 = shifted, w25 = carry (0/1), hw NZCV preserved.
@@ -695,6 +783,7 @@ pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
         interpret,
         media_parallel,
         vfp_vector,
+        ppc_helper,
         shift_lsl_c,
         shift_lsr_c,
         shift_asr_c,
@@ -708,59 +797,91 @@ pub(crate) fn emit_override_wrapper(
     raw_body_byte_offset: u32,
     f_key: u32,
 ) -> (usize, usize, Vec<Reloc>) {
+    emit_override_wrapper_for(buf, ovr_idx, raw_body_byte_offset, f_key, ContextOffsets::ARM32)
+}
+
+pub(crate) fn emit_override_wrapper_for(
+    buf: &mut CodeBuf,
+    ovr_idx: usize,
+    raw_body_byte_offset: u32,
+    f_key: u32,
+    abi: ContextOffsets,
+) -> (usize, usize, Vec<Reloc>) {
     let mut relocs = Vec::new();
     let prologue = buf.pos();
     buf.emit(a64::stp64_pre(29, 30, SP, -16));
     buf.emit(a64::mov_sp(29, SP));
     let body = buf.pos();
 
-    buf.emit(a64::ldr64_uoff(16, 19, offsets::OVERRIDES_BASE + (ovr_idx as u16) * 8));
+    buf.emit(a64::ldr64_uoff(16, 19, abi.overrides_base + (ovr_idx as u16) * 8));
     let j_null = buf.emit(a64::nop());
 
     let s1 = buf.emit(a64::nop());
     relocs.push(Reloc { local_word: s1 as u32, kind: RelocKind::StubBl(StubId::SyncOut) });
 
-    // Record the callee entry (pc, thumb) so hooks always observe the real entry PC and
-    // we can reliably detect whether a hook returned without calling `call_original` or
+    // Record the callee entry PC (and thumb on ARM32) so hooks always observe the real entry PC
+    // and we can reliably detect whether a hook returned without calling `call_original` or
     // manually redirecting control flow.
-    let entry_pc = f_key & !1;
+    let entry_pc = if abi.has_thumb { f_key & !1 } else { f_key & !3 };
     let entry_thumb = f_key & 1;
     buf.mov_imm32(16, entry_pc);
-    buf.emit(a64::str32_uoff(16, 19, offsets::CTX_R0 + 15 * 4));
-    buf.mov_imm32(16, entry_thumb);
-    buf.emit(a64::strb_uoff(16, 19, offsets::CTX_THUMB));
+    buf.emit(a64::str32_uoff(16, 19, abi.pc_offset));
+    if abi.has_thumb {
+        buf.mov_imm32(16, entry_thumb);
+        buf.emit(a64::strb_uoff(16, 19, abi.ctx_thumb));
+    }
 
     buf.emit(a64::mov64(0, 19));
-    buf.emit(a64::ldr64_uoff(1, 19, offsets::RX_BASE));
+    buf.emit(a64::ldr64_uoff(1, 19, abi.rx_base));
     buf.mov_imm32(16, raw_body_byte_offset);
     buf.emit(a64::add64_uxtw(1, 1, 16, 0));
-    buf.emit(a64::ldr64_uoff(16, 19, offsets::OVERRIDES_BASE + (ovr_idx as u16) * 8));
+    buf.emit(a64::ldr64_uoff(16, 19, abi.overrides_base + (ovr_idx as u16) * 8));
     buf.emit(a64::blr(16));
 
     let s2 = buf.emit(a64::nop());
     relocs.push(Reloc { local_word: s2 as u32, kind: RelocKind::StubBl(StubId::SyncIn) });
 
-    // If override left ctx.exit == 0 and did not update (pc, thumb) from entry key,
-    // advance pc/thumb from lr (w14) with interworking.
+    // If override left ctx.exit == 0 and did not update (pc[, thumb]) from entry key,
+    // advance pc from lr (ARM32: w14 with interworking; PPC32: ctx.lr at r0 + 33*4).
     let j_skip_exit = buf.emit(a64::nop()); // cbnz32(28, done)
-    buf.mov_imm32(16, entry_pc);
-    buf.emit(a64::cmp32_reg(15, 16));
-    let j_skip_pc = buf.emit(a64::nop()); // b_cond(cond::NE, done)
-    buf.emit(a64::ldrb_uoff(16, 19, offsets::CTX_THUMB));
-    buf.emit(a64::cmp32_imm(16, entry_thumb as u16));
-    let j_skip_thumb = buf.emit(a64::nop()); // b_cond(cond::NE, done)
+    let j_skip_pc;
+    let j_skip_thumb;
+    if abi.sync_arm32_pins && abi.has_thumb {
+        buf.mov_imm32(16, entry_pc);
+        buf.emit(a64::cmp32_reg(15, 16));
+        j_skip_pc = buf.emit(a64::nop()); // b_cond(cond::NE, done)
+        buf.emit(a64::ldrb_uoff(16, 19, abi.ctx_thumb));
+        buf.emit(a64::cmp32_imm(16, entry_thumb as u16));
+        j_skip_thumb = Some(buf.emit(a64::nop())); // b_cond(cond::NE, done)
 
-    buf.emit(a64::and32_imm(17, 14, 1).unwrap());
-    buf.emit(a64::strb_uoff(17, 19, offsets::CTX_THUMB));
-    buf.emit(a64::and32_imm(15, 14, !3u32).unwrap());
-    buf.emit(a64::cbz32(17, 2));
-    buf.emit(a64::and32_imm(15, 14, !1u32).unwrap());
-    buf.emit(a64::str32_uoff(15, 19, offsets::CTX_R0 + 15 * 4));
+        buf.emit(a64::and32_imm(17, 14, 1).unwrap());
+        buf.emit(a64::strb_uoff(17, 19, abi.ctx_thumb));
+        buf.emit(a64::and32_imm(15, 14, !3u32).unwrap());
+        buf.emit(a64::cbz32(17, 2));
+        buf.emit(a64::and32_imm(15, 14, !1u32).unwrap());
+        buf.emit(a64::str32_uoff(15, 19, abi.pc_offset));
+    } else {
+        buf.emit(a64::ldr32_uoff(17, 19, abi.pc_offset));
+        buf.mov_imm32(16, entry_pc);
+        buf.emit(a64::cmp32_reg(17, 16));
+        j_skip_pc = buf.emit(a64::nop());
+        j_skip_thumb = None;
+        let lr_off = if abi.guest_arch == GuestArch::Ppc32 {
+            abi.ctx_r0 + 33 * 4
+        } else {
+            abi.ctx_r0 + 14 * 4
+        };
+        buf.emit(a64::ldr32_uoff(16, 19, lr_off));
+        buf.emit(a64::and32_imm(16, 16, !3u32).unwrap());
+        buf.emit(a64::str32_uoff(16, 19, abi.pc_offset));
+    }
 
     let done = buf.pos();
     buf.patch(j_skip_exit, a64::cbnz32(28, done as i32 - j_skip_exit as i32));
     buf.patch(j_skip_pc, a64::b_cond(cond::NE, done as i32 - j_skip_pc as i32));
-    buf.patch(j_skip_thumb, a64::b_cond(cond::NE, done as i32 - j_skip_thumb as i32));
+    if let Some(j) = j_skip_thumb {
+        buf.patch(j, a64::b_cond(cond::NE, done as i32 - j as i32));
+    }
     // Restore hardware NZCV after the cmp instructions above.
     buf.emit(a64::msr_nzcv(23));
 
@@ -770,7 +891,7 @@ pub(crate) fn emit_override_wrapper(
     // Null override slot fallback (e.g. modded `.code` compiled with mismatched hashes):
     let fallback = buf.pos();
     buf.patch(j_null, a64::cbz64(16, fallback as i32 - j_null as i32));
-    buf.emit(a64::ldr64_uoff(16, 19, offsets::RX_BASE));
+    buf.emit(a64::ldr64_uoff(16, 19, abi.rx_base));
     buf.mov_imm32(17, raw_body_byte_offset);
     buf.emit(a64::add64_uxtw(16, 16, 17, 0));
     buf.emit(a64::br(16));

@@ -1,6 +1,8 @@
 /target
 crates/quench-dynarmic-fuzz/target
 crates/quench-dynarmic-fuzz/Cargo.lock
+crates/quench-ppc-fuzz/target
+crates/quench-ppc-fuzz/Cargo.lock
 **/*.rs.bk
 *.qnc
 *.bin

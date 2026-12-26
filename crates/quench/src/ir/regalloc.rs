@@ -25,6 +25,18 @@ const fn x64_pinned_arm32() -> [Option<u8>; MAX_GUEST_REGS] {
     p
 }
 
+/// x86_64 pinned PPC32 ABI GPR assignments (same 6 host registers as ARM32).
+const fn x64_pinned_ppc32() -> [Option<u8>; MAX_GUEST_REGS] {
+    let mut p = [None; MAX_GUEST_REGS];
+    p[3] = Some(7); // r3 -> RDI
+    p[4] = Some(6); // r4 -> RSI
+    p[5] = Some(5); // r5 -> RBP
+    p[6] = Some(13); // r6 -> R13
+    p[1] = Some(8); // r1 (sp) -> R8
+    p[33] = Some(9); // lr -> R9
+    p
+}
+
 /// AArch64 pinned ARM32 GPR assignments.
 const fn a64_pinned_arm32() -> [Option<u8>; MAX_GUEST_REGS] {
     let mut p = [None; MAX_GUEST_REGS];
@@ -87,6 +99,19 @@ impl RegCacheConfig {
             pinned: [None; MAX_GUEST_REGS],
             dynamic_pool: A64_DYNAMIC_GENERIC32,
         }
+    }
+
+    /// PPC32 configuration for x86_64 (6 hottest ABI GPRs pinned, matching ARM32's pool).
+    pub const fn x86_64_ppc32() -> Self {
+        Self {
+            pinned: x64_pinned_ppc32(),
+            dynamic_pool: X64_DYNAMIC_ARM32,
+        }
+    }
+
+    /// PPC32 configuration for AArch64 (dynamic GPR cache, zero ARM32 pins).
+    pub const fn aarch64_ppc32() -> Self {
+        Self::aarch64_generic32()
     }
 }
 
@@ -559,7 +584,8 @@ pub fn analyze_loop_hot_regs(
                 | IrOp::Interpret { .. }
                 | IrOp::ArmMediaParallel { .. }
                 | IrOp::ArmVfpVectorGuard { .. }
-                | IrOp::ArmVfpToInt { .. } => return false,
+                | IrOp::ArmVfpToInt { .. }
+                | IrOp::PpcHelper { .. } => return false,
                 IrOp::ReadGuestGpr { reg, .. }
                     if reg.is_valid() && config.pinned[reg.index()].is_none() =>
                 {
@@ -625,6 +651,15 @@ mod tests {
         assert_eq!(a64.pinned[15], Some(15));
         assert!(!a64.dynamic_pool.contains(&18));
         assert!(!RegCacheConfig::aarch64_generic32().dynamic_pool.contains(&18));
+
+        let ppc_x64 = RegCacheConfig::x86_64_ppc32();
+        assert_eq!(ppc_x64.pinned[3], Some(7));
+        assert_eq!(ppc_x64.pinned[4], Some(6));
+        assert_eq!(ppc_x64.pinned[5], Some(5));
+        assert_eq!(ppc_x64.pinned[6], Some(13));
+        assert_eq!(ppc_x64.pinned[1], Some(8));
+        assert_eq!(ppc_x64.pinned[33], Some(9));
+        assert_eq!(ppc_x64.dynamic_pool, &[10, 11, 2, 1]);
     }
 
     #[test]
