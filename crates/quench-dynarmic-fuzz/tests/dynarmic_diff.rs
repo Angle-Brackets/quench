@@ -429,10 +429,11 @@ fn dynarmic_diff_cold_paths() {
         assert_eq!(dyn_fin.exit, ExitKind::Return);
         assert_eq!(dyn_fin.r[1], 1800);
 
-        let (_, d_mod) = DiffHarness::compile_loaded(&prog, CompileOptions::default());
+        let (_, d_mod) =
+            DiffHarness::compile_loaded(&prog, CompileOptions::legacy_direct_default());
         let (d_fin, d_exits) = h.run_quench_resuming(&d_mod, &prog, entry, &init, &ram, false, 200);
-        assert!(d_exits >= 1, "Direct did not preempt on budget");
-        assert_match("cold_budget_resume", "Direct(Default)", &prog, &dyn_fin, &d_fin, CheckConfig::default());
+        assert!(d_exits >= 1, "LegacyDirect did not preempt on budget");
+        assert_match("cold_budget_resume", "LegacyDirect(Default)", &prog, &dyn_fin, &d_fin, CheckConfig::default());
 
         let (_, i_mod) = DiffHarness::compile_loaded(&prog, CompileOptions::ir_default());
         let (i_fin, i_exits) = h.run_quench_resuming(&i_mod, &prog, entry, &init, &ram, false, 200);

@@ -22,7 +22,7 @@ pub fn compile_layout(
     progress: impl Fn(usize, usize) + Sync,
 ) -> CompiledImage {
     match (options.pipeline, options.target) {
-        (CompilePipeline::Direct, HostArch::X86_64) => emit_x64::compile_layout(
+        (CompilePipeline::LegacyDirect, HostArch::X86_64) => emit_x64::compile_layout(
             program_id,
             layout,
             raw,
@@ -31,7 +31,7 @@ pub fn compile_layout(
             options,
             progress,
         ),
-        (CompilePipeline::Direct, HostArch::AArch64) => emit_a64::compile_layout(
+        (CompilePipeline::LegacyDirect, HostArch::AArch64) => emit_a64::compile_layout(
             program_id,
             layout,
             raw,
@@ -71,7 +71,7 @@ pub fn compile_program(
     progress: impl Fn(usize, usize) + Sync,
 ) -> CompiledImage {
     match (options.pipeline, options.target) {
-        (CompilePipeline::Direct, HostArch::X86_64) => emit_x64::compile_program(
+        (CompilePipeline::LegacyDirect, HostArch::X86_64) => emit_x64::compile_program(
             program_id,
             text_hash,
             program,
@@ -79,7 +79,7 @@ pub fn compile_program(
             options,
             progress,
         ),
-        (CompilePipeline::Direct, HostArch::AArch64) => emit_a64::compile_program(
+        (CompilePipeline::LegacyDirect, HostArch::AArch64) => emit_a64::compile_program(
             program_id,
             text_hash,
             program,

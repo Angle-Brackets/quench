@@ -92,9 +92,9 @@ cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-c
 # Benchmark lazy on-demand per-function compile latency & warm steady-state execution
 cargo run --release -p quench-cli -- bench --lazy --pipeline both
 
-# Compile a raw guest binary to a QUENCH01 cache file (add --ir or --pipeline ir for Stage 2 IR)
+# Compile a raw guest binary to a QUENCH01 cache file (defaults to Stage 2 IR; add --legacy-direct for Stage 1 emitters)
 cargo run --release -p quench-cli -- compile code.bin -o code.qnc --base 0x00100000 --entry 0x00100000 --target native
-cargo run --release -p quench-cli -- compile code.bin -o code_ir.qnc --base 0x00100000 --entry 0x00100000 --target native --ir
+cargo run --release -p quench-cli -- compile code.bin -o code_legacy.qnc --base 0x00100000 --entry 0x00100000 --target native --legacy-direct
 
 # Opt-in Turbo / Fastmem compilation (4 GiB arena or masked window)
 cargo run --release -p quench-cli -- compile code.bin -o code_turbo.qnc --base 0x00100000 --fastmem --no-budget --no-verify-ret
@@ -105,7 +105,7 @@ cargo run --release -p quench-cli -- inspect code.qnc
 
 ### Memory Modes & Turbo Options
 
-- **`CompilePipeline::{Direct, Ir}`** — Selectable compilation pipeline on `CompileOptions::with_pipeline(...)` and `LazyConfig::with_pipeline(...)` (defaults to `Direct` for backwards compatibility). Use `CompileOptions::ir_default()` or `CompileOptions::ir_turbo_fastmem(mask)` to run ARM32 → Micro-IR (`arch::arm32::lift`) → linear optimizer (`ir::opt`: copy/const folding, `ReadGuestGpr` CSE + forwarding, `LoadFusedAlu` on unmasked `Fastmem`, dead-flag & dead-write elimination, `PageTable` single-direction `page_group` coalescing) → `HotRegCache` + loop-locked promotion (`ir::regalloc`) → shared `backend::{ir_x64, ir_a64}` backends. Both pipelines share the exact `ExecContext` ABI (`ir_spill: [u64; 8]` appended at offset `832`, offsets `0..832` unchanged), `RuntimeStubs`, `ICacheSlot`, `OverrideFn`/`call_original`, `JitSlab` lazy fallback, and `QUENCH01` `FORMAT_VERSION = 1` cache format.
+- **`CompilePipeline::{Ir, LegacyDirect}`** — Selectable compilation pipeline on `CompileOptions::with_pipeline(...)` and `LazyConfig::with_pipeline(...)` (**defaults to `Ir`**; `CompileOptions::default()`, `CompileOptions::turbo_fastmem(mask)`, `LazyConfig::default()`, and `quench-cli` all default to `Ir`). `Ir` runs ARM32 → Micro-IR (`arch::arm32::lift`) → linear optimizer (`ir::opt`: copy/const folding, `ReadGuestGpr` CSE + forwarding, `LoadFusedAlu` on unmasked `Fastmem`, dead-flag & dead-write elimination, `PageTable` single-direction `page_group` coalescing) → `HotRegCache` + loop-locked promotion (`ir::regalloc`) → shared `backend::{ir_x64, ir_a64}` backends. The Stage 1 emitters remain selectable via `CompilePipeline::LegacyDirect`, `CompileOptions::legacy_direct_default()`, `CompileOptions::legacy_direct_turbo_fastmem(mask)`, or CLI `--pipeline legacy-direct` / `--legacy-direct` (alias: `direct`). Both pipelines share the exact `ExecContext` ABI (`ir_spill: [u64; 8]` appended at offset `832`, offsets `0..832` unchanged), `RuntimeStubs`, `ICacheSlot`, `OverrideFn`/`call_original`, `JitSlab` lazy fallback, and `QUENCH01` `FORMAT_VERSION = 1` cache format.
 - **`CompileOptions::default()`** — 100% bit-exact ARMv6K + Thumb-1 + VFPv2 semantics with `MemoryMode::PageTable`, `emit_vfp_vectors: true`, `emit_budget_checks: true`, `verify_return_pc: true`, and `emit_stale_checks: true`.
 - **`MemoryMode::Fastmem { mask: None }`** — Maps guest addresses directly onto a contiguous 4 GiB (+ 64 KiB guard tail) `FastmemArena` reservation, collapsing every software page-table lookup into a single native indexed load/store.
 - **`MemoryMode::Fastmem { mask: Some(m) }`** — Wraps addresses into a power-of-two arena window (`addr & m`). Unaligned multi-byte scalar accesses require at least 4 trailing mapped/guard bytes past `m + 1`.
@@ -311,7 +311,7 @@ Verified in CI run `51826420439` (`9af73c3`; **4/4 jobs passing**: `macos-latest
 ## Staged Roadmap
 
 - **Stage 1 (Done):** Direct ARMv6K + Thumb-1 + VFPv2 → `x86_64` / `aarch64` compilation, recursive-descent CFG discovery, `QUENCH01` caching, cross-platform W→RX runtime, native override hooks, `quench-cli`.
-- **Stage 2 (Done):** Guest-ISA-agnostic 64-GPR flat basic-block micro-IR (`ir::{mod, opt, regalloc}`), ARMv6K + Thumb-1 + VFPv2 lifter (`arch::arm32::lift`), dual shared IR backends (`backend::{ir_x64, ir_a64}`), `HotRegCache` + loop-locked promotion, `page_group` coalescing, `LoadFusedAlu`, `CompilePipeline::{Direct, Ir}` (lazy + CLI `--pipeline`/`--ir`), differential oracle + 220-program fuzzer.
+- **Stage 2 (Done):** Guest-ISA-agnostic 64-GPR flat basic-block micro-IR (`ir::{mod, opt, regalloc}`), ARMv6K + Thumb-1 + VFPv2 lifter (`arch::arm32::lift`), dual shared IR backends (`backend::{ir_x64, ir_a64}`), `HotRegCache` + loop-locked promotion, `page_group` coalescing, `LoadFusedAlu`, `CompilePipeline::{Ir, LegacyDirect}` (`Ir` default, `LegacyDirect` selectable via `--pipeline legacy-direct` / `--legacy-direct` or alias `direct`), differential oracle + 220-program fuzzer.
 - **Stage 3:** MIPS I/III frontend (PS1 / N64 class targets).
 - **Stage 4:** PowerPC 32-bit Gekko frontend (GameCube class targets).
 

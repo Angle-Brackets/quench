@@ -1,10 +1,12 @@
 //! **Quench** — fast, zero-C-compiler in-process Ahead-of-Time (AOT)
 //! binary-to-binary micro-compiler for console static recompilation.
 //!
-//! Stage 1 provides direct ARMv6K + Thumb-1 + VFPv2 -> `x86_64` / `aarch64`
-//! compilation, recursive-descent CFG discovery, position-independent
-//! `QUENCH01` caching, cross-platform W->RX executable memory management,
-//! and native Rust override hooks.
+//! Stage 2 flat basic-block micro-IR is the default pipeline (`CompilePipeline::Ir`),
+//! with optimizer, hot-register cache, and shared `x86_64` / `aarch64` backends.
+//! Stage 1 legacy direct ARMv6K + Thumb-1 + VFPv2 -> `x86_64` / `aarch64` emitters
+//! remain selectable via `CompilePipeline::LegacyDirect`. Both share recursive-descent
+//! CFG discovery, position-independent `QUENCH01` caching, cross-platform W->RX
+//! executable memory management, lazy fallback, and native Rust override hooks.
 
 pub mod arch;
 pub mod backend;

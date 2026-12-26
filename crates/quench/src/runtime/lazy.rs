@@ -131,7 +131,7 @@ pub struct LazyConfig {
     pub record_hints: bool,
     /// Fastmem address mask when loading a masked-fastmem v1 cache from disk without an in-memory mask.
     pub fastmem_mask: Option<u32>,
-    /// Code generation pipeline used for lazily compiled functions (default: [`CompilePipeline::Direct`]).
+    /// Code generation pipeline used for lazily compiled functions (default: [`CompilePipeline::Ir`]).
     pub pipeline: CompilePipeline,
     /// Fault-free guest instruction source (default: [`CodeReader::PageTable`]).
     pub reader: CodeReader,
@@ -149,7 +149,7 @@ impl Default for LazyConfig {
             emit_vfp_vectors: true,
             record_hints: true,
             fastmem_mask: None,
-            pipeline: CompilePipeline::Direct,
+            pipeline: CompilePipeline::Ir,
             reader: CodeReader::PageTable,
         }
     }
@@ -248,7 +248,7 @@ impl Default for LazyConfigParams {
             emit_vfp_vectors: true,
             record_hints: true,
             fastmem_mask: None,
-            pipeline: CompilePipeline::Direct,
+            pipeline: CompilePipeline::Ir,
         }
     }
 }
@@ -670,7 +670,7 @@ impl LazyRuntime {
         }
 
         let unpatched = match (options.pipeline, host_arch) {
-            (CompilePipeline::Direct, HostArch::X86_64) => {
+            (CompilePipeline::LegacyDirect, HostArch::X86_64) => {
                 let mut labels: Vec<u32> = explored.func.labels.into_iter().collect();
                 if !labels.contains(&addr) {
                     labels.push(addr);
@@ -685,7 +685,7 @@ impl LazyRuntime {
                 )
                 .map(UnpatchedLazyFn::X64)
             }
-            (CompilePipeline::Direct, HostArch::AArch64) => {
+            (CompilePipeline::LegacyDirect, HostArch::AArch64) => {
                 let mut labels: Vec<u32> = explored.func.labels.into_iter().collect();
                 if !labels.contains(&addr) {
                     labels.push(addr);

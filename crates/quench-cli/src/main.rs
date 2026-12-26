@@ -112,8 +112,9 @@ SUBCOMMANDS:
         benchmark discovery and compilation throughput.
           --size-mb <N>          Synthetic guest code size in MiB (default: 4)
           --target <T>           native | x64 | a64 | both (default: native)
-          --pipeline <P>         direct | ir | both (default: direct)
+          --pipeline <P>         ir | legacy-direct | both (default: ir; alias: direct)
           --ir                   Shorthand for --pipeline ir
+          --legacy-direct        Shorthand for --pipeline legacy-direct
           --threads <N>          Worker thread count (default: platform auto)
           --compare-cc           Compare compile time & kernel exec speed vs GCC/Clang
           --cc <gcc|clang>       Primary C compiler (default: auto-detect gcc then clang)
@@ -126,8 +127,9 @@ SUBCOMMANDS:
           --base <addr>          Guest .text base address (default: 0x00100000)
           --entry <addr>         Guest entry address (default: same as --base)
           --target <T>           native | x64 | a64 (default: native)
-          --pipeline <P>         direct | ir (default: direct)
+          --pipeline <P>         ir | legacy-direct (default: ir; alias: direct)
           --ir                   Shorthand for --pipeline ir
+          --legacy-direct        Shorthand for --pipeline legacy-direct
           --program-id <id>      64-bit program ID tag (default: 0x0)
           --threads <N>          Worker thread count (default: platform auto)
           --no-fold-literals     Disable PC-relative literal-pool constant folding
@@ -215,7 +217,7 @@ impl TargetSpec {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PipelineSpec {
-    Direct,
+    LegacyDirect,
     Ir,
     Both,
 }
@@ -223,30 +225,30 @@ enum PipelineSpec {
 impl PipelineSpec {
     fn parse(s: &str, allow_both: bool) -> Result<Self, String> {
         match s {
-            "direct" => Ok(Self::Direct),
             "ir" => Ok(Self::Ir),
+            "legacy-direct" | "direct" | "legacy" => Ok(Self::LegacyDirect),
             "both" if allow_both => Ok(Self::Both),
             _ if allow_both => Err(format!(
-                "invalid --pipeline '{s}' (expected direct, ir, or both)"
+                "invalid --pipeline '{s}' (expected ir, legacy-direct, or both)"
             )),
             _ => Err(format!(
-                "invalid --pipeline '{s}' (expected direct or ir)"
+                "invalid --pipeline '{s}' (expected ir or legacy-direct)"
             )),
         }
     }
 
     fn resolve(self) -> &'static [CompilePipeline] {
         match self {
-            Self::Direct => &[CompilePipeline::Direct],
+            Self::LegacyDirect => &[CompilePipeline::LegacyDirect],
             Self::Ir => &[CompilePipeline::Ir],
-            Self::Both => &[CompilePipeline::Direct, CompilePipeline::Ir],
+            Self::Both => &[CompilePipeline::LegacyDirect, CompilePipeline::Ir],
         }
     }
 }
 
 fn pipeline_label(pipeline: CompilePipeline) -> &'static str {
     match pipeline {
-        CompilePipeline::Direct => "direct",
+        CompilePipeline::LegacyDirect => "legacy-direct",
         CompilePipeline::Ir => "ir",
     }
 }
@@ -261,7 +263,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut base = DEFAULT_BASE;
     let mut entry: Option<u32> = None;
     let mut target = TargetSpec::Native;
-    let mut pipeline = PipelineSpec::Direct;
+    let mut pipeline = PipelineSpec::Ir;
     let mut program_id: u64 = 0;
     let mut threads: Option<usize> = None;
     let mut fold_literals = true;
@@ -296,6 +298,9 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             "--ir" => {
                 pipeline = PipelineSpec::Ir;
+            }
+            "--legacy-direct" => {
+                pipeline = PipelineSpec::LegacyDirect;
             }
             "--program-id" => {
                 program_id = parse_u64(next_arg(args, &mut i, a)?, "--program-id")?;
@@ -486,7 +491,7 @@ const MAX_BENCH_SIZE_MB: usize = 256;
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut size_mb: usize = 4;
     let mut target = TargetSpec::Native;
-    let mut pipeline = PipelineSpec::Direct;
+    let mut pipeline = PipelineSpec::Ir;
     let mut threads: Option<usize> = None;
     let mut compare_cc = false;
     let mut cc_override: Option<String> = None;
@@ -515,6 +520,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--ir" => {
                 pipeline = PipelineSpec::Ir;
+            }
+            "--legacy-direct" => {
+                pipeline = PipelineSpec::LegacyDirect;
             }
             "--threads" => {
                 let n = parse_usize(next_arg(args, &mut i, a)?, "--threads")?;
@@ -2704,7 +2712,7 @@ fn run_exec_compare(
     let s2_direct = compile_bench_set(
         &s2_prog,
         native_arch,
-        CompilePipeline::Direct,
+        CompilePipeline::LegacyDirect,
         threads,
         s2_addrs,
         &ram_init,

@@ -1658,7 +1658,8 @@ impl DiffHarness {
             );
         }
 
-        let (_, direct_def) = Self::compile_loaded(program, CompileOptions::default());
+        let (_, direct_def) =
+            Self::compile_loaded(program, CompileOptions::legacy_direct_default());
         let d_def = self.run_quench(
             &direct_def,
             program,
@@ -1668,7 +1669,7 @@ impl DiffHarness {
             MemoryMode::PageTable,
             false,
         );
-        assert_match(label, "Direct(Default)", program, &dyn_snap, &d_def, cfg);
+        assert_match(label, "LegacyDirect(Default)", program, &dyn_snap, &d_def, cfg);
 
         let (_, ir_def) = Self::compile_loaded(program, CompileOptions::ir_default());
         let i_def = self.run_quench(
@@ -1711,7 +1712,7 @@ impl DiffHarness {
                 ..cfg
             };
             let (_, direct_turbo) =
-                Self::compile_loaded(program, CompileOptions::turbo_fastmem(None));
+                Self::compile_loaded(program, CompileOptions::legacy_direct_turbo_fastmem(None));
             let d_turbo = self.run_quench(
                 &direct_turbo,
                 program,
@@ -1721,7 +1722,7 @@ impl DiffHarness {
                 MemoryMode::Fastmem { mask: None },
                 false,
             );
-            assert_match(label, "Direct(Turbo)", program, &dyn_snap, &d_turbo, turbo_cfg);
+            assert_match(label, "LegacyDirect(Turbo)", program, &dyn_snap, &d_turbo, turbo_cfg);
 
             let (_, ir_turbo) =
                 Self::compile_loaded(program, CompileOptions::ir_turbo_fastmem(None));

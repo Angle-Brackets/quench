@@ -73,11 +73,11 @@ pub enum MemoryMode {
 /// Code generation pipeline used by Quench.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompilePipeline {
-    /// Stage 1 direct guest-to-host emitters (`emit_x64` / `emit_a64`).
+    /// Stage 2 flat basic-block micro-IR with optimizer and hot-register cache (default).
     #[default]
-    Direct,
-    /// Stage 2 flat basic-block micro-IR with optimizer and hot-register cache.
     Ir,
+    /// Stage 1 legacy direct ARM32-to-host emitters (`emit_x64` / `emit_a64`).
+    LegacyDirect,
 }
 
 /// Compilation knobs controlling target backend, optimizations, and threading.
@@ -85,7 +85,7 @@ pub enum CompilePipeline {
 pub struct CompileOptions {
     /// Target host backend (`HostArch::native()` by default).
     pub target: HostArch,
-    /// Code generation pipeline (`CompilePipeline::Direct` by default).
+    /// Code generation pipeline (`CompilePipeline::Ir` by default).
     pub pipeline: CompilePipeline,
     /// Fold PC-relative loads from immutable `.text` literal pools into immediate moves.
     pub fold_text_literals: bool,
@@ -107,7 +107,7 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             target: HostArch::native().unwrap_or(HostArch::X86_64),
-            pipeline: CompilePipeline::Direct,
+            pipeline: CompilePipeline::Ir,
             fold_text_literals: true,
             emit_vfp_vectors: true,
             threads: None,
@@ -155,7 +155,7 @@ impl CompileOptions {
     pub fn turbo_fastmem(mask: Option<u32>) -> Self {
         Self {
             target: HostArch::native().unwrap_or(HostArch::X86_64),
-            pipeline: CompilePipeline::Direct,
+            pipeline: CompilePipeline::Ir,
             fold_text_literals: true,
             emit_vfp_vectors: false,
             threads: None,
@@ -172,14 +172,24 @@ impl CompileOptions {
         self
     }
 
-    /// Default options configured to compile through [`CompilePipeline::Ir`].
+    /// Default options configured to compile through [`CompilePipeline::Ir`] (now the default).
     pub fn ir_default() -> Self {
-        Self::default().with_pipeline(CompilePipeline::Ir)
+        Self::default()
     }
 
-    /// Turbo fastmem options configured to compile through [`CompilePipeline::Ir`].
+    /// Turbo fastmem options configured to compile through [`CompilePipeline::Ir`] (now the default).
     pub fn ir_turbo_fastmem(mask: Option<u32>) -> Self {
-        Self::turbo_fastmem(mask).with_pipeline(CompilePipeline::Ir)
+        Self::turbo_fastmem(mask)
+    }
+
+    /// Default options configured to compile through [`CompilePipeline::LegacyDirect`].
+    pub fn legacy_direct_default() -> Self {
+        Self::default().with_pipeline(CompilePipeline::LegacyDirect)
+    }
+
+    /// Turbo fastmem options configured to compile through [`CompilePipeline::LegacyDirect`].
+    pub fn legacy_direct_turbo_fastmem(mask: Option<u32>) -> Self {
+        Self::turbo_fastmem(mask).with_pipeline(CompilePipeline::LegacyDirect)
     }
 }
 
@@ -447,7 +457,7 @@ impl LoadedModule {
             MemoryMode::Fastmem { mask } => mask,
             MemoryMode::PageTable => None,
         };
-        let config = if config.pipeline == CompilePipeline::Direct {
+        let config = if config.pipeline == CompilePipeline::default() {
             config.with_pipeline(options.pipeline)
         } else {
             config

@@ -290,7 +290,7 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
             CompileOptions {
                 target: HostArch::AArch64,
                 threads: Some(1),
-                ..CompileOptions::default()
+                ..CompileOptions::legacy_direct_default()
             },
         ),
         (
@@ -299,7 +299,7 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
                 target: HostArch::AArch64,
                 threads: Some(1),
                 memory_mode: MemoryMode::Fastmem { mask: None },
-                ..CompileOptions::default()
+                ..CompileOptions::legacy_direct_default()
             },
         ),
         (
@@ -310,7 +310,7 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
                 memory_mode: MemoryMode::Fastmem {
                     mask: Some(0x00FF_FFFF),
                 },
-                ..CompileOptions::default()
+                ..CompileOptions::legacy_direct_default()
             },
         ),
         (
@@ -318,12 +318,7 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
             CompileOptions {
                 target: HostArch::AArch64,
                 threads: Some(1),
-                emit_vfp_vectors: false,
-                memory_mode: MemoryMode::Fastmem { mask: None },
-                emit_budget_checks: false,
-                verify_return_pc: false,
-                emit_stale_checks: false,
-                ..CompileOptions::default()
+                ..CompileOptions::legacy_direct_turbo_fastmem(None)
             },
         ),
     ];

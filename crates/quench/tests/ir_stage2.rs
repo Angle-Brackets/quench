@@ -830,7 +830,7 @@ fn assert_direct_eq_ir(
     init_ram: &RamInit,
     opts: CompileOptions,
 ) -> ExecSnapshot {
-    let direct_opts = opts.with_pipeline(CompilePipeline::Direct);
+    let direct_opts = opts.with_pipeline(CompilePipeline::LegacyDirect);
     let ir_opts = opts.with_pipeline(CompilePipeline::Ir);
     let (_, direct_mod) = compile_loaded_with_opts(program, &[], direct_opts);
     let (_, ir_mod) = compile_loaded_with_opts(program, &[], ir_opts);
@@ -1574,8 +1574,22 @@ fn diff_override_plugin_state_stale_svc_budget_and_cache_roundtrip() {
     );
     IR_OVR_TARGET.store(ovr_target, Ordering::Relaxed);
 
-    // Override + PluginState + call_original (Direct == Ir).
-    let (_, d_ovr) = compile_loaded_with_opts(&program, &[ovr_target], CompileOptions::default());
+    // Override + PluginState + call_original (LegacyDirect == Ir) + default pipeline checks.
+    assert_eq!(CompilePipeline::default(), CompilePipeline::Ir);
+    assert_eq!(CompileOptions::default().pipeline, CompilePipeline::Ir);
+    assert_eq!(CompileOptions::turbo_fastmem(None).pipeline, CompilePipeline::Ir);
+    assert_eq!(LazyConfig::default().pipeline, CompilePipeline::Ir);
+    assert_eq!(
+        CompileOptions::legacy_direct_default().pipeline,
+        CompilePipeline::LegacyDirect
+    );
+    assert_eq!(
+        CompileOptions::legacy_direct_turbo_fastmem(None).pipeline,
+        CompilePipeline::LegacyDirect
+    );
+
+    let (_, d_ovr) =
+        compile_loaded_with_opts(&program, &[ovr_target], CompileOptions::legacy_direct_default());
     let (ir_img, mut ir_ovr) =
         compile_loaded_with_opts(&program, &[ovr_target], CompileOptions::ir_default());
     let d_ovr = d_ovr
@@ -3052,8 +3066,11 @@ fn reg_partial_flag_fusion_and_budget_live_flags() {
         if budget == 2 {
             // `BudgetCheck::flags_read()` is intentionally `FlagMask::NONE`, so dead flags
             // entering a counted loop's `BudgetCheck` are elided under IR.
-            let (_, direct_mod) =
-                compile_loaded_with_opts(&program, &[], opts.with_pipeline(CompilePipeline::Direct));
+            let (_, direct_mod) = compile_loaded_with_opts(
+                &program,
+                &[],
+                opts.with_pipeline(CompilePipeline::LegacyDirect),
+            );
             let (_, ir_mod) =
                 compile_loaded_with_opts(&program, &[], opts.with_pipeline(CompilePipeline::Ir));
             let d = run_one(&direct_mod, dead_flag_loop_fn, &init, &ram, opts.memory_mode);

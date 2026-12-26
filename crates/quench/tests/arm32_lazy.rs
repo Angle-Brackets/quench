@@ -1139,7 +1139,7 @@ fn lazy_slab_exhaustion_and_gc_stress() {
     for i in 0..NUM_FNS {
         let fn_addr = b_stress.addr();
         let seed = (i as u32) + 1;
-        b_stress.arm(dp_imm(AL, OP_MOV, false, 0, 0, seed & 0xFF, 0));
+        b_stress.arm(dp_imm(AL, OP_ADD, false, 7, 0, seed & 0xFF, 0));
         let mut expected = seed & 0xFF;
         // Unrolled non-trivial ALU chain so each compiled function is ~0.5-1 KiB native code.
         for step in 0..ALU_STEPS {
@@ -1245,7 +1245,7 @@ fn lazy_reclaim_slabs_clears_icache_regression() {
     for i in 0..NUM_FNS {
         let fn_addr = b_stress.addr();
         let seed = (i as u32) + 1;
-        b_stress.arm(dp_imm(AL, OP_MOV, false, 0, 0, seed & 0xFF, 0));
+        b_stress.arm(dp_imm(AL, OP_ADD, false, 7, 0, seed & 0xFF, 0));
         let mut expected = seed & 0xFF;
         for step in 0..ALU_STEPS {
             let imm = ((i * 7 + step * 3) as u32 & 0x7F) + 1;

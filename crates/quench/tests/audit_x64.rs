@@ -970,7 +970,7 @@ fn audit_synthetic_x64_image_with_overrides_vfp_thumb_and_slowpaths() {
         fold_text_literals: true,
         emit_vfp_vectors: true,
         threads: None,
-        ..CompileOptions::default()
+        ..CompileOptions::legacy_direct_default()
     };
     let overrides = [arm_ovr, thumb_ovr | 1];
     let image = compile_program(0xCAFE_BABE, 0x1234_5678, &program, &overrides, options, |_, _| {});
@@ -1086,13 +1086,13 @@ fn audit_fastmem_and_turbo_x64_images() {
     };
 
     for options in [
-        CompileOptions::default(),
-        CompileOptions::turbo_fastmem(None),
+        CompileOptions::legacy_direct_default(),
+        CompileOptions::legacy_direct_turbo_fastmem(None),
         CompileOptions {
             memory_mode: MemoryMode::Fastmem { mask: Some(0x00FF_FFFF) },
             emit_budget_checks: false,
             verify_return_pc: false,
-            ..CompileOptions::default()
+            ..CompileOptions::legacy_direct_default()
         },
     ] {
         let image = compile_program(0xDEAD_BEEF, 0xABCD_EF01, &program, &[], options, |_, _| {});

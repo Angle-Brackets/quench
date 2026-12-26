@@ -1,0 +1,97 @@
+name: AArch64 Long Fuzz
+
+on:
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: "Number of randomized 3-way Dynarmic fuzz cases (includes exclusives)"
+        required: false
+        default: "250000"
+        type: string
+      seed:
+        description: "Optional decimal u64 seed (blank = fresh OS entropy)"
+        required: false
+        default: ""
+        type: string
+      include_macos:
+        description: "Also run on macOS Apple Silicon (MAP_JIT)"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-arm64-fuzz:
+    name: Native Linux AArch64 Dynarmic Fuzz (${{ inputs.cases }} cases)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/quench-dynarmic-fuzz -> target"
+      - name: Install CMake, Ninja, and Boost
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libboost-dev
+      - name: Cache Dynarmic source and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/dynarmic-src
+            target/dynarmic-build
+          key: dynarmic-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/quench-dynarmic-fuzz/build.rs', 'crates/quench-dynarmic-fuzz/cpp/**') }}
+      - name: Run long native Linux AArch64 3-way Dynarmic fuzz
+        env:
+          INPUT_CASES: ${{ inputs.cases }}
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          if [ -n "$INPUT_SEED" ]; then
+            SEED="$INPUT_SEED"
+          else
+            SEED="$(python3 -c 'import secrets; print(secrets.randbits(64))')"
+          fi
+          echo "Running Linux AArch64 Dynarmic 3-way fuzz: cases=$INPUT_CASES seed=$SEED"
+          QUENCH_DYNARMIC_CASES="$INPUT_CASES" QUENCH_DYNARMIC_SEED="$SEED" \
+            cargo test --release --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml -- --nocapture
+
+  macos-arm64-fuzz:
+    name: Native macOS Apple Silicon Dynarmic Fuzz (${{ inputs.cases }} cases)
+    if: ${{ inputs.include_macos }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/quench-dynarmic-fuzz -> target"
+      - name: Install Ninja and Boost
+        run: |
+          brew install ninja boost
+          echo "BOOST_INCLUDE_DIR=$(brew --prefix boost)/include" >> "$GITHUB_ENV"
+      - name: Cache Dynarmic source and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/dynarmic-src
+            target/dynarmic-build
+          key: dynarmic-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/quench-dynarmic-fuzz/build.rs', 'crates/quench-dynarmic-fuzz/cpp/**') }}
+      - name: Run long native macOS Apple Silicon 3-way Dynarmic fuzz
+        env:
+          INPUT_CASES: ${{ inputs.cases }}
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          if [ -n "$INPUT_SEED" ]; then
+            SEED="$INPUT_SEED"
+          else
+            SEED="$(python3 -c 'import secrets; print(secrets.randbits(64))')"
+          fi
+          echo "Running macOS Apple Silicon Dynarmic 3-way fuzz: cases=$INPUT_CASES seed=$SEED"
+          QUENCH_DYNARMIC_CASES="$INPUT_CASES" QUENCH_DYNARMIC_SEED="$SEED" \
+            cargo test --release --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml -- --nocapture
