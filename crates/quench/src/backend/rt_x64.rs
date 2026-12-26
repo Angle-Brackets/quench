@@ -1,0 +1,961 @@
+//! Shared x86_64 runtime stubs, override wrapper, reloc patcher, cache helpers,
+//! and lazy unpatched function descriptor used by [`crate::backend::ir_x64`] and
+//! [`crate::runtime`].
+
+use crate::arch::arm32::abi::{offsets, EXIT_UNWIND};
+use crate::arch::arm32::discover::{build_origins, Segment};
+use crate::backend::x64::{
+    cc, AluOp, ShiftOp, X64Buf, R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI,
+    RDX, RSI, RSP, XMM3,
+};
+use crate::runtime::CompileOptions;
+
+pub(crate) const VFP_BASE_XMM: u8 = XMM3;
+pub(crate) const VFP_SLOTS: usize = 13;
+
+pub(crate) struct FxU32Map {
+    keys: Vec<u32>,
+    vals: Vec<u32>,
+    mask: usize,
+    len: usize,
+    max_key_val: Option<u32>,
+}
+
+impl FxU32Map {
+    pub(crate) const EMPTY: u32 = u32::MAX;
+
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        let slots = cap.saturating_mul(2).max(16).next_power_of_two();
+        Self {
+            keys: vec![Self::EMPTY; slots],
+            vals: vec![0; slots],
+            mask: slots - 1,
+            len: 0,
+            max_key_val: None,
+        }
+    }
+
+    #[inline(always)]
+    fn hash(k: u32) -> usize {
+        k.wrapping_mul(0x9E37_79B1) as usize
+    }
+
+    fn grow(&mut self) {
+        let new_slots = self.keys.len() * 2;
+        let new_mask = new_slots - 1;
+        let mut new_keys = vec![Self::EMPTY; new_slots];
+        let mut new_vals = vec![0; new_slots];
+        for (&k, &v) in self.keys.iter().zip(self.vals.iter()) {
+            if k == Self::EMPTY {
+                continue;
+            }
+            let mut idx = Self::hash(k) & new_mask;
+            while new_keys[idx] != Self::EMPTY {
+                idx = (idx + 1) & new_mask;
+            }
+            new_keys[idx] = k;
+            new_vals[idx] = v;
+        }
+        self.keys = new_keys;
+        self.vals = new_vals;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, k: u32) -> Option<u32> {
+        if k == Self::EMPTY {
+            return self.max_key_val;
+        }
+        let mut idx = Self::hash(k) & self.mask;
+        loop {
+            let cur = self.keys[idx];
+            if cur == k {
+                return Some(self.vals[idx]);
+            }
+            if cur == Self::EMPTY {
+                return None;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, k: u32) -> bool {
+        self.get(k).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: u32, v: u32) {
+        if k == Self::EMPTY {
+            self.max_key_val = Some(v);
+            return;
+        }
+        if (self.len + 1) * 2 > self.keys.len() {
+            self.grow();
+        }
+        let mut idx = Self::hash(k) & self.mask;
+        loop {
+            let cur = self.keys[idx];
+            if cur == k {
+                self.vals[idx] = v;
+                return;
+            }
+            if cur == Self::EMPTY {
+                self.keys[idx] = k;
+                self.vals[idx] = v;
+                self.len += 1;
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn insert_if_vacant(&mut self, k: u32, v: u32) {
+        if k == Self::EMPTY {
+            if self.max_key_val.is_none() {
+                self.max_key_val = Some(v);
+            }
+            return;
+        }
+        if (self.len + 1) * 2 > self.keys.len() {
+            self.grow();
+        }
+        let mut idx = Self::hash(k) & self.mask;
+        loop {
+            let cur = self.keys[idx];
+            if cur == k {
+                return;
+            }
+            if cur == Self::EMPTY {
+                self.keys[idx] = k;
+                self.vals[idx] = v;
+                self.len += 1;
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+pub(crate) struct AddrBitSet {
+    base: u32,
+    bit_len: usize,
+    words: Vec<u64>,
+    overflow: Vec<u32>,
+}
+
+impl AddrBitSet {
+    pub(crate) fn for_segment(text: &Segment) -> Self {
+        let bit_len = text.bytes.len().saturating_add(2);
+        Self {
+            base: text.base,
+            bit_len,
+            words: vec![0u64; bit_len.div_ceil(64).max(1)],
+            overflow: Vec::new(),
+        }
+    }
+
+    /// Zero-allocation bitset containing exactly one address key.
+    pub(crate) fn single(addr: u32) -> Self {
+        Self {
+            base: addr,
+            bit_len: 1,
+            words: Vec::new(),
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert(&mut self, addr: u32) {
+        if self.words.is_empty() && self.bit_len == 1 {
+            if addr == self.base {
+                return;
+            }
+            if !self.overflow.contains(&addr) {
+                self.overflow.push(addr);
+            }
+            return;
+        }
+        if addr >= self.base {
+            let off = (addr - self.base) as usize;
+            if off < self.bit_len {
+                self.words[off >> 6] |= 1u64 << (off & 63);
+                return;
+            }
+        }
+        if !self.overflow.contains(&addr) {
+            self.overflow.push(addr);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn contains(&self, addr: u32) -> bool {
+        if self.words.is_empty() && self.bit_len == 1 {
+            return addr == self.base || self.overflow.contains(&addr);
+        }
+        if addr >= self.base {
+            let off = (addr - self.base) as usize;
+            if off < self.bit_len {
+                return ((self.words[off >> 6] >> (off & 63)) & 1) != 0;
+            }
+        }
+        self.overflow.contains(&addr)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn and_eax_imm32(buf: &mut X64Buf, imm: u32) {
+    buf.emit_u8(0x25);
+    buf.emit_u32(imm);
+}
+
+/// Short 5-byte `cmp eax, imm32` encoding (`0x3D id`).
+#[inline(always)]
+pub(crate) fn cmp_eax_imm32(buf: &mut X64Buf, imm: u32) {
+    buf.emit_u8(0x3D);
+    buf.emit_u32(imm);
+}
+
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StubId {
+    #[allow(dead_code)]
+    SyncOut,
+    #[allow(dead_code)]
+    SyncIn,
+    SlowRead8,
+    SlowRead16,
+    SlowRead32,
+    SlowWrite8,
+    SlowWrite16,
+    SlowWrite32,
+    IndirectCall,
+    IndirectJump,
+    Interpret,
+    #[allow(dead_code)]
+    MediaParallel,
+    #[allow(dead_code)]
+    VfpVector,
+    #[allow(dead_code)]
+    VfpToInt,
+    ShiftLslC,
+    ShiftLsrC,
+    ShiftAsrC,
+    ShiftRorC,
+    StaleCheck,
+}
+
+pub(crate) struct RuntimeStubs {
+    pub(crate) enter: usize,
+    pub(crate) sync_out: usize,
+    pub(crate) sync_in: usize,
+    pub(crate) slow_read8: usize,
+    pub(crate) slow_read16: usize,
+    pub(crate) slow_read32: usize,
+    pub(crate) slow_write8: usize,
+    pub(crate) slow_write16: usize,
+    pub(crate) slow_write32: usize,
+    pub(crate) indirect_call: usize,
+    pub(crate) indirect_jump: usize,
+    pub(crate) interpret: usize,
+    pub(crate) media_parallel: usize,
+    pub(crate) vfp_vector: usize,
+    pub(crate) vfp_to_int: usize,
+    pub(crate) shift_lsl_c: usize,
+    pub(crate) shift_lsr_c: usize,
+    pub(crate) shift_asr_c: usize,
+    pub(crate) shift_ror_c: usize,
+    pub(crate) stale_check: usize,
+}
+
+impl RuntimeStubs {
+    pub(crate) fn byte_of(&self, id: StubId) -> usize {
+        match id {
+            StubId::SyncOut => self.sync_out,
+            StubId::SyncIn => self.sync_in,
+            StubId::SlowRead8 => self.slow_read8,
+            StubId::SlowRead16 => self.slow_read16,
+            StubId::SlowRead32 => self.slow_read32,
+            StubId::SlowWrite8 => self.slow_write8,
+            StubId::SlowWrite16 => self.slow_write16,
+            StubId::SlowWrite32 => self.slow_write32,
+            StubId::IndirectCall => self.indirect_call,
+            StubId::IndirectJump => self.indirect_jump,
+            StubId::Interpret => self.interpret,
+            StubId::MediaParallel => self.media_parallel,
+            StubId::VfpVector => self.vfp_vector,
+            StubId::VfpToInt => self.vfp_to_int,
+            StubId::ShiftLslC => self.shift_lsl_c,
+            StubId::ShiftLsrC => self.shift_lsr_c,
+            StubId::ShiftAsrC => self.shift_asr_c,
+            StubId::ShiftRorC => self.shift_ror_c,
+            StubId::StaleCheck => self.stale_check,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RelocKind {
+    StubJmp(StubId),
+    StubCall(StubId),
+    DirectCall(u32),
+    DirectTailJump(u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Reloc {
+    pub local_disp_pos: u32,
+    pub kind: RelocKind,
+}
+
+
+// Shared Runtime Stubs Emitter
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+pub(crate) fn emit_stmxcsr_scratch_buf(buf: &mut X64Buf) {
+    // stmxcsr dword ptr [rbx + SCRATCH_FP]
+    buf.emit_u8(0x0F);
+    buf.emit_u8(0xAE);
+    buf.emit_u8(0x9B);
+    buf.emit_u32((offsets::SCRATCH_FP as i32) as u32);
+}
+
+#[inline(always)]
+pub(crate) fn emit_ldmxcsr_scratch_buf(buf: &mut X64Buf) {
+    // ldmxcsr dword ptr [rbx + SCRATCH_FP]
+    buf.emit_u8(0x0F);
+    buf.emit_u8(0xAE);
+    buf.emit_u8(0x93);
+    buf.emit_u32((offsets::SCRATCH_FP as i32) as u32);
+}
+
+/// Syncs x86_64 MXCSR FTZ/DAZ/RC from guest `FPSCR` held in `eax`
+/// (clobbers ONLY `rcx`, `rdx`, `r10`; preserves `rdi`, `rsi`, `r8`, `r9`, `r11`).
+pub(crate) fn emit_sync_mxcsr_from_eax(buf: &mut X64Buf) {
+    emit_stmxcsr_scratch_buf(buf);
+    buf.ldr_r32_mem(RCX, RBX, offsets::SCRATCH_FP as i32);
+    buf.alu_r32_imm32(AluOp::And, RCX, !0xE040u32 as i32);
+    buf.mov_r32_imm32(RDX, 0x8040);
+    buf.mov_r32_imm32(R10, 0);
+    buf.test_r32_imm32(RAX, 1 << 24);
+    buf.cmovcc_r32_r32(cc::Z, RDX, R10);
+    buf.alu_r32_r32(AluOp::Or, RCX, RDX);
+    // Map ARM RMode FPSCR[23:22] (00=RN, 01=+Inf, 10=-Inf, 11=RZ)
+    // to x86 MXCSR RC[14:13]   (00=RN, 01=-Inf, 10=+Inf, 11=RZ) by swapping the 2 bits.
+    buf.mov_r32_r32(RDX, RAX);
+    buf.shift_r32_imm(ShiftOp::Shr, RDX, 22);
+    buf.alu_r32_imm32(AluOp::And, RDX, 3);
+    buf.mov_r32_r32(R10, RDX);
+    buf.alu_r32_imm32(AluOp::And, RDX, 1);
+    buf.shift_r32_imm(ShiftOp::Shl, RDX, 1);
+    buf.shift_r32_imm(ShiftOp::Shr, R10, 1);
+    buf.alu_r32_r32(AluOp::Or, RDX, R10);
+    buf.shift_r32_imm(ShiftOp::Shl, RDX, 13);
+    buf.alu_r32_r32(AluOp::Or, RCX, RDX);
+    buf.str_r32_mem(RCX, RBX, offsets::SCRATCH_FP as i32);
+    emit_ldmxcsr_scratch_buf(buf);
+}
+
+/// Syncs x86_64 MXCSR FTZ/DAZ/RC from `*ctx.fpscr`
+/// (clobbers ONLY `rax`, `rcx`, `rdx`, `r10`; preserves `rdi`, `rsi`, `r8`, `r9`, `r11`).
+pub(crate) fn emit_sync_mxcsr_from_fpscr(buf: &mut X64Buf) {
+    buf.ldr_r64_mem(RAX, RBX, offsets::CTX_FPSCR as i32);
+    buf.ldr_r32_mem(RAX, RAX, 0);
+    emit_sync_mxcsr_from_eax(buf);
+}
+
+#[inline(always)]
+pub(crate) fn emit_save_host_mxcsr_buf(buf: &mut X64Buf) {
+    emit_stmxcsr_scratch_buf(buf);
+    buf.ldr_r32_mem(RAX, RBX, offsets::SCRATCH_FP as i32);
+    buf.str_r32_mem(RAX, RBX, offsets::HOST_MXCSR as i32);
+}
+
+#[inline(always)]
+pub(crate) fn emit_restore_host_mxcsr_buf(buf: &mut X64Buf) {
+    // ldmxcsr dword ptr [rbx + HOST_MXCSR]
+    buf.emit_u8(0x0F);
+    buf.emit_u8(0xAE);
+    buf.emit_u8(0x93);
+    buf.emit_u32((offsets::HOST_MXCSR as i32) as u32);
+}
+
+#[allow(dead_code)]
+pub(crate) struct X64StubHeader {
+    pub bytes: Vec<u8>,
+    pub enter_offset: u32,
+    pub stubs: RuntimeStubs,
+}
+
+#[allow(dead_code)]
+pub(crate) fn emit_stub_header(options: CompileOptions) -> X64StubHeader {
+    let mut buf = X64Buf::with_capacity(4096);
+    let stubs = emit_runtime_stubs(&mut buf, options.emit_budget_checks);
+    X64StubHeader {
+        enter_offset: stubs.enter as u32,
+        bytes: buf.into_bytes(),
+        stubs,
+    }
+}
+
+pub(crate) fn patch_relocs(
+    buf: &mut X64Buf,
+    stubs: &RuntimeStubs,
+    prologue_bytes: &FxU32Map,
+    body_bytes: &FxU32Map,
+    relocs: impl IntoIterator<Item = (usize, RelocKind)>,
+) {
+    for (disp_pos, kind) in relocs {
+        let target_byte = match kind {
+            RelocKind::StubJmp(s) | RelocKind::StubCall(s) => stubs.byte_of(s),
+            RelocKind::DirectCall(t_key) => prologue_bytes
+                .get(t_key)
+                .map(|v| v as usize)
+                .unwrap_or(stubs.indirect_call),
+            RelocKind::DirectTailJump(t_key) => body_bytes
+                .get(t_key)
+                .map(|v| v as usize)
+                .unwrap_or(stubs.indirect_jump),
+        };
+        buf.patch_rel32(disp_pos, target_byte);
+    }
+}
+
+pub(crate) fn finalize_entries_and_origins(
+    text: &Segment,
+    mut entries_raw: Vec<(u32, u8, u32, u32)>,
+    functions_spans: &[(u32, Vec<(u32, u32)>)],
+) -> (Vec<(u32, u32)>, crate::binary::OriginData) {
+    // Highest priority (override > entry > non-entry) wins deterministically for each key.
+    entries_raw.sort_unstable_by_key(|&(k, prio, _, owner)| (k, prio, owner));
+    let mut entries = Vec::with_capacity(entries_raw.len());
+    let mut entry_owners = Vec::with_capacity(entries_raw.len());
+    for (k, _prio, byte_off, owner) in entries_raw {
+        if let Some((prev_k, prev_off)) = entries.last_mut() {
+            if *prev_k == k {
+                *prev_off = byte_off;
+                *entry_owners.last_mut().unwrap() = owner;
+                continue;
+            }
+        }
+        entries.push((k, byte_off));
+        entry_owners.push(owner);
+    }
+    let origins = build_origins(text, functions_spans, &entry_owners);
+    (entries, origins)
+}
+
+pub(crate) fn emit_runtime_stubs(buf: &mut X64Buf, emit_budget_checks: bool) -> RuntimeStubs {
+    emit_runtime_stubs_with_pins(buf, emit_budget_checks, true)
+}
+
+pub(crate) fn emit_runtime_stubs_with_pins(
+    buf: &mut X64Buf,
+    emit_budget_checks: bool,
+    sync_arm32_pins: bool,
+) -> RuntimeStubs {
+    let r14_off = if emit_budget_checks { offsets::CTX_BUDGET } else { offsets::CTX_DEPTH };
+    // 1. sync_out: flushes r15d (NZCV), r14d (budget or depth), and (when
+    //    `sync_arm32_pins`) pinned GPRs (r0=edi, r1=esi, r2=ebp, r3=r13d, r4=r9d, r13=r8d).
+    //    Uses ONLY RAX so RCX, RDX, RSI, RDI, RBP, R13, R8, R9, R10, R11 are preserved.
+    let sync_out = buf.pos();
+    for (shift, off) in [
+        (31u8, offsets::CTX_N),
+        (30, offsets::CTX_Z),
+        (29, offsets::CTX_C),
+        (28, offsets::CTX_V),
+    ] {
+        buf.mov_r32_r32(RAX, R15);
+        buf.shift_r32_imm(ShiftOp::Shr, RAX, shift);
+        if shift < 31 {
+            buf.alu_r32_imm32(AluOp::And, RAX, 1);
+        }
+        buf.str_r8_mem(RAX, RBX, off as i32);
+    }
+    buf.str_r32_mem(R14, RBX, r14_off as i32);
+    if sync_arm32_pins {
+        buf.str_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
+        buf.str_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
+        buf.str_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
+        buf.str_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
+        buf.str_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
+        buf.str_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
+    }
+    buf.ret();
+
+    // 2. sync_in: reloads r15d (NZCV), r14d (budget or depth), r12 (read_pages / fastmem base),
+    //    and (when `sync_arm32_pins`) pinned GPRs (r0, r1, r2, r3, r4, r13).
+    //    Uses ONLY RAX so caller-held scratch registers remain intact.
+    let sync_in = buf.pos();
+    for (i, (shift, off)) in [
+        (31u8, offsets::CTX_N),
+        (30, offsets::CTX_Z),
+        (29, offsets::CTX_C),
+        (28, offsets::CTX_V),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        buf.ldr_u8_mem(RAX, RBX, off as i32);
+        buf.alu_r32_imm32(AluOp::And, RAX, 1);
+        buf.shift_r32_imm(ShiftOp::Shl, RAX, shift);
+        if i == 0 {
+            buf.mov_r32_r32(R15, RAX);
+        } else {
+            buf.alu_r32_r32(AluOp::Or, R15, RAX);
+        }
+    }
+    buf.ldr_r32_mem(R14, RBX, r14_off as i32);
+    buf.ldr_r64_mem(R12, RBX, offsets::CTX_READ_PAGES as i32);
+    if sync_arm32_pins {
+        buf.ldr_r32_mem(RDI, RBX, offsets::CTX_R0 as i32);
+        buf.ldr_r32_mem(RSI, RBX, (offsets::CTX_R0 + 4) as i32);
+        buf.ldr_r32_mem(RBP, RBX, (offsets::CTX_R0 + 2 * 4) as i32);
+        buf.ldr_r32_mem(R13, RBX, (offsets::CTX_R0 + 3 * 4) as i32);
+        buf.ldr_r32_mem(R9, RBX, (offsets::CTX_R0 + 4 * 4) as i32);
+        buf.ldr_r32_mem(R8, RBX, (offsets::CTX_R0 + 13 * 4) as i32);
+    }
+    buf.ret();
+
+    // invoke_r11 helper: establishes matching 8-byte frame (RSP % 16 == 0) before jumping into target body.
+    let invoke_r11 = buf.pos();
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+    buf.jmp_r64(R11);
+
+    // 3. enter(rdi = ec, rsi = target_body_rx)
+    let enter = buf.pos();
+    buf.push_r64(RBP);
+    buf.mov_r64_r64(RBP, RSP);
+    buf.push_r64(RBX);
+    buf.push_r64(R12);
+    buf.push_r64(R13);
+    buf.push_r64(R14);
+    buf.push_r64(R15);
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 8); // 6 pushes (48B) + 8B -> RSP % 16 == 0
+    buf.mov_r64_r64(RBX, RDI);
+    buf.mov_r64_r64(R11, RSI);
+    // Preserve outer `ec.HOST_MXCSR` on the native stack so nested `enter()` calls
+    // (via `call_original`) never clobber the outer frame's saved MXCSR (L1).
+    buf.ldr_r32_mem(RAX, RBX, offsets::HOST_MXCSR as i32);
+    buf.str_r32_mem(RAX, RSP, 0);
+    // Preserve caller host MXCSR in `ec.HOST_MXCSR` and sync MXCSR from `*ctx.fpscr`.
+    emit_save_host_mxcsr_buf(buf);
+    emit_sync_mxcsr_from_fpscr(buf);
+    buf.call_to(sync_in);
+    buf.call_to(invoke_r11);
+    buf.call_to(sync_out);
+    // Always restore caller host MXCSR and outer `ec.HOST_MXCSR` on return.
+    emit_restore_host_mxcsr_buf(buf);
+    buf.ldr_r32_mem(RAX, RSP, 0);
+    buf.str_r32_mem(RAX, RBX, offsets::HOST_MXCSR as i32);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+    buf.pop_r64(R15);
+    buf.pop_r64(R14);
+    buf.pop_r64(R13);
+    buf.pop_r64(R12);
+    buf.pop_r64(RBX);
+    buf.pop_r64(RBP);
+    buf.ret();
+
+    // 4. Slow memory read stubs (input: r10d = addr; output: eax = val;
+    //    preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15)
+    let emit_slow_read = |buf: &mut X64Buf, fn_off: u16| -> usize {
+        let start = buf.pos();
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 144);
+        buf.str_r64_mem(R10, RSP, 0);
+        buf.str_r64_mem(R11, RSP, 8);
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_store(RSP, 32 + (i as i32) * 8, VFP_BASE_XMM + i);
+        }
+        buf.call_to(sync_out);
+        buf.mov_r64_r64(RDI, RBX);
+        buf.mov_r32_r32(RSI, R10);
+        emit_restore_host_mxcsr_buf(buf);
+        buf.call_mem64(RBX, fn_off as i32);
+        buf.str_r32_mem(RAX, RSP, 16);
+        buf.call_to(sync_in);
+        emit_sync_mxcsr_from_fpscr(buf);
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_load(VFP_BASE_XMM + i, RSP, 32 + (i as i32) * 8);
+        }
+        buf.ldr_r32_mem(RAX, RSP, 16);
+        buf.ldr_r64_mem(R10, RSP, 0);
+        buf.ldr_r64_mem(R11, RSP, 8);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 144);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+        buf.ret();
+        start
+    };
+    let slow_read8 = emit_slow_read(buf, offsets::FN_SLOW_READ8);
+    let slow_read16 = emit_slow_read(buf, offsets::FN_SLOW_READ16);
+    let slow_read32 = emit_slow_read(buf, offsets::FN_SLOW_READ32);
+
+    // 5. Slow write / interpret / VFP helper stubs (input: r10d = arg1, r11d = arg2;
+    //    preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15)
+    let emit_slow_write = |buf: &mut X64Buf, fn_off: u16, use_host_mxcsr: bool| -> usize {
+        let start = buf.pos();
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 128);
+        buf.str_r64_mem(R10, RSP, 0);
+        buf.str_r64_mem(R11, RSP, 8);
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_store(RSP, 16 + (i as i32) * 8, VFP_BASE_XMM + i);
+        }
+        buf.call_to(sync_out);
+        buf.mov_r64_r64(RDI, RBX);
+        buf.mov_r32_r32(RSI, R10);
+        buf.mov_r32_r32(RDX, R11);
+        if use_host_mxcsr {
+            emit_restore_host_mxcsr_buf(buf);
+        }
+        buf.call_mem64(RBX, fn_off as i32);
+        buf.call_to(sync_in);
+        if use_host_mxcsr {
+            emit_sync_mxcsr_from_fpscr(buf);
+        }
+        for i in 0..VFP_SLOTS as u8 {
+            buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
+        }
+        buf.ldr_r64_mem(R10, RSP, 0);
+        buf.ldr_r64_mem(R11, RSP, 8);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 128);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+        buf.ret();
+        start
+    };
+    let slow_write8 = emit_slow_write(buf, offsets::FN_SLOW_WRITE8, true);
+    let slow_write16 = emit_slow_write(buf, offsets::FN_SLOW_WRITE16, true);
+    let slow_write32 = emit_slow_write(buf, offsets::FN_SLOW_WRITE32, true);
+
+    // 6. Indirect call & indirect jump (uses 8192-slot direct-mapped icache; preserves RDI/RSI/RBP/R13/R8/R9)
+    let indirect_call = buf.pos();
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+    let indirect_jump = buf.pos();
+    buf.ldr_r32_mem(RAX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
+    buf.ldr_u8_mem(RCX, RBX, offsets::CTX_THUMB as i32);
+    buf.alu_r32_r32(AluOp::Or, RAX, RCX); // eax = key (zero-extended in rax)
+    buf.mov_r32_imm32(RDX, 0x9E37_79B1);
+    buf.imul_r32_r32(RDX, RAX);
+    buf.shift_r32_imm(ShiftOp::Shr, RDX, 19);
+    buf.shift_r32_imm(ShiftOp::Shl, RDX, 4); // 16 bytes/slot
+    buf.ldr_r64_mem(RCX, RBX, offsets::ICACHE_PTR as i32);
+    buf.alu_r64_r64(AluOp::Add, RCX, RDX);
+    buf.ldr_r64_mem(R10, RCX, 0);
+    buf.ldr_r64_mem(R11, RCX, 8);
+    buf.alu_r64_r64(AluOp::Cmp, R10, RAX);
+    let j_miss = buf.jcc_rel32(cc::NE);
+    buf.test_r64_r64(R11, R11);
+    let j_unw1 = buf.jcc_rel32(cc::Z);
+    buf.jmp_r64(R11);
+
+    let miss_pos = buf.pos();
+    buf.patch_rel32(j_miss, miss_pos);
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 16);
+    buf.str_r32_mem(RAX, RSP, 0);
+    buf.call_to(sync_out);
+    buf.mov_r64_r64(RDI, RBX);
+    buf.ldr_r32_mem(RSI, RSP, 0);
+    emit_restore_host_mxcsr_buf(buf);
+    buf.call_mem64(RBX, offsets::FN_LOOKUP_BODY as i32);
+    buf.str_r64_mem(RAX, RSP, 0);
+    buf.call_to(sync_in);
+    emit_sync_mxcsr_from_fpscr(buf);
+    buf.ldr_r64_mem(R11, RSP, 0);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 16);
+    buf.test_r64_r64(R11, R11);
+    let j_unw2 = buf.jcc_rel32(cc::Z);
+    buf.jmp_r64(R11);
+
+    let unwind_pos = buf.pos();
+    buf.patch_rel32(j_unw1, unwind_pos);
+    buf.patch_rel32(j_unw2, unwind_pos);
+    buf.str_imm32_mem(RBX, offsets::CTX_EXIT as i32, EXIT_UNWIND);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+    buf.ret();
+
+    // 7. Interpret stub (input: r10d = addr, r11d = op)
+    let interpret = emit_slow_write(buf, offsets::FN_INTERPRET, true);
+
+    // 8. Media parallel helper stub (input: eax = packed, r10d = a, r11d = b -> eax = res;
+    //    preserves RDI, RSI, RBP, R13, R8, R9, XMM3..XMM15 via sync_out/sync_in + stack spill)
+    let media_parallel = buf.pos();
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 128);
+    buf.str_r32_mem(RAX, RSP, 0);
+    for i in 0..VFP_SLOTS as u8 {
+        buf.movsd_store(RSP, 16 + (i as i32) * 8, VFP_BASE_XMM + i);
+    }
+    buf.call_to(sync_out);
+    buf.mov_r64_r64(RDI, RBX);
+    buf.ldr_r32_mem(RSI, RSP, 0);
+    buf.mov_r32_r32(RDX, R10);
+    buf.mov_r32_r32(RCX, R11);
+    emit_restore_host_mxcsr_buf(buf);
+    buf.call_mem64(RBX, offsets::FN_MEDIA_PARALLEL as i32);
+    buf.str_r32_mem(RAX, RSP, 0);
+    buf.call_to(sync_in);
+    emit_sync_mxcsr_from_fpscr(buf);
+    for i in 0..VFP_SLOTS as u8 {
+        buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
+    }
+    buf.ldr_r32_mem(RAX, RSP, 0);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 128);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+    buf.ret();
+
+    // 9. VFP vector & float-to-int helper stubs (input: r10d = packed)
+    let vfp_vector = emit_slow_write(buf, offsets::FN_VFP_VECTOR, false);
+    let vfp_to_int = emit_slow_write(buf, offsets::FN_VFP_TO_INT, true);
+
+    // 10. Pure-scratch register-shift-with-carry subroutines.
+    //     Input: eax = val, ecx = raw Rs, r15d = NZCV<<28.
+    //     Output: eax = shifted, edx = carry (0/1). Preserves R8, R9, R10, R11.
+    let emit_shift_preamble = |buf: &mut X64Buf| -> usize {
+        buf.mov_r32_r32(RDX, R15);
+        buf.shift_r32_imm(ShiftOp::Shr, RDX, 29);
+        buf.alu_r32_imm32(AluOp::And, RDX, 1);
+        buf.alu_r32_imm32(AluOp::And, RCX, 0xFF);
+        buf.jcc_rel32(cc::Z)
+    };
+
+    let shift_lsl_c = buf.pos();
+    let j_lsl_z = emit_shift_preamble(buf);
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 32);
+    let j_lsl_gt = buf.jcc_rel32(cc::A);
+    let j_lsl_eq = buf.jcc_rel32(cc::E);
+    buf.shift_r32_cl(ShiftOp::Shl, RAX);
+    buf.mov_r32_imm32(RDX, 0);
+    buf.setcc_r8(cc::C, RDX);
+    buf.ret();
+    buf.patch_rel32(j_lsl_eq, buf.pos());
+    buf.mov_r32_r32(RDX, RAX);
+    buf.alu_r32_imm32(AluOp::And, RDX, 1);
+    buf.mov_r32_imm32(RAX, 0);
+    buf.ret();
+    buf.patch_rel32(j_lsl_gt, buf.pos());
+    buf.mov_r32_imm32(RAX, 0);
+    buf.mov_r32_imm32(RDX, 0);
+    buf.patch_rel32(j_lsl_z, buf.pos());
+    buf.ret();
+
+    let shift_lsr_c = buf.pos();
+    let j_lsr_z = emit_shift_preamble(buf);
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 32);
+    let j_lsr_gt = buf.jcc_rel32(cc::A);
+    let j_lsr_eq = buf.jcc_rel32(cc::E);
+    buf.shift_r32_cl(ShiftOp::Shr, RAX);
+    buf.mov_r32_imm32(RDX, 0);
+    buf.setcc_r8(cc::C, RDX);
+    buf.ret();
+    buf.patch_rel32(j_lsr_eq, buf.pos());
+    buf.mov_r32_r32(RDX, RAX);
+    buf.shift_r32_imm(ShiftOp::Shr, RDX, 31);
+    buf.mov_r32_imm32(RAX, 0);
+    buf.ret();
+    buf.patch_rel32(j_lsr_gt, buf.pos());
+    buf.mov_r32_imm32(RAX, 0);
+    buf.mov_r32_imm32(RDX, 0);
+    buf.patch_rel32(j_lsr_z, buf.pos());
+    buf.ret();
+
+    let shift_asr_c = buf.pos();
+    let j_asr_z = emit_shift_preamble(buf);
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 32);
+    let j_asr_ge = buf.jcc_rel32(cc::AE);
+    buf.shift_r32_cl(ShiftOp::Sar, RAX);
+    buf.mov_r32_imm32(RDX, 0);
+    buf.setcc_r8(cc::C, RDX);
+    buf.ret();
+    buf.patch_rel32(j_asr_ge, buf.pos());
+    buf.shift_r32_imm(ShiftOp::Sar, RAX, 31);
+    buf.mov_r32_r32(RDX, RAX);
+    buf.alu_r32_imm32(AluOp::And, RDX, 1);
+    buf.patch_rel32(j_asr_z, buf.pos());
+    buf.ret();
+
+    let shift_ror_c = buf.pos();
+    let j_ror_z = emit_shift_preamble(buf);
+    buf.shift_r32_cl(ShiftOp::Ror, RAX);
+    buf.mov_r32_r32(RDX, RAX);
+    buf.shift_r32_imm(ShiftOp::Shr, RDX, 31);
+    buf.patch_rel32(j_ror_z, buf.pos());
+    buf.ret();
+
+    // 11. Shared stale-function check stub (input: rax = stale_ptr, ecx = func_idx, edx = entry | thumb).
+    //     Entered via `call` from a function's cold block (`RSP % 16 == 8`).
+    //     Returns normally if `stale_ptr[func_idx] == 0`; otherwise unwinds the caller frame.
+    let stale_check = buf.pos();
+    buf.ldr_u8_sib(RAX, RAX, RCX, 1, 0);
+    buf.test_r32_r32(RAX, RAX);
+    let j_not_stale = buf.jcc_rel8(cc::Z);
+    buf.mov_r32_r32(RAX, RDX);
+    buf.alu_r32_imm32(AluOp::And, RAX, 1);
+    buf.str_r8_mem(RAX, RBX, offsets::CTX_THUMB as i32);
+    buf.alu_r32_imm32(AluOp::And, RDX, !1u32 as i32);
+    buf.str_r32_mem(RDX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
+    buf.str_imm32_mem(RBX, offsets::CTX_EXIT as i32, EXIT_UNWIND);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 16);
+    buf.ret();
+    buf.patch_rel8(j_not_stale, buf.pos());
+    buf.ret();
+
+    RuntimeStubs {
+        enter,
+        sync_out,
+        sync_in,
+        slow_read8,
+        slow_read16,
+        slow_read32,
+        slow_write8,
+        slow_write16,
+        slow_write32,
+        indirect_call,
+        indirect_jump,
+        interpret,
+        media_parallel,
+        vfp_vector,
+        vfp_to_int,
+        shift_lsl_c,
+        shift_lsr_c,
+        shift_asr_c,
+        shift_ror_c,
+        stale_check,
+    }
+}
+
+pub(crate) fn emit_override_wrapper(
+    buf: &mut X64Buf,
+    ovr_idx: usize,
+    raw_body_byte_offset: u32,
+    f_key: u32,
+) -> (usize, usize, Vec<Reloc>) {
+    let mut relocs = Vec::new();
+    let prologue = buf.pos();
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+    let body = buf.pos();
+
+    buf.ldr_r64_mem(RAX, RBX, (offsets::OVERRIDES_BASE + (ovr_idx as u16) * 8) as i32);
+    buf.test_r64_r64(RAX, RAX);
+    let j_null = buf.jcc_rel32(cc::Z);
+
+    let s1 = buf.call_rel32();
+    relocs.push(Reloc { local_disp_pos: s1 as u32, kind: RelocKind::StubCall(StubId::SyncOut) });
+
+    // Record the callee entry (pc, thumb) so hooks always observe the real entry PC and
+    // we can reliably detect whether a hook returned without calling `call_original` or
+    // manually redirecting control flow.
+    let entry_pc = f_key & !1;
+    let entry_thumb = (f_key & 1) as u8;
+    buf.str_imm32_mem(RBX, (offsets::CTX_R0 + 15 * 4) as i32, entry_pc);
+    buf.str_imm8_mem(RBX, offsets::CTX_THUMB as i32, entry_thumb);
+
+    buf.mov_r64_r64(RDI, RBX);
+    buf.ldr_r64_mem(RSI, RBX, offsets::RX_BASE as i32);
+    buf.mov_r32_imm32(RAX, raw_body_byte_offset);
+    buf.alu_r64_r64(AluOp::Add, RSI, RAX);
+    emit_restore_host_mxcsr_buf(buf);
+    buf.call_mem64(RBX, (offsets::OVERRIDES_BASE + (ovr_idx as u16) * 8) as i32);
+
+    let s2 = buf.call_rel32();
+    relocs.push(Reloc { local_disp_pos: s2 as u32, kind: RelocKind::StubCall(StubId::SyncIn) });
+    emit_sync_mxcsr_from_fpscr(buf);
+
+    // If override left ctx.exit == 0 and did not update (pc, thumb) from entry key,
+    // advance pc/thumb from lr (ctx.r[14]) with interworking.
+    buf.ldr_r32_mem(RAX, RBX, offsets::CTX_EXIT as i32);
+    buf.test_r32_r32(RAX, RAX);
+    let j_skip_exit = buf.jcc_rel8(cc::NZ);
+    buf.ldr_r32_mem(RAX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
+    buf.alu_r32_imm32(AluOp::Cmp, RAX, entry_pc as i32);
+    let j_skip_pc = buf.jcc_rel8(cc::NE);
+    buf.ldr_u8_mem(RAX, RBX, offsets::CTX_THUMB as i32);
+    buf.alu_r32_imm32(AluOp::Cmp, RAX, entry_thumb as i32);
+    let j_skip_thumb = buf.jcc_rel8(cc::NE);
+
+    buf.ldr_r32_mem(RAX, RBX, (offsets::CTX_R0 + 14 * 4) as i32);
+    buf.mov_r32_r32(RCX, RAX);
+    buf.alu_r32_imm32(AluOp::And, RCX, 1);
+    buf.str_r8_mem(RCX, RBX, offsets::CTX_THUMB as i32);
+    buf.shift_r32_imm(ShiftOp::Shl, RCX, 1);
+    buf.alu_r32_imm32(AluOp::Or, RCX, !3u32 as i32);
+    buf.alu_r32_r32(AluOp::And, RAX, RCX);
+    buf.str_r32_mem(RAX, RBX, (offsets::CTX_R0 + 15 * 4) as i32);
+
+    let done = buf.pos();
+    buf.patch_rel8(j_skip_exit, done);
+    buf.patch_rel8(j_skip_pc, done);
+    buf.patch_rel8(j_skip_thumb, done);
+
+    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+    buf.ret();
+
+    // Null override slot fallback (e.g. modded `.code` without attached override):
+    buf.patch_rel32(j_null, buf.pos());
+    buf.ldr_r64_mem(RAX, RBX, offsets::RX_BASE as i32);
+    buf.mov_r32_imm32(RCX, raw_body_byte_offset);
+    buf.alu_r64_r64(AluOp::Add, RAX, RCX);
+    buf.jmp_r64(RAX);
+
+    (prologue, body, relocs)
+}
+
+#[allow(dead_code)]
+pub(crate) struct UnpatchedX64Fn {
+    pub code: Vec<u8>,
+    pub align: usize,
+    pub entry_key: u32,
+    pub entry_local: u32,
+    pub labels: Vec<(u32, u32)>,
+    pub spans: Vec<(u32, u32)>,
+    pub(crate) relocs: Vec<(u32, RelocKind)>,
+}
+
+#[allow(dead_code)]
+impl UnpatchedX64Fn {
+    pub(crate) fn patch_for_slab(
+        &mut self,
+        base_offset: usize,
+        stubs: &RuntimeStubs,
+    ) -> Result<(), String> {
+        for &(disp_pos_u32, kind) in &self.relocs {
+            let disp_pos = disp_pos_u32 as usize;
+            let end = disp_pos
+                .checked_add(4)
+                .ok_or_else(|| "x86_64 lazy reloc offset overflow".to_owned())?;
+            if end > self.code.len() {
+                return Err(format!(
+                    "x86_64 lazy reloc at {disp_pos} out of bounds for code length {}",
+                    self.code.len()
+                ));
+            }
+            let target = match kind {
+                RelocKind::StubJmp(s) | RelocKind::StubCall(s) => stubs.byte_of(s),
+                RelocKind::DirectCall(t_key) if t_key == self.entry_key => base_offset,
+                RelocKind::DirectCall(_) => stubs.indirect_call,
+                RelocKind::DirectTailJump(t_key) if t_key == self.entry_key => base_offset
+                    .checked_add(self.entry_local as usize)
+                    .ok_or_else(|| "x86_64 lazy tail-jump target overflow".to_owned())?,
+                RelocKind::DirectTailJump(_) => stubs.indirect_jump,
+            };
+            let target_i64 =
+                i64::try_from(target).map_err(|_| "x86_64 lazy target offset overflow".to_owned())?;
+            let next_ip = i64::try_from(base_offset)
+                .ok()
+                .and_then(|b| b.checked_add(disp_pos as i64))
+                .and_then(|p| p.checked_add(4))
+                .ok_or_else(|| "x86_64 lazy next_ip overflow".to_owned())?;
+            let diff = target_i64
+                .checked_sub(next_ip)
+                .ok_or_else(|| "x86_64 lazy branch displacement overflow".to_owned())?;
+            let rel = i32::try_from(diff).map_err(|_| {
+                format!("x86_64 lazy branch displacement {diff} exceeds ±2 GiB")
+            })?;
+            self.code[disp_pos..end].copy_from_slice(&rel.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+

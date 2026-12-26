@@ -1,11 +1,10 @@
 //! Stage 2 flat micro-IR -> `x86_64` native code backend for Quench.
 //!
-//! Targets the exact `emit_x64` runtime ABI so compiled images reuse
-//! [`crate::arch::arm32::emit_x64::emit_runtime_stubs`],
-//! [`crate::arch::arm32::emit_x64::emit_override_wrapper`],
-//! [`crate::arch::arm32::emit_x64::patch_relocs`],
-//! [`crate::arch::arm32::emit_x64::finalize_entries_and_origins`], and
-//! pass `tests/audit_x64.rs` unchanged:
+//! Targets the Quench runtime ABI and reuses
+//! [`crate::backend::rt_x64::emit_runtime_stubs_with_pins`],
+//! [`crate::backend::rt_x64::emit_override_wrapper`],
+//! [`crate::backend::rt_x64::patch_relocs`], and
+//! [`crate::backend::rt_x64::finalize_entries_and_origins`]:
 //! - `rbx`: `*mut ExecContext` (`offset 0` is [`Arm32Context`])
 //! - `r12`: `ctx.read_pages` (`PageTable`) or flat arena base (`Fastmem`)
 //! - `r14d`: `ctx.budget` (`i32`) when `emit_budget_checks`, else `ctx.depth`
@@ -32,7 +31,7 @@ use crate::arch::arm32::abi::{offsets, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND, RECOM
 use crate::arch::arm32::discover::{
     self, analyze, decode_thumb, key, recompiles, Mode, Program, Segment,
 };
-use crate::arch::arm32::emit_x64::{
+use crate::backend::rt_x64::{
     and_eax_imm32, cmp_eax_imm32, emit_override_wrapper, emit_runtime_stubs_with_pins,
     emit_sync_mxcsr_from_eax, finalize_entries_and_origins, patch_relocs, AddrBitSet, FxU32Map,
     Reloc, RelocKind, RuntimeStubs, StubId, UnpatchedX64Fn, VFP_BASE_XMM, VFP_SLOTS,
@@ -9550,7 +9549,7 @@ mod tests {
 
         let img = compile_ir_function_x64(
             &func,
-            CompileOptions::ir_default(),
+            CompileOptions::default(),
             RegCacheConfig::x86_64_generic32(),
         );
         assert_eq!(img.host_arch, HostArch::X86_64);
@@ -9636,7 +9635,7 @@ mod tests {
 
         let img = compile_ir_function_x64(
             &func,
-            CompileOptions::ir_default(),
+            CompileOptions::default(),
             RegCacheConfig::x86_64_arm32(),
         );
         assert_eq!(img.host_arch, HostArch::X86_64);

@@ -1,7 +1,7 @@
 //! Quench Stage 2 flat micro-IR -> AArch64 native backend.
 //!
-//! Shares the exact runtime ABI, stub header, override wrapper, call veneer,
-//! branch patcher, and `QUENCH01` image format with [`crate::arch::arm32::emit_a64`]:
+//! Shares the Quench runtime ABI, stub header, override wrapper, call veneer,
+//! branch patcher, and `QUENCH01` image format via [`crate::backend::rt_a64`]:
 //! - `w0..w14`: Guest `r[0]..r[14]` (`w13` = `sp`, `w14` = `lr`)
 //! - `w15`: Guest `r[15]` (`pc` / branch target)
 //! - `x16, x17`: Caller-saved scratch GPRs
@@ -39,7 +39,7 @@ use crate::arch::arm32::abi::{offsets, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND};
 use crate::arch::arm32::discover::{
     self, analyze, decode_thumb, key, recompiles, Function, Mode, Program, Segment,
 };
-use crate::arch::arm32::emit_a64::{
+use crate::backend::rt_a64::{
     emit_call_veneer, emit_override_wrapper, emit_runtime_stubs, entries_and_origins,
     patch_a64_branch, AddrBitSet, FxU32Map, RawEntry, Reloc, RelocKind, StubId, UnpatchedA64Fn,
 };
@@ -10985,11 +10985,9 @@ mod tests {
 
         let default_opts = CompileOptions {
             target: HostArch::AArch64,
-            pipeline: crate::runtime::CompilePipeline::Ir,
             ..CompileOptions::default()
         };
-        let mut turbo_opts = CompileOptions::turbo_fastmem(None)
-            .with_pipeline(crate::runtime::CompilePipeline::Ir);
+        let mut turbo_opts = CompileOptions::turbo_fastmem(None);
         turbo_opts.target = HostArch::AArch64;
 
         let is_eor32_shifted = |w: u32, shift: u32, amount: u32| {

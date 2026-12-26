@@ -111,7 +111,7 @@ flowchart TD
 ```
 
 - **Frontend & Micro-IR:** Scans functions from the guest binary and lifts them into a small shared IR (ARM32 today; MIPS and PowerPC planned).
-- **Optimizer & Codegen:** Runs fast linear passes and register caching, then emits `x86_64` or `aarch64` directly with no external compiler (the older ARM32 `LegacyDirect` path remains selectable).
+- **Optimizer & Codegen:** Runs fast linear passes and register caching, then emits `x86_64` or `aarch64` directly with no external compiler.
 - **Cache & Runtime:** Saves position-independent native code to `.qnc` for instant repeat launches, maps it into W→RX memory, and supports native Rust function hooks (`OverrideFn` + `call_original`).
 - **Lazy Fallback:** Compiles missed indirect jumps and dynamic overlays on demand into dynamic executable slabs — no fallback interpreter needed.
 
@@ -128,11 +128,6 @@ flowchart TD
   - Uses `MemoryMode::Fastmem { mask }` backed by `FastmemArena` (`None` = 4 GiB flat reservation + guard tail; `Some(m)` = power-of-two masked window, requiring at least 4 trailing mapped/guard bytes past `m + 1`).
   - Disables budget checks, VFP short-vector checks, return-PC verification, and AOT entry stale checks (`CACHE_FLAG_NO_STALE`). Return CPSR flags and normal-return `r[15]`/`thumb` are unspecified (cross-mode `BLX` still restores `ctx.thumb`).
   - Calling `check()` or `invalidate_code_range()` on a `CACHE_FLAG_NO_STALE` module **fails loudly** (`try_*` returns `Err`; panicking variants panic) if any AOT function is modified or overlaps the range; disjoint lazy overlays can still be invalidated.
-
-### Compilation Pipelines
-
-- **`CompilePipeline::Ir` (default)** — Lifts guest code to a flat basic-block micro-IR (supports up to 64 guest GPRs), runs a fast linear optimizer and hot-register cache, and emits native code through shared `x86_64` and `aarch64` backends. `CompileOptions::default()`, `CompileOptions::turbo_fastmem(...)`, `LazyConfig::default()`, and `quench-cli` all default to `Ir`.
-- **`CompilePipeline::LegacyDirect`** — Selectable Stage 1 direct ARM32-to-host emitters (`CompileOptions::legacy_direct_default()`, `CompileOptions::legacy_direct_turbo_fastmem(mask)`, or CLI `--legacy-direct` / `--pipeline legacy-direct`, alias: `direct`). Both pipelines share the exact same `ExecContext` ABI, `QUENCH01` cache format, override table, and lazy fallback runtime.
 
 ### Lazy Fallback & Dynamic Overlays
 
@@ -154,15 +149,14 @@ flowchart TD
 # Synthetic ARM32 + Thumb-1 + VFPv2 discovery & compile throughput benchmark
 cargo run --release -p quench-cli -- bench --size-mb 4 --target both
 
-# Compare compile speed and kernel speed against GCC/Clang (IR vs LegacyDirect)
-cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-cc --cc-funcs 500 --pipeline both
+# Compare compile speed and kernel speed against GCC/Clang
+cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-cc --cc-funcs 500
 
 # Benchmark lazy per-function compile latency & warm steady-state execution
-cargo run --release -p quench-cli -- bench --lazy --pipeline both
+cargo run --release -p quench-cli -- bench --lazy
 
-# Compile a raw guest binary to a QUENCH01 cache (defaults to IR; add --legacy-direct for Stage 1 emitters)
+# Compile a raw guest binary to a QUENCH01 cache
 cargo run --release -p quench-cli -- compile code.bin -o code.qnc --base 0x00100000 --entry 0x00100000 --target native
-cargo run --release -p quench-cli -- compile code.bin -o code_legacy.qnc --base 0x00100000 --entry 0x00100000 --target native --legacy-direct
 
 # Turbo / Fastmem compilation
 cargo run --release -p quench-cli -- compile code.bin -o code_turbo.qnc --base 0x00100000 --fastmem --no-budget --no-verify-ret
@@ -173,27 +167,23 @@ cargo run --release -p quench-cli -- inspect code.qnc
 
 ## Benchmarks
 
-Benchmarks compare the default **IR** pipeline against native `gcc -O2`/`-O3` and a generated Recomp-to-C `-O2` baseline (median of 7 runs after 1 warmup). All checksums match identically across Quench IR, LegacyDirect, and C baselines.
+Benchmarks compare Quench against native `gcc -O2`/`-O3` and a generated Recomp-to-C `-O2` baseline (median of 7 runs after 1 warmup). All checksums match identically across Quench and C baselines.
 
 ### Compile Throughput & Speed vs GCC (Native `x86_64`, Ryzen 5 5600X)
 
 **4.00 MiB synthetic ARMv6K + Thumb-1 + VFPv2 corpus** (95,346 functions, 190,669 entries, `rustc 1.95.0`):
 
-| Target | Pipeline | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Output (MiB) |
-|--------|----------|---------------:|-------------------:|-------------:|-------------:|
-| `x86_64` | `ir` (default) | 39.91 | 224.42 | 18.69 | 58.68 |
-| `aarch64` | `ir` (default) | 39.91 | 209.38 | 20.03 | 49.23 |
-| `x86_64` | `legacy-direct` | 39.91 | 191.73 | 21.88 | 48.59 |
-| `aarch64` | `legacy-direct` | 39.91 | 154.71 | 27.11 | 40.99 |
+| Target | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Output (MiB) |
+|--------|---------------:|-------------------:|-------------:|-------------:|
+| `x86_64` | 39.91 | 224.42 | 18.69 | 58.68 |
+| `aarch64` | 39.91 | 209.38 | 20.03 | 49.23 |
 
 **500 ARM32 / Recomp-to-C functions** (`gcc 13.3.0`; `gcc` timings include driver, assembler, linker, and `-shared` disk I/O):
 
 | Compiler | Time (ms) | Funcs/sec | Output (KiB) | vs `gcc -O0` | vs `gcc -O2` |
 |----------|----------:|----------:|-------------:|-------------:|-------------:|
-| `quench` (`x86_64`, `ir`) | 3.79 | 132,004 | 411.6 | 87.9× | 456.7× |
-| `quench` (`aarch64`, `ir`) | 3.17 | 157,786 | 314.3 | 105.1× | 545.9× |
-| `quench` (`x86_64`, `legacy-direct`) | 1.56 | 320,261 | 349.2 | 213.3× | 1,108.1× |
-| `quench` (`aarch64`, `legacy-direct`) | 0.87 | 575,583 | 249.8 | 383.3× | 1,991.5× |
+| `quench` (`x86_64`) | 3.79 | 132,004 | 411.6 | 87.9× | 456.7× |
+| `quench` (`aarch64`) | 3.17 | 157,786 | 314.3 | 105.1× | 545.9× |
 | `gcc -O0` | 332.95 | 1,502 | 183.3 | 1.0× | 5.2× |
 | `gcc -O2` | 1,729.98 | 289 | 191.1 | 0.19× | 1.0× |
 
@@ -242,22 +232,21 @@ Shared GitHub-hosted ARM64 VMs (`macos-latest` Apple Silicon and `ubuntu-24.04-a
 
 ## Verification & CI
 
-- **Workspace tests (`cargo test --workspace`):** ARMv6K / Thumb-1 / VFPv2 semantics and edge cases (flags, carry/overflow, NaN propagation, rounding modes, page crossings, exclusives, lazy slabs, cache corruption fuzzing), plus `LegacyDirect == Ir` differential tests and synthetic 32-GPR IR execution.
-- **Machine-code audits:** `iced-x86` (`tests/audit_x64.rs`) and `aarch64-linux-gnu-objdump` (`tests/audit_a64.rs`) validate instruction boundaries, encodings, ABI invariants, and zero `x18`/`w18` usage on both pipelines.
-- **3-way Dynarmic differential fuzzing (`crates/quench-dynarmic-fuzz`):** Standalone crate comparing **Dynarmic (`A32`/`v6K`) == Quench `LegacyDirect` == Quench `Ir`** (including pure-lazy IR and Turbo fastmem) across GPRs, `NZCV`, `Q`, `GE`, `Thumb`, `FPSCR`, `VFP`, RAM, MMIO traces, page groups, cold paths, partial flags, and exclusive-monitor ops (`CLREX`, `LDREX*`, `STREX*`):
+- **Workspace tests (`cargo test --workspace`):** ARMv6K / Thumb-1 / VFPv2 semantics and edge cases (flags, carry/overflow, NaN propagation, rounding modes, page crossings, exclusives, lazy slabs, cache corruption fuzzing), plus AOT-vs-Lazy differential tests and synthetic 32-GPR IR execution.
+- **Machine-code audits:** `iced-x86` (`tests/audit_x64.rs`) and `aarch64-linux-gnu-objdump` (`tests/audit_a64.rs`) validate instruction boundaries, encodings, ABI invariants, and zero `x18`/`w18` usage.
+- **Dynarmic differential fuzzing (`crates/quench-dynarmic-fuzz`):** Standalone crate comparing **Dynarmic (`A32`/`v6K`) == Quench** (`Default`, `Lazy Default`, and `Turbo` fastmem) across GPRs, `NZCV`, `Q`, `GE`, `Thumb`, `FPSCR`, `VFP`, RAM, MMIO traces, page groups, cold paths, partial flags, and exclusive-monitor ops (`CLREX`, `LDREX*`, `STREX*`):
   ```bash
   QUENCH_DYNARMIC_CASES=2000 cargo test --release --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml -- --nocapture
   ```
   Verified across **100,000** random-seed cases on `x86_64` and **250,000** random-seed cases on native Linux `aarch64` with 0 mismatches.
-- **GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/aarch64-fuzz.yml`](.github/workflows/aarch64-fuzz.yml)): runs tests, `clippy -D warnings`, benchmarks, and Dynarmic 3-way fuzzing across Linux `x86_64`, Linux `aarch64`, macOS Apple Silicon (`MAP_JIT`), and Windows `x86_64` (`VirtualAlloc`).
+- **GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/aarch64-fuzz.yml`](.github/workflows/aarch64-fuzz.yml)): runs tests, `clippy -D warnings`, benchmarks, and Dynarmic differential fuzzing across Linux `x86_64`, Linux `aarch64`, macOS Apple Silicon (`MAP_JIT`), and Windows `x86_64` (`VirtualAlloc`).
 
 ## Supported Targets & Roadmap
 
 - **Supported today:**
   - **Guest ISA:** ARMv6K + Thumb-1 + VFPv2
-  - **Host backends:** `x86_64` and `aarch64`
+  - **Host backends:** `x86_64` and `aarch64` (via the unified micro-IR pipeline)
   - **Runtime platforms:** Linux, macOS (`MAP_JIT`), Windows (`VirtualAlloc`), Android, and Horizon/Nintendo Switch (untested on hardware)
-  - **Pipelines:** Micro-IR (`CompilePipeline::Ir`, default) and legacy direct ARM32 emitters (`CompilePipeline::LegacyDirect`)
 - **Planned (reusing the shared micro-IR & backends):**
   - MIPS I/III frontend (PS1 / N64 class targets)
   - PowerPC 32-bit frontend (GameCube class targets)

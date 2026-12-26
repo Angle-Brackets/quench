@@ -11,7 +11,7 @@ use crate::arch::arm32::helpers::{
     slow_write16, slow_write32, slow_write8, vfp_to_int_helper, vfp_vector_helper,
 };
 #[cfg(not(target_os = "horizon"))]
-use crate::arch::arm32::{emit_a64, emit_x64};
+use crate::backend::{rt_a64, rt_x64};
 use crate::arch::GuestArch;
 use crate::backend::HostArch;
 use crate::binary::{CodeHash, OriginData, NO_ORIGIN};
@@ -70,23 +70,11 @@ pub enum MemoryMode {
     Fastmem { mask: Option<u32> },
 }
 
-/// Code generation pipeline used by Quench.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CompilePipeline {
-    /// Stage 2 flat basic-block micro-IR with optimizer and hot-register cache (default).
-    #[default]
-    Ir,
-    /// Stage 1 legacy direct ARM32-to-host emitters (`emit_x64` / `emit_a64`).
-    LegacyDirect,
-}
-
 /// Compilation knobs controlling target backend, optimizations, and threading.
 #[derive(Debug, Clone, Copy)]
 pub struct CompileOptions {
     /// Target host backend (`HostArch::native()` by default).
     pub target: HostArch,
-    /// Code generation pipeline (`CompilePipeline::Ir` by default).
-    pub pipeline: CompilePipeline,
     /// Fold PC-relative loads from immutable `.text` literal pools into immediate moves.
     pub fold_text_literals: bool,
     /// Emit `FPSCR.LEN != 0` short-vector checks on ARM VFPv2 arithmetic.
@@ -107,7 +95,6 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             target: HostArch::native().unwrap_or(HostArch::X86_64),
-            pipeline: CompilePipeline::Ir,
             fold_text_literals: true,
             emit_vfp_vectors: true,
             threads: None,
@@ -155,7 +142,6 @@ impl CompileOptions {
     pub fn turbo_fastmem(mask: Option<u32>) -> Self {
         Self {
             target: HostArch::native().unwrap_or(HostArch::X86_64),
-            pipeline: CompilePipeline::Ir,
             fold_text_literals: true,
             emit_vfp_vectors: false,
             threads: None,
@@ -164,32 +150,6 @@ impl CompileOptions {
             verify_return_pc: false,
             emit_stale_checks: false,
         }
-    }
-
-    /// Returns a copy of these options using the selected [`CompilePipeline`].
-    pub const fn with_pipeline(mut self, pipeline: CompilePipeline) -> Self {
-        self.pipeline = pipeline;
-        self
-    }
-
-    /// Default options configured to compile through [`CompilePipeline::Ir`] (now the default).
-    pub fn ir_default() -> Self {
-        Self::default()
-    }
-
-    /// Turbo fastmem options configured to compile through [`CompilePipeline::Ir`] (now the default).
-    pub fn ir_turbo_fastmem(mask: Option<u32>) -> Self {
-        Self::turbo_fastmem(mask)
-    }
-
-    /// Default options configured to compile through [`CompilePipeline::LegacyDirect`].
-    pub fn legacy_direct_default() -> Self {
-        Self::default().with_pipeline(CompilePipeline::LegacyDirect)
-    }
-
-    /// Turbo fastmem options configured to compile through [`CompilePipeline::LegacyDirect`].
-    pub fn legacy_direct_turbo_fastmem(mask: Option<u32>) -> Self {
-        Self::turbo_fastmem(mask).with_pipeline(CompilePipeline::LegacyDirect)
     }
 }
 
@@ -444,11 +404,11 @@ impl LoadedModule {
         }
         let (code, enter_offset) = match options.target {
             HostArch::X86_64 => {
-                let hdr = emit_x64::emit_stub_header(options);
+                let hdr = rt_x64::emit_stub_header(options);
                 (hdr.bytes, hdr.enter_offset)
             }
             HostArch::AArch64 => {
-                let hdr = emit_a64::emit_stub_header();
+                let hdr = rt_a64::emit_stub_header();
                 (hdr.bytes, hdr.enter_offset)
             }
         };
@@ -456,11 +416,6 @@ impl LoadedModule {
         let fastmem_mask = match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
             MemoryMode::PageTable => None,
-        };
-        let config = if config.pipeline == CompilePipeline::default() {
-            config.with_pipeline(options.pipeline)
-        } else {
-            config
         };
         Self::new(
             GuestArch::Arm32,

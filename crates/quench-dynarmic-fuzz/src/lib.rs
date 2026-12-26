@@ -1658,20 +1658,7 @@ impl DiffHarness {
             );
         }
 
-        let (_, direct_def) =
-            Self::compile_loaded(program, CompileOptions::legacy_direct_default());
-        let d_def = self.run_quench(
-            &direct_def,
-            program,
-            entry_key,
-            init,
-            ram,
-            MemoryMode::PageTable,
-            false,
-        );
-        assert_match(label, "LegacyDirect(Default)", program, &dyn_snap, &d_def, cfg);
-
-        let (_, ir_def) = Self::compile_loaded(program, CompileOptions::ir_default());
+        let (_, ir_def) = Self::compile_loaded(program, CompileOptions::default());
         let i_def = self.run_quench(
             &ir_def,
             program,
@@ -1681,12 +1668,12 @@ impl DiffHarness {
             MemoryMode::PageTable,
             false,
         );
-        assert_match(label, "IR(Default)", program, &dyn_snap, &i_def, cfg);
+        assert_match(label, "Quench(Default)", program, &dyn_snap, &i_def, cfg);
 
         let mut lazy_compiled = 0usize;
         let mut ir_lazy_slow_hits = 0u64;
         if cfg.check_lazy {
-            let ir_lazy = Self::compile_lazy_ir(program, CompileOptions::ir_default());
+            let ir_lazy = Self::compile_lazy_ir(program, CompileOptions::default());
             let i_lazy = self.run_quench(
                 &ir_lazy,
                 program,
@@ -1700,9 +1687,9 @@ impl DiffHarness {
             ir_lazy_slow_hits = i_lazy.slow_callbacks_hit;
             assert!(
                 lazy_compiled >= 1,
-                "[{label}] expected IR(Lazy) to compile at least 1 function"
+                "[{label}] expected Quench(Lazy) to compile at least 1 function"
             );
-            assert_match(label, "IR(Lazy Default)", program, &dyn_snap, &i_lazy, cfg);
+            assert_match(label, "Quench(Lazy Default)", program, &dyn_snap, &i_lazy, cfg);
         }
 
         if cfg.check_turbo {
@@ -1711,21 +1698,8 @@ impl DiffHarness {
                 check_mmio: false,
                 ..cfg
             };
-            let (_, direct_turbo) =
-                Self::compile_loaded(program, CompileOptions::legacy_direct_turbo_fastmem(None));
-            let d_turbo = self.run_quench(
-                &direct_turbo,
-                program,
-                entry_key,
-                init,
-                ram,
-                MemoryMode::Fastmem { mask: None },
-                false,
-            );
-            assert_match(label, "LegacyDirect(Turbo)", program, &dyn_snap, &d_turbo, turbo_cfg);
-
             let (_, ir_turbo) =
-                Self::compile_loaded(program, CompileOptions::ir_turbo_fastmem(None));
+                Self::compile_loaded(program, CompileOptions::turbo_fastmem(None));
             let i_turbo = self.run_quench(
                 &ir_turbo,
                 program,
@@ -1735,12 +1709,11 @@ impl DiffHarness {
                 MemoryMode::Fastmem { mask: None },
                 false,
             );
-            assert_match(label, "IR(Turbo)", program, &dyn_snap, &i_turbo, turbo_cfg);
+            assert_match(label, "Quench(Turbo)", program, &dyn_snap, &i_turbo, turbo_cfg);
         }
 
         CheckStats {
             dyn_mmio_events: dyn_snap.mmio_log.len(),
-            direct_slow_hits: d_def.slow_callbacks_hit,
             ir_slow_hits: i_def.slow_callbacks_hit,
             ir_lazy_slow_hits,
             lazy_compiled,
@@ -1776,7 +1749,6 @@ impl Default for CheckConfig {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CheckStats {
     pub dyn_mmio_events: usize,
-    pub direct_slow_hits: u64,
     pub ir_slow_hits: u64,
     pub ir_lazy_slow_hits: u64,
     pub lazy_compiled: usize,

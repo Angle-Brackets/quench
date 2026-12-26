@@ -4071,7 +4071,7 @@ mod tests {
             labels,
         };
         let mut arena = IrArena::new();
-        lift_function(base, &func, 0, &seg, &|_| false, CompileOptions::ir_default(), &mut arena);
+        lift_function(base, &func, 0, &seg, &|_| false, CompileOptions::default(), &mut arena);
         assert!(verify_ir(&arena).is_ok(), "{:?}", verify_ir(&arena));
         assert_eq!(arena.entry_guest_pc, base);
         assert!(!arena.entry_thumb);
@@ -4101,7 +4101,7 @@ mod tests {
             labels,
         };
         let mut arena = IrArena::new();
-        lift_function(base, &func, 0, &seg, &|_| false, CompileOptions::ir_default(), &mut arena);
+        lift_function(base, &func, 0, &seg, &|_| false, CompileOptions::default(), &mut arena);
         assert!(verify_ir(&arena).is_ok(), "{:?}", verify_ir(&arena));
         assert!(arena.ops.iter().any(|op| matches!(op, IrOp::SetCarry { .. })));
         assert!(arena.ops.iter().any(|op| matches!(op, IrOp::Rrx { .. })));
@@ -4128,7 +4128,7 @@ mod tests {
             labels,
         };
         let mut arena = IrArena::new();
-        lift_function(base, &func, 0, &seg, &|_| false, CompileOptions::ir_default(), &mut arena);
+        lift_function(base, &func, 0, &seg, &|_| false, CompileOptions::default(), &mut arena);
         assert!(verify_ir(&arena).is_ok(), "{:?}", verify_ir(&arena));
         assert!(arena.ops.iter().any(|op| matches!(op, IrOp::ArmVfpVectorGuard { .. })));
         assert!(arena.ops.iter().any(|op| matches!(op, IrOp::ArmVfpToInt { .. })));
@@ -4169,7 +4169,7 @@ mod tests {
             0,
             &seg,
             &|k| k == (base + 0x1A) | 1,
-            CompileOptions::ir_default(),
+            CompileOptions::default(),
             &mut arena,
         );
         assert!(verify_ir(&arena).is_ok(), "{:?}", verify_ir(&arena));
@@ -4204,7 +4204,7 @@ mod tests {
             labels,
         };
         let mut arena = IrArena::new();
-        lift_function(entry, &func, 7, &seg, &|_| false, CompileOptions::ir_default(), &mut arena);
+        lift_function(entry, &func, 7, &seg, &|_| false, CompileOptions::default(), &mut arena);
         assert!(verify_ir(&arena).is_ok(), "{:?}", verify_ir(&arena));
         assert_eq!(arena.func_idx, 7);
         assert!(arena.is_entry);

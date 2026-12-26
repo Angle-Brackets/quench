@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       cases:
-        description: "Number of randomized 3-way Dynarmic fuzz cases (includes exclusives)"
+        description: "Number of randomized Dynarmic differential fuzz cases (includes exclusives)"
         required: false
         default: "250000"
         type: string
@@ -44,7 +44,7 @@ jobs:
             target/dynarmic-src
             target/dynarmic-build
           key: dynarmic-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/quench-dynarmic-fuzz/build.rs', 'crates/quench-dynarmic-fuzz/cpp/**') }}
-      - name: Run long native Linux AArch64 3-way Dynarmic fuzz
+      - name: Run long native Linux AArch64 Dynarmic differential fuzz
         env:
           INPUT_CASES: ${{ inputs.cases }}
           INPUT_SEED: ${{ inputs.seed }}
@@ -54,7 +54,7 @@ jobs:
           else
             SEED="$(python3 -c 'import secrets; print(secrets.randbits(64))')"
           fi
-          echo "Running Linux AArch64 Dynarmic 3-way fuzz: cases=$INPUT_CASES seed=$SEED"
+          echo "Running Linux AArch64 Dynarmic differential fuzz: cases=$INPUT_CASES seed=$SEED"
           QUENCH_DYNARMIC_CASES="$INPUT_CASES" QUENCH_DYNARMIC_SEED="$SEED" \
             cargo test --release --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml -- --nocapture
 
@@ -82,7 +82,7 @@ jobs:
             target/dynarmic-src
             target/dynarmic-build
           key: dynarmic-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/quench-dynarmic-fuzz/build.rs', 'crates/quench-dynarmic-fuzz/cpp/**') }}
-      - name: Run long native macOS Apple Silicon 3-way Dynarmic fuzz
+      - name: Run long native macOS Apple Silicon Dynarmic differential fuzz
         env:
           INPUT_CASES: ${{ inputs.cases }}
           INPUT_SEED: ${{ inputs.seed }}
@@ -92,6 +92,6 @@ jobs:
           else
             SEED="$(python3 -c 'import secrets; print(secrets.randbits(64))')"
           fi
-          echo "Running macOS Apple Silicon Dynarmic 3-way fuzz: cases=$INPUT_CASES seed=$SEED"
+          echo "Running macOS Apple Silicon Dynarmic differential fuzz: cases=$INPUT_CASES seed=$SEED"
           QUENCH_DYNARMIC_CASES="$INPUT_CASES" QUENCH_DYNARMIC_SEED="$SEED" \
             cargo test --release --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml -- --nocapture

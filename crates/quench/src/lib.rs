@@ -1,12 +1,11 @@
 //! **Quench** — fast, zero-C-compiler in-process Ahead-of-Time (AOT)
-//! binary-to-binary micro-compiler for console static recompilation.
+//! binary recompiler for console static recompilation.
 //!
-//! Stage 2 flat basic-block micro-IR is the default pipeline (`CompilePipeline::Ir`),
-//! with optimizer, hot-register cache, and shared `x86_64` / `aarch64` backends.
-//! Stage 1 legacy direct ARMv6K + Thumb-1 + VFPv2 -> `x86_64` / `aarch64` emitters
-//! remain selectable via `CompilePipeline::LegacyDirect`. Both share recursive-descent
-//! CFG discovery, position-independent `QUENCH01` caching, cross-platform W->RX
-//! executable memory management, lazy fallback, and native Rust override hooks.
+//! Lifts ARMv6K + Thumb-1 + VFPv2 guest binaries to a flat basic-block micro-IR
+//! with a linear optimizer, hot-register cache, and shared `x86_64` / `aarch64`
+//! backends — plus recursive-descent CFG discovery, position-independent
+//! `QUENCH01` caching, cross-platform W->RX executable memory management,
+//! lazy on-demand fallback, and native Rust override hooks.
 
 pub mod arch;
 pub mod backend;
@@ -28,10 +27,10 @@ pub use binary::{
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 pub use runtime::FastmemArena;
 pub use runtime::{
-    call_original, CacheHeader, CodeReader, CompileOptions, CompilePipeline, CompiledImage,
-    ExecBuffer, ExecContext, ICacheSlot, JitSlab, LazyConfig, LazyStats, LoadedModule, MemoryMode, OverrideFn, PluginState,
-    CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
-    CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET, CACHE_MAGIC, DEFAULT_MAX_INSNS_PER_FN,
-    DEFAULT_MAX_SLABS, DEFAULT_MAX_SPAN_BYTES, DEFAULT_SLAB_BYTES, FORMAT_VERSION, ICACHE_SLOTS,
-    MAX_OVERRIDES, MAX_SLAB_BYTES,
+    call_original, CacheHeader, CodeReader, CompileOptions, CompiledImage, ExecBuffer,
+    ExecContext, ICacheSlot, JitSlab, LazyConfig, LazyStats, LoadedModule, MemoryMode, OverrideFn,
+    PluginState, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK,
+    CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET, CACHE_MAGIC,
+    DEFAULT_MAX_INSNS_PER_FN, DEFAULT_MAX_SLABS, DEFAULT_MAX_SPAN_BYTES, DEFAULT_SLAB_BYTES,
+    FORMAT_VERSION, ICACHE_SLOTS, MAX_OVERRIDES, MAX_SLAB_BYTES,
 };

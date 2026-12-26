@@ -1,5 +1,4 @@
-//! 3-way differential verification suites (`Dynarmic == Quench Direct == Quench IR`
-//! plus pure-lazy IR) covering:
+//! Differential verification suites (`Dynarmic == Quench (Default, Lazy Default, Turbo)`)
 //! 1. Page groups (contiguous/strided bursts, LDM/STM, VLDM/VSTM, intervening ALU, pressure)
 //! 2. Cold paths (page-crossing `tbnz #12`, unmapped `cbz` MMIO, mixed mapped->unmapped,
 //!    budget/resume, SVC, pure-lazy call graphs)
@@ -60,7 +59,7 @@ fn dynarmic_smoke_basics() {
         },
     );
     assert_eq!(stats.dyn_mmio_events, 2, "expected 1 MMIO read + 1 MMIO write");
-    assert!(stats.direct_slow_hits >= 2 && stats.ir_slow_hits >= 2);
+    assert!(stats.ir_slow_hits >= 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -276,18 +275,15 @@ fn dynarmic_diff_cold_paths() {
             },
         );
         if k == 24 {
-            assert_eq!(stats.direct_slow_hits, 0, "k=24 stays inside page 0");
             assert_eq!(stats.ir_slow_hits, 0, "k=24 stays inside page 0");
             assert_eq!(stats.ir_lazy_slow_hits, 0, "k=24 stays inside page 0");
         } else {
             // At least one access in the burst straddles 0x0800_1000 for k in [1,2,3,4,6,8,12,16]
             // (e.g., k=1..3 via +0 32-bit, k=4 via +0 LDRD/VLDR.D, k=6 via +4, k=8 via +8 LDRD, k=12 via +12, k=16 via +16 VLDR.D).
             assert!(
-                stats.direct_slow_hits >= 1
-                    && stats.ir_slow_hits >= 1
+                stats.ir_slow_hits >= 1
                     && stats.ir_lazy_slow_hits >= 1,
-                "k={k} expected >= 1 cold hit, got direct={} ir={} lazy={}",
-                stats.direct_slow_hits,
+                "k={k} expected >= 1 cold hit, got aot={} lazy={}",
                 stats.ir_slow_hits,
                 stats.ir_lazy_slow_hits
             );
@@ -333,7 +329,6 @@ fn dynarmic_diff_cold_paths() {
             },
         );
         assert_eq!(stats.dyn_mmio_events, 17, "expected exact 17 MMIO events");
-        assert_eq!(stats.direct_slow_hits, 17);
         assert_eq!(stats.ir_slow_hits, 17);
         assert_eq!(stats.ir_lazy_slow_hits, 17);
     }
@@ -389,7 +384,6 @@ fn dynarmic_diff_cold_paths() {
         assert_eq!(stats.dyn_mmio_events, expected_mmio, "mixed straddle at {start:#x}");
         // `ir_slow_hits` may exceed `expected_mmio` when a coalesced `page_group` straddles page 0 -> page 1
         // and replays the entire group through slow callbacks (only page-1 accesses are recorded in `mmio_log`).
-        assert!(stats.direct_slow_hits >= expected_mmio as u64);
         assert!(stats.ir_slow_hits >= expected_mmio as u64);
         assert!(stats.ir_lazy_slow_hits >= expected_mmio as u64);
     }
@@ -429,21 +423,15 @@ fn dynarmic_diff_cold_paths() {
         assert_eq!(dyn_fin.exit, ExitKind::Return);
         assert_eq!(dyn_fin.r[1], 1800);
 
-        let (_, d_mod) =
-            DiffHarness::compile_loaded(&prog, CompileOptions::legacy_direct_default());
-        let (d_fin, d_exits) = h.run_quench_resuming(&d_mod, &prog, entry, &init, &ram, false, 200);
-        assert!(d_exits >= 1, "LegacyDirect did not preempt on budget");
-        assert_match("cold_budget_resume", "LegacyDirect(Default)", &prog, &dyn_fin, &d_fin, CheckConfig::default());
-
-        let (_, i_mod) = DiffHarness::compile_loaded(&prog, CompileOptions::ir_default());
+        let (_, i_mod) = DiffHarness::compile_loaded(&prog, CompileOptions::default());
         let (i_fin, i_exits) = h.run_quench_resuming(&i_mod, &prog, entry, &init, &ram, false, 200);
-        assert!(i_exits >= 1, "IR did not preempt on budget");
-        assert_match("cold_budget_resume", "IR(Default)", &prog, &dyn_fin, &i_fin, CheckConfig::default());
+        assert!(i_exits >= 1, "Quench did not preempt on budget");
+        assert_match("cold_budget_resume", "Quench(Default)", &prog, &dyn_fin, &i_fin, CheckConfig::default());
 
-        let l_mod = DiffHarness::compile_lazy_ir(&prog, CompileOptions::ir_default());
+        let l_mod = DiffHarness::compile_lazy_ir(&prog, CompileOptions::default());
         let (l_fin, l_exits) = h.run_quench_resuming(&l_mod, &prog, entry, &init, &ram, true, 200);
-        assert!(l_exits >= 1, "IR(Lazy) did not preempt on budget");
-        assert_match("cold_budget_resume", "IR(Lazy Default)", &prog, &dyn_fin, &l_fin, CheckConfig::default());
+        assert!(l_exits >= 1, "Quench(Lazy) did not preempt on budget");
+        assert_match("cold_budget_resume", "Quench(Lazy Default)", &prog, &dyn_fin, &l_fin, CheckConfig::default());
 
         // Multi-function lazy compilation (ARM -> ARM BL -> Thumb BLX -> indirect BLX r9).
         let mut b = Builder::new(CODE_BASE);
@@ -805,8 +793,7 @@ fn dynarmic_diff_exclusives() {
                 stats.dyn_mmio_events
             );
             assert!(
-                stats.direct_slow_hits >= 10
-                    && stats.ir_slow_hits >= 10
+                stats.ir_slow_hits >= 10
                     && stats.ir_lazy_slow_hits >= 10
             );
         }
@@ -836,8 +823,7 @@ fn dynarmic_diff_exclusives() {
             },
         );
         assert!(
-            stats.direct_slow_hits >= 2
-                && stats.ir_slow_hits >= 2
+            stats.ir_slow_hits >= 2
                 && stats.ir_lazy_slow_hits >= 2
         );
     }
@@ -1479,7 +1465,7 @@ fn dynarmic_diff_ungrouped_slow_fp_and_cold_ldm() {
             },
         );
         assert!(stats.dyn_mmio_events >= 7, "expected >=7 slow FP MMIO events, got {}", stats.dyn_mmio_events);
-        assert!(stats.direct_slow_hits >= 8 && stats.ir_slow_hits >= 8 && stats.ir_lazy_slow_hits >= 8);
+        assert!(stats.ir_slow_hits >= 8 && stats.ir_lazy_slow_hits >= 8);
     }
 
     // 6b. Multi-block Bcc diamond merging partial live flags + LDM/STM on SLOW_BASE/MIXED_BASE
@@ -1551,7 +1537,7 @@ fn dynarmic_diff_ungrouped_slow_fp_and_cold_ldm() {
                 },
             );
             assert!(stats.dyn_mmio_events >= 14, "expected >=14 MMIO events, got {}", stats.dyn_mmio_events);
-            assert!(stats.direct_slow_hits >= 15 && stats.ir_slow_hits >= 15);
+            assert!(stats.ir_slow_hits >= 15);
         }
     }
 }

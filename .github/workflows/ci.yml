@@ -28,7 +28,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run benchmark & C compiler comparison
-        run: cargo run --release -p quench-cli -- bench --size-mb 2 --target both --compare-cc --cc-funcs 200 --pipeline both
+        run: cargo run --release -p quench-cli -- bench --size-mb 2 --target both --compare-cc --cc-funcs 200
 
   macos-arm64:
     name: macOS Apple Silicon (MAP_JIT & AArch64 native)
@@ -46,8 +46,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run native AArch64 benchmarks
         run: |
-          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200 --pipeline both
-          cargo run --release -p quench-cli -- bench --lazy --pipeline both
+          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200
+          cargo run --release -p quench-cli -- bench --lazy
 
   linux-arm64:
     name: Linux aarch64 (icache & mprotect RX native)
@@ -65,8 +65,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run native AArch64 benchmarks
         run: |
-          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200 --pipeline both
-          cargo run --release -p quench-cli -- bench --lazy --pipeline both
+          cargo run --release -p quench-cli -- bench --size-mb 2 --target native --compare-cc --cc-funcs 200
+          cargo run --release -p quench-cli -- bench --lazy
 
   windows-x64:
     name: Windows x86_64 (VirtualAlloc & sysv64 ABI)
@@ -81,7 +81,7 @@ jobs:
         run: cargo test --workspace
 
   dynarmic-diff:
-    name: Dynarmic 3-way diff (${{ matrix.label }})
+    name: Dynarmic differential (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
@@ -119,7 +119,7 @@ jobs:
           key: dynarmic-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/quench-dynarmic-fuzz/build.rs', 'crates/quench-dynarmic-fuzz/cpp/**') }}
       - name: Run clippy on quench-dynarmic-fuzz
         run: cargo clippy --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml --all-targets -- -D warnings
-      - name: Run Dynarmic 3-way differential suites (500 fuzz cases)
+      - name: Run Dynarmic differential suites (500 fuzz cases)
         env:
           QUENCH_DYNARMIC_CASES: "500"
         run: cargo test --release --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml -- --nocapture
@@ -145,9 +145,9 @@ jobs:
           key: dynarmic-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/quench-dynarmic-fuzz/build.rs', 'crates/quench-dynarmic-fuzz/cpp/**') }}
       - name: Run workspace tests (release)
         run: cargo test --workspace --release
-      - name: Run extended Dynarmic 3-way fuzz (2000 cases)
+      - name: Run extended Dynarmic differential fuzz (2000 cases)
         env:
           QUENCH_DYNARMIC_CASES: "2000"
         run: cargo test --release --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml -- --nocapture
       - name: Run extended benchmark & C compiler comparison
-        run: cargo run --release -p quench-cli -- bench --size-mb 8 --target both --compare-cc --pipeline both
+        run: cargo run --release -p quench-cli -- bench --size-mb 8 --target both --compare-cc

@@ -20,7 +20,7 @@ use quench::ir::{
 };
 use quench::{
     call_original, compile_program, Arm32Code, Arm32Context, Arm32Host, CodeReader,
-    CompileOptions, CompilePipeline, CompiledImage, ExecContext, HostArch, LazyConfig,
+    CompileOptions, CompiledImage, ExecContext, HostArch, LazyConfig,
     LoadedModule, MemoryMode, PluginState, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED,
     CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET, EXIT_BUDGET, EXIT_NONE,
     EXIT_SVC, EXIT_UNWIND,
@@ -818,7 +818,7 @@ fn assert_snapshots_eq(label: &str, d: &ExecSnapshot, ir: &ExecSnapshot, turbo: 
         assert_eq!(d.stack, ir.stack, "[{label}] stack RAM mismatch");
         assert_eq!(d.interpreted, ir.interpreted, "[{label}] interpreted mismatch");
     } else {
-        assert_eq!(d, ir, "[{label}] full Arm32Context/RAM mismatch between Direct and Ir");
+        assert_eq!(d, ir, "[{label}] full Arm32Context/RAM mismatch between AOT and Lazy");
     }
 }
 
@@ -830,15 +830,24 @@ fn assert_direct_eq_ir(
     init_ram: &RamInit,
     opts: CompileOptions,
 ) -> ExecSnapshot {
-    let direct_opts = opts.with_pipeline(CompilePipeline::LegacyDirect);
-    let ir_opts = opts.with_pipeline(CompilePipeline::Ir);
-    let (_, direct_mod) = compile_loaded_with_opts(program, &[], direct_opts);
-    let (_, ir_mod) = compile_loaded_with_opts(program, &[], ir_opts);
-    let d_snap = run_one(&direct_mod, entry, init_ctx, init_ram, opts.memory_mode);
-    let ir_snap = run_one(&ir_mod, entry, init_ctx, init_ram, opts.memory_mode);
+    let (_, aot_mod) = compile_loaded_with_opts(program, &[], opts);
+    let mut lazy_cfg = LazyConfig::default()
+        .with_fold_literals(opts.fold_text_literals)
+        .with_emit_vfp_vectors(opts.emit_vfp_vectors)
+        .with_reader(CodeReader::StaticSlice {
+            base: program.text.base,
+            bytes: Arc::from(program.text.bytes.as_slice()),
+        });
+    if let MemoryMode::Fastmem { mask: Some(m) } = opts.memory_mode {
+        lazy_cfg = lazy_cfg.with_fastmem_mask(Some(m));
+    }
+    let lazy_mod = LoadedModule::empty_lazy(opts, lazy_cfg).expect("empty_lazy failed");
+
+    let aot_snap = run_one(&aot_mod, entry, init_ctx, init_ram, opts.memory_mode);
+    let lazy_snap = run_one(&lazy_mod, entry, init_ctx, init_ram, opts.memory_mode);
     let is_turbo = !opts.verify_return_pc || !opts.emit_budget_checks;
-    assert_snapshots_eq(label, &d_snap, &ir_snap, is_turbo);
-    ir_snap
+    assert_snapshots_eq(label, &aot_snap, &lazy_snap, is_turbo);
+    aot_snap
 }
 
 fn assert_direct_eq_ir_all_modes(
@@ -1375,17 +1384,35 @@ fn diff_thumb1_and_interworking_blx_mov_pc_lr() {
     init.r[0] = 0x1234;
     assert_direct_eq_ir_all_modes("thumb_interwork", &program, arm_entry, &init, &ram);
 
-    // Cross-mode `BLX` to `MOV pc, lr`: keeps Thumb in Turbo, unwinds in Default.
+    // Cross-mode `BLX` to `MOV pc, lr`: keeps Thumb in Turbo; in Default, `verify_return_pc`
+    // catches the Thumb/ARM mismatch and redirects via IndirectJump (unwinds without a code
+    // reader, or lazily decodes `t_blx_off + 4` as ARM when readable via `StaticSlice`).
     init.r[0] = 7;
-    let d_cross = assert_direct_eq_ir(
-        "cross_mode_blx_mov_pc_lr_default",
-        &program,
-        thumb_caller | 1,
-        &init,
-        &ram,
-        CompileOptions::default(),
-    );
-    assert_eq!(d_cross.exit, EXIT_UNWIND);
+    let (_, d_aot_nolazy) = compile_loaded_with_opts(&program, &[], CompileOptions::default());
+    let d_aot_nolazy = d_aot_nolazy.without_lazy_fallback();
+    let d_unw = run_one(&d_aot_nolazy, thumb_caller | 1, &init, &ram, MemoryMode::PageTable);
+    assert_eq!(d_unw.exit, EXIT_UNWIND);
+    assert_eq!(d_unw.r[0], 12);
+    assert_eq!(d_unw.r[15], t_blx_off + 4);
+    assert_eq!(d_unw.thumb, 0);
+
+    let reader_cfg = || {
+        LazyConfig::default().with_reader(CodeReader::StaticSlice {
+            base: program.text.base,
+            bytes: Arc::from(program.text.bytes.as_slice()),
+        })
+    };
+    let (_, d_aot_reader) = compile_loaded_with_opts(&program, &[], CompileOptions::default());
+    let d_aot_reader = d_aot_reader.with_lazy_config(reader_cfg()).expect("with_lazy_config failed");
+    let d_lazy = LoadedModule::empty_lazy(CompileOptions::default(), reader_cfg())
+        .expect("empty_lazy failed");
+    let d_aot_snap = run_one(&d_aot_reader, thumb_caller | 1, &init, &ram, MemoryMode::PageTable);
+    let d_lazy_snap = run_one(&d_lazy, thumb_caller | 1, &init, &ram, MemoryMode::PageTable);
+    assert_snapshots_eq("cross_mode_blx_mov_pc_lr_default", &d_aot_snap, &d_lazy_snap, false);
+    assert_eq!(d_aot_snap.exit, EXIT_NONE);
+    assert_eq!(d_aot_snap.r[0], 17);
+    assert_eq!(d_aot_snap.r[15], t_blx_off + 4);
+    assert_eq!(d_aot_snap.thumb, 0);
     let t_cross = assert_direct_eq_ir(
         "cross_mode_blx_mov_pc_lr_turbo",
         &program,
@@ -1574,27 +1601,9 @@ fn diff_override_plugin_state_stale_svc_budget_and_cache_roundtrip() {
     );
     IR_OVR_TARGET.store(ovr_target, Ordering::Relaxed);
 
-    // Override + PluginState + call_original (LegacyDirect == Ir) + default pipeline checks.
-    assert_eq!(CompilePipeline::default(), CompilePipeline::Ir);
-    assert_eq!(CompileOptions::default().pipeline, CompilePipeline::Ir);
-    assert_eq!(CompileOptions::turbo_fastmem(None).pipeline, CompilePipeline::Ir);
-    assert_eq!(LazyConfig::default().pipeline, CompilePipeline::Ir);
-    assert_eq!(
-        CompileOptions::legacy_direct_default().pipeline,
-        CompilePipeline::LegacyDirect
-    );
-    assert_eq!(
-        CompileOptions::legacy_direct_turbo_fastmem(None).pipeline,
-        CompilePipeline::LegacyDirect
-    );
-
-    let (_, d_ovr) =
-        compile_loaded_with_opts(&program, &[ovr_target], CompileOptions::legacy_direct_default());
+    // Override + PluginState + call_original + QUENCH01 roundtrip.
     let (ir_img, mut ir_ovr) =
-        compile_loaded_with_opts(&program, &[ovr_target], CompileOptions::ir_default());
-    let d_ovr = d_ovr
-        .with_overrides(&[(ovr_target, ir_override_hook)])
-        .with_plugin_state(PluginState([100, 0, 0, 0]));
+        compile_loaded_with_opts(&program, &[ovr_target], CompileOptions::default());
     ir_ovr = ir_ovr
         .with_overrides(&[(ovr_target, ir_override_hook)])
         .with_plugin_state(PluginState([100, 0, 0, 0]));
@@ -1602,10 +1611,8 @@ fn diff_override_plugin_state_stale_svc_budget_and_cache_roundtrip() {
     let ram = RamInit::default();
     let mut init = InitState::default();
     init.r[0] = 5;
-    let d_snap = run_one(&d_ovr, ovr_caller, &init, &ram, MemoryMode::PageTable);
     let ir_snap = run_one(&ir_ovr, ovr_caller, &init, &ram, MemoryMode::PageTable);
-    assert_eq!(d_snap.r[0], 121);
-    assert_snapshots_eq("override_plugin_state", &d_snap, &ir_snap, false);
+    assert_eq!(ir_snap.r[0], 121);
 
     // Staleness check invalidates only modified function.
     let mut guest_ram = b.bytes.clone();
@@ -1654,7 +1661,7 @@ fn diff_override_plugin_state_stale_svc_budget_and_cache_roundtrip() {
     assert_eq!(snap_rt.r[0], 22);
 
     let (turbo_img, _) =
-        compile_loaded_with_opts(&program, &[], CompileOptions::ir_turbo_fastmem(None));
+        compile_loaded_with_opts(&program, &[], CompileOptions::turbo_fastmem(None));
     let expected_flags = CACHE_FLAG_FASTMEM
         | CACHE_FLAG_NO_BUDGET
         | CACHE_FLAG_NO_VERIFY_RET
@@ -1892,11 +1899,11 @@ fn gen_fuzz_program(rng: &mut Rng) -> (Program, u32, InitState, RamInit) {
 }
 
 #[test]
-fn fuzz_direct_vs_ir_differential() {
+fn fuzz_aot_vs_lazy_and_turbo_differential() {
     let mut rng = Rng(0x51A6_E2F0_9D3C_B741);
     for case_idx in 0..220usize {
         let (program, entry, init, ram) = gen_fuzz_program(&mut rng);
-        assert_direct_eq_ir(
+        let def_snap = assert_direct_eq_ir(
             &format!("fuzz_{case_idx}/default"),
             &program,
             entry,
@@ -1904,13 +1911,19 @@ fn fuzz_direct_vs_ir_differential() {
             &ram,
             CompileOptions::default(),
         );
-        assert_direct_eq_ir(
+        let turbo_snap = assert_direct_eq_ir(
             &format!("fuzz_{case_idx}/turbo"),
             &program,
             entry,
             &init,
             &ram,
             CompileOptions::turbo_fastmem(None),
+        );
+        assert_snapshots_eq(
+            &format!("fuzz_{case_idx}/default_vs_turbo"),
+            &def_snap,
+            &turbo_snap,
+            true,
         );
     }
 }
@@ -1944,7 +1957,7 @@ fn pure_lazy_ir_and_overlay_invalidation() {
     ov2.arm(bx(AL, 14));
 
     // 1. Default IR lazy mode (`PageTable`) + overlay hot-swap.
-    let mut loaded = LoadedModule::empty_lazy(CompileOptions::ir_default(), LazyConfig::default())
+    let mut loaded = LoadedModule::empty_lazy(CompileOptions::default(), LazyConfig::default())
         .expect("empty_lazy ir_default failed");
     let ram = RamInit::default();
     let mut m = Machine::from_init(&InitState::default(), &ram, &MINIMAL_HOST);
@@ -1973,7 +1986,7 @@ fn pure_lazy_ir_and_overlay_invalidation() {
     {
         let code_arc: Arc<[u8]> = Arc::from(b.bytes.as_slice());
         let turbo_lazy = LoadedModule::empty_lazy(
-            CompileOptions::ir_turbo_fastmem(None),
+            CompileOptions::turbo_fastmem(None),
             LazyConfig::default().with_reader(CodeReader::StaticSlice {
                 base: BASE,
                 bytes: code_arc,
@@ -2264,7 +2277,7 @@ fn synthetic_32gpr_ir_exec_and_a64_structural() {
     let mut func = build_32gpr_ir_fn();
     assert!(verify_ir(&func).is_ok(), "raw 32-GPR IR failed verify_ir");
 
-    let x64_opts = CompileOptions::ir_default();
+    let x64_opts = CompileOptions::default();
     let mut opt_scratch = IrOptScratch::new();
     optimize_function(&mut func, x64_opts, &mut opt_scratch);
     assert!(verify_ir(&func).is_ok(), "optimized 32-GPR IR failed verify_ir");
@@ -2291,7 +2304,7 @@ fn synthetic_32gpr_ir_exec_and_a64_structural() {
 
     let a64_opts = CompileOptions {
         target: HostArch::AArch64,
-        ..CompileOptions::ir_default()
+        ..CompileOptions::default()
     };
     let a64_img = compile_ir_function_a64(&func, a64_opts, RegCacheConfig::aarch64_arm32());
     verify_a64_structural_and_objdump("synthetic_32gpr", &a64_img);
@@ -2374,7 +2387,7 @@ fn synthetic_32gpr_ir_exec_and_a64_structural() {
 
     let fast_opts = CompileOptions {
         memory_mode: MemoryMode::Fastmem { mask: None },
-        ..CompileOptions::ir_default()
+        ..CompileOptions::default()
     };
     let mut fused_opt = IrFunction {
         ops: fused_fn.ops.clone(),
@@ -2410,7 +2423,7 @@ fn synthetic_32gpr_ir_exec_and_a64_structural() {
     {
         let pt_img = compile_ir_function_x64(
             &fused_fn,
-            CompileOptions::ir_default(),
+            CompileOptions::default(),
             RegCacheConfig::x86_64_arm32(),
         );
         let fm_img = compile_ir_function_x64(&fused_fn, fast_opts, RegCacheConfig::x86_64_arm32());
@@ -2472,7 +2485,7 @@ fn synthetic_32gpr_ir_exec_and_a64_structural() {
     pg_fn.end_block(bp);
 
     let mut pg_opt = pg_fn;
-    optimize_function(&mut pg_opt, CompileOptions::ir_default(), &mut opt_scratch);
+    optimize_function(&mut pg_opt, CompileOptions::default(), &mut opt_scratch);
     assert!(verify_ir(&pg_opt).is_ok());
     assert!(!pg_opt.page_groups.is_empty(), "expected page_group coalescing on contiguous loads");
 
@@ -2483,7 +2496,7 @@ fn synthetic_32gpr_ir_exec_and_a64_structural() {
     {
         let pg_x64 = compile_ir_function_x64(
             &pg_opt,
-            CompileOptions::ir_default(),
+            CompileOptions::default(),
             RegCacheConfig::x86_64_arm32(),
         );
         let pg_loaded = pg_x64.into_loaded_exec().expect("load page_group x64");
@@ -2684,14 +2697,14 @@ fn reg_w64_big_endian_cold_read_and_write_fp_double_page_group() {
 
     let a64_opts = CompileOptions {
         target: HostArch::AArch64,
-        ..CompileOptions::ir_default()
+        ..CompileOptions::default()
     };
     let be_a64_img = compile_ir_function_a64(&be64_fn, a64_opts, RegCacheConfig::aarch64_arm32());
     verify_a64_structural_and_objdump("reg_w64_be_cold_read", &be_a64_img);
 
     let be_x64_img = compile_ir_function_x64(
         &be64_fn,
-        CompileOptions::ir_default(),
+        CompileOptions::default(),
         RegCacheConfig::x86_64_arm32(),
     );
     #[cfg(target_arch = "x86_64")]
@@ -2885,7 +2898,7 @@ fn reg_w64_big_endian_cold_read_and_write_fp_double_page_group() {
 
     let pg_fp_x64_img = compile_ir_function_x64(
         &pg_fp_x64,
-        CompileOptions::ir_default(),
+        CompileOptions::default(),
         RegCacheConfig::x86_64_arm32(),
     );
     #[cfg(target_arch = "x86_64")]
@@ -2974,7 +2987,7 @@ fn reg_partial_flag_fusion_and_budget_live_flags() {
 
     let pf_x64 = compile_ir_function_x64(
         &pf,
-        CompileOptions::ir_default(),
+        CompileOptions::default(),
         RegCacheConfig::x86_64_arm32(),
     );
     #[cfg(target_arch = "x86_64")]
@@ -2984,7 +2997,7 @@ fn reg_partial_flag_fusion_and_budget_live_flags() {
 
     let a64_opts = CompileOptions {
         target: HostArch::AArch64,
-        ..CompileOptions::ir_default()
+        ..CompileOptions::default()
     };
     let pf_a64 = compile_ir_function_a64(&pf, a64_opts, RegCacheConfig::aarch64_arm32());
     verify_a64_structural_and_objdump("reg_partial_flag_fusion", &pf_a64);
@@ -3066,28 +3079,20 @@ fn reg_partial_flag_fusion_and_budget_live_flags() {
         if budget == 2 {
             // `BudgetCheck::flags_read()` is intentionally `FlagMask::NONE`, so dead flags
             // entering a counted loop's `BudgetCheck` are elided under IR.
-            let (_, direct_mod) = compile_loaded_with_opts(
-                &program,
-                &[],
-                opts.with_pipeline(CompilePipeline::LegacyDirect),
-            );
-            let (_, ir_mod) =
-                compile_loaded_with_opts(&program, &[], opts.with_pipeline(CompilePipeline::Ir));
-            let d = run_one(&direct_mod, dead_flag_loop_fn, &init, &ram, opts.memory_mode);
+            let (_, ir_mod) = compile_loaded_with_opts(&program, &[], opts);
             let ir = run_one(&ir_mod, dead_flag_loop_fn, &init, &ram, opts.memory_mode);
-            assert_eq!(d.exit, EXIT_BUDGET, "[budget_dead_flags_bud2] direct exit mismatch");
-            assert_eq!(ir.exit, EXIT_BUDGET, "[budget_dead_flags_bud2] ir exit mismatch");
-            assert_eq!(d.budget, 0, "[budget_dead_flags_bud2] direct budget mismatch");
-            assert_eq!(ir.budget, 0, "[budget_dead_flags_bud2] ir budget mismatch");
-            assert_eq!(d.r, ir.r, "[budget_dead_flags_bud2] r[0..16] mismatch");
-            assert_eq!(d.q, ir.q, "[budget_dead_flags_bud2] q mismatch");
-            assert_eq!(d.ge, ir.ge, "[budget_dead_flags_bud2] ge mismatch");
-            assert_eq!(d.thumb, ir.thumb, "[budget_dead_flags_bud2] thumb mismatch");
-            assert_eq!(d.svc, ir.svc, "[budget_dead_flags_bud2] svc mismatch");
-            assert_eq!(d.heap, ir.heap, "[budget_dead_flags_bud2] heap RAM mismatch");
-            assert_eq!(d.slow, ir.slow, "[budget_dead_flags_bud2] slow RAM mismatch");
-            assert_eq!(d.stack, ir.stack, "[budget_dead_flags_bud2] stack RAM mismatch");
-            assert_eq!(d.wrap, ir.wrap, "[budget_dead_flags_bud2] wrap RAM mismatch");
+            assert_eq!(ir.exit, EXIT_BUDGET, "[budget_dead_flags_bud2] exit mismatch");
+            assert_eq!(ir.budget, 0, "[budget_dead_flags_bud2] budget mismatch");
+            let lazy_mod = LoadedModule::empty_lazy(
+                opts,
+                LazyConfig::default().with_reader(CodeReader::StaticSlice {
+                    base: program.text.base,
+                    bytes: Arc::from(program.text.bytes.as_slice()),
+                }),
+            )
+            .expect("empty_lazy failed");
+            let lz = run_one(&lazy_mod, dead_flag_loop_fn, &init, &ram, opts.memory_mode);
+            assert_snapshots_eq("budget_dead_flags_bud2", &ir, &lz, false);
         } else {
             assert_direct_eq_ir(
                 &format!("budget_dead_flags_bud{budget}"),
@@ -3183,7 +3188,7 @@ fn reg_ir_x64_zero_rsp_and_standalone_vfp_vector_guard() {
     );
     let x64_opts = CompileOptions {
         target: HostArch::X86_64,
-        ..CompileOptions::ir_default()
+        ..CompileOptions::default()
     };
     let thumb_x64_img = compile_program(1, 2, &thumb_prog, &[], x64_opts, |_, _| {});
     let code = thumb_x64_img.code_bytes();
@@ -3625,7 +3630,7 @@ fn diff_exclusive_monitor_all_widths_aliasing_flags_and_modes() {
         fn_all,
         &init1,
         &ram,
-        CompileOptions::ir_default(),
+        CompileOptions::default(),
     );
     assert_eq!(s1.r[2], 0x1122_3344);
     assert_eq!(s1.r[3], 0);
@@ -3656,7 +3661,7 @@ fn diff_exclusive_monitor_all_widths_aliasing_flags_and_modes() {
         fn_alias,
         &init2,
         &ram,
-        CompileOptions::ir_default(),
+        CompileOptions::default(),
     );
     assert_eq!(s2.r[4], 0);
     assert_eq!(s2.r[5], 0); // STREX rd==rn==rm succeeded -> rd=0
@@ -3680,7 +3685,7 @@ fn diff_exclusive_monitor_all_widths_aliasing_flags_and_modes() {
         fn_flags,
         &init3,
         &ram,
-        CompileOptions::ir_default(),
+        CompileOptions::default(),
     );
     assert_eq!(s3.r[5] & 0xF000_0000, 0x9000_0000);
     assert_eq!(s3.r[8] & 0xF000_0000, 0x9000_0000);
@@ -3703,7 +3708,7 @@ fn diff_exclusive_monitor_all_widths_aliasing_flags_and_modes() {
         fn_cond_keep,
         &init4,
         &ram,
-        CompileOptions::ir_default(),
+        CompileOptions::default(),
     );
     assert_eq!(s4.r[5], 0xAAAA_AAAA); // STREXNE skipped
     assert_eq!(s4.r[7], 0); // STREXEQ succeeded
@@ -3723,7 +3728,7 @@ fn diff_exclusive_monitor_all_widths_aliasing_flags_and_modes() {
             g_fn,
             &init1,
             &ram,
-            CompileOptions::ir_default(),
+            CompileOptions::default(),
         );
         assert_eq!(sg.interpreted.len(), 1, "{name} must still interpret");
     }
@@ -3748,7 +3753,7 @@ fn ir_a64_exclusive_ops_structural_and_flag_preservation() {
     let program = Program::new(Segment::new(BASE, b.bytes), vec![(entry, SeedSource::Entry)]);
     let a64_opts = CompileOptions {
         target: HostArch::AArch64,
-        ..CompileOptions::ir_default()
+        ..CompileOptions::default()
     };
     let img = compile_program(1, 2, &program, &[], a64_opts, |_, _| {});
     verify_a64_structural_and_objdump("ir_a64_exclusive_ops", &img);
@@ -3823,7 +3828,7 @@ fn pure_lazy_ir_scratch_reuse_and_exclusive_invalidation() {
         }
     }
 
-    let mut loaded = LoadedModule::empty_lazy(CompileOptions::ir_default(), LazyConfig::default())
+    let mut loaded = LoadedModule::empty_lazy(CompileOptions::default(), LazyConfig::default())
         .expect("empty_lazy ir_default failed");
     let mut ram = RamInit::default();
     ram.write_heap_u32(HEAP, 40);

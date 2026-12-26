@@ -970,7 +970,7 @@ fn audit_synthetic_x64_image_with_overrides_vfp_thumb_and_slowpaths() {
         fold_text_literals: true,
         emit_vfp_vectors: true,
         threads: None,
-        ..CompileOptions::legacy_direct_default()
+        ..CompileOptions::default()
     };
     let overrides = [arm_ovr, thumb_ovr | 1];
     let image = compile_program(0xCAFE_BABE, 0x1234_5678, &program, &overrides, options, |_, _| {});
@@ -1086,13 +1086,13 @@ fn audit_fastmem_and_turbo_x64_images() {
     };
 
     for options in [
-        CompileOptions::legacy_direct_default(),
-        CompileOptions::legacy_direct_turbo_fastmem(None),
+        CompileOptions::default(),
+        CompileOptions::turbo_fastmem(None),
         CompileOptions {
             memory_mode: MemoryMode::Fastmem { mask: Some(0x00FF_FFFF) },
             emit_budget_checks: false,
             verify_return_pc: false,
-            ..CompileOptions::legacy_direct_default()
+            ..CompileOptions::default()
         },
     ] {
         let image = compile_program(0xDEAD_BEEF, 0xABCD_EF01, &program, &[], options, |_, _| {});
@@ -1222,22 +1222,22 @@ fn audit_ir_x64_default_and_turbo_and_fuzz() {
     let overrides = [arm_ovr, thumb_ovr | 1];
 
     for (label, opts) in [
-        ("ir_default", CompileOptions::ir_default()),
+        ("ir_default", CompileOptions::default()),
         (
             "ir_fastmem_unmasked",
             CompileOptions {
                 memory_mode: MemoryMode::Fastmem { mask: None },
-                ..CompileOptions::ir_default()
+                ..CompileOptions::default()
             },
         ),
         (
             "ir_fastmem_masked",
             CompileOptions {
                 memory_mode: MemoryMode::Fastmem { mask: Some(0x00FF_FFFF) },
-                ..CompileOptions::ir_default()
+                ..CompileOptions::default()
             },
         ),
-        ("ir_turbo", CompileOptions::ir_turbo_fastmem(None)),
+        ("ir_turbo", CompileOptions::turbo_fastmem(None)),
     ] {
         let image = compile_program(0xBEEF_2002, 0x1357_9BDF, &program, &overrides, opts, |_, _| {});
         assert_eq!(image.flags, opts.cache_flags(), "{label} flags");
@@ -1291,9 +1291,9 @@ fn audit_ir_x64_default_and_turbo_and_fuzz() {
             slots: None,
         };
         let opts = if idx & 1 == 0 {
-            CompileOptions::ir_default()
+            CompileOptions::default()
         } else {
-            CompileOptions::ir_turbo_fastmem(None)
+            CompileOptions::turbo_fastmem(None)
         };
         let img = compile_program(idx as u64, 0xFACE_0000 + idx as u64, &prog, &[], opts, |_, _| {});
         let _ = audit_aot_image(&img);

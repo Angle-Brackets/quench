@@ -8,15 +8,14 @@ use std::time::Instant;
 
 use crate::arch::arm32::abi::Arm32Context;
 use crate::arch::arm32::discover::{explore_single, Mode};
-use crate::arch::arm32::{emit_a64, emit_x64};
-use crate::backend::{ir_a64, ir_x64, HostArch};
+use crate::backend::{ir_a64, ir_x64, rt_a64, rt_x64, HostArch};
 use crate::runtime::cache::{
     CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET,
 };
 use crate::runtime::jit_slab::{DEFAULT_SLAB_BYTES, MAX_SLAB_BYTES};
 #[cfg(not(target_os = "horizon"))]
 use crate::runtime::jit_slab::JitSlab;
-use crate::runtime::{CompileOptions, CompilePipeline, MemoryMode};
+use crate::runtime::{CompileOptions, MemoryMode};
 
 /// Default maximum guest instructions explored per lazily compiled function.
 pub const DEFAULT_MAX_INSNS_PER_FN: usize = 4096;
@@ -131,8 +130,6 @@ pub struct LazyConfig {
     pub record_hints: bool,
     /// Fastmem address mask when loading a masked-fastmem v1 cache from disk without an in-memory mask.
     pub fastmem_mask: Option<u32>,
-    /// Code generation pipeline used for lazily compiled functions (default: [`CompilePipeline::Ir`]).
-    pub pipeline: CompilePipeline,
     /// Fault-free guest instruction source (default: [`CodeReader::PageTable`]).
     pub reader: CodeReader,
 }
@@ -149,7 +146,6 @@ impl Default for LazyConfig {
             emit_vfp_vectors: true,
             record_hints: true,
             fastmem_mask: None,
-            pipeline: CompilePipeline::Ir,
             reader: CodeReader::PageTable,
         }
     }
@@ -201,11 +197,6 @@ impl LazyConfig {
         self
     }
 
-    pub fn with_pipeline(mut self, pipeline: CompilePipeline) -> Self {
-        self.pipeline = pipeline;
-        self
-    }
-
     pub fn with_reader(mut self, reader: CodeReader) -> Self {
         self.reader = reader;
         self
@@ -234,7 +225,6 @@ struct LazyConfigParams {
     emit_vfp_vectors: bool,
     record_hints: bool,
     fastmem_mask: Option<u32>,
-    pipeline: CompilePipeline,
 }
 
 impl Default for LazyConfigParams {
@@ -248,15 +238,14 @@ impl Default for LazyConfigParams {
             emit_vfp_vectors: true,
             record_hints: true,
             fastmem_mask: None,
-            pipeline: CompilePipeline::Ir,
         }
     }
 }
 
 #[cfg(not(target_os = "horizon"))]
 enum SlabStubs {
-    X64(emit_x64::RuntimeStubs),
-    A64(emit_a64::RuntimeStubs),
+    X64(rt_x64::RuntimeStubs),
+    A64(rt_a64::RuntimeStubs),
 }
 
 #[cfg(not(target_os = "horizon"))]
@@ -280,13 +269,13 @@ impl ActiveSlab {
     ) -> Result<SlabStubs, String> {
         match host_arch {
             HostArch::X86_64 => {
-                let hdr = emit_x64::emit_stub_header(options);
+                let hdr = rt_x64::emit_stub_header(options);
                 let (off, _) = slab.append_aligned(16, &hdr.bytes)?;
                 debug_assert_eq!(off, 0);
                 Ok(SlabStubs::X64(hdr.stubs))
             }
             HostArch::AArch64 => {
-                let hdr = emit_a64::emit_stub_header();
+                let hdr = rt_a64::emit_stub_header();
                 let (off, _) = slab.append_aligned(4, &hdr.bytes)?;
                 debug_assert_eq!(off, 0);
                 Ok(SlabStubs::A64(hdr.stubs))
@@ -308,8 +297,8 @@ struct LazyFnRecord {
 }
 
 enum UnpatchedLazyFn {
-    X64(emit_x64::UnpatchedX64Fn),
-    A64(emit_a64::UnpatchedA64Fn),
+    X64(rt_x64::UnpatchedX64Fn),
+    A64(rt_a64::UnpatchedA64Fn),
 }
 
 impl UnpatchedLazyFn {
@@ -518,7 +507,6 @@ impl LazyRuntime {
                 emit_vfp_vectors: config.emit_vfp_vectors,
                 record_hints: config.record_hints,
                 fastmem_mask: config.fastmem_mask,
-                pipeline: config.pipeline,
             },
             code_ranges: config.code_ranges,
             reader: config.reader,
@@ -568,7 +556,6 @@ impl LazyRuntime {
         };
         Some(CompileOptions {
             target: host_arch,
-            pipeline: self.params.pipeline,
             fold_text_literals: self.params.fold_literals,
             emit_vfp_vectors: self.params.emit_vfp_vectors,
             threads: Some(1),
@@ -669,76 +656,35 @@ impl LazyRuntime {
             options.fold_text_literals = false;
         }
 
-        let unpatched = match (options.pipeline, host_arch) {
-            (CompilePipeline::LegacyDirect, HostArch::X86_64) => {
-                let mut labels: Vec<u32> = explored.func.labels.into_iter().collect();
-                if !labels.contains(&addr) {
-                    labels.push(addr);
-                }
-                emit_x64::compile_single_unpatched(
-                    &explored.segment,
-                    addr,
-                    mode,
-                    explored.func.instructions,
-                    labels,
-                    options,
-                )
-                .map(UnpatchedLazyFn::X64)
-            }
-            (CompilePipeline::LegacyDirect, HostArch::AArch64) => {
-                let mut labels: Vec<u32> = explored.func.labels.into_iter().collect();
-                if !labels.contains(&addr) {
-                    labels.push(addr);
-                }
-                emit_a64::compile_single_unpatched(
-                    &explored.segment,
-                    addr,
-                    mode,
-                    explored.func.instructions,
-                    labels,
-                    options,
-                )
-                .map(UnpatchedLazyFn::A64)
-            }
-            (CompilePipeline::Ir, HostArch::X86_64) => {
+        let mut unpatched = match host_arch {
+            HostArch::X86_64 => {
                 // Safety: `explore_single` (which calls user `self.reader`) already returned,
                 // and this mutable borrow ends before `commit_compiled`.
                 let state = unsafe { &mut *self.state.get() };
                 let scratch = state
                     .ir_x64_scratch
                     .get_or_insert_with(|| Box::new(ir_x64::LazyIrScratch::new()));
-                Some(UnpatchedLazyFn::X64(
-                    ir_x64::compile_single_unpatched_with_scratch(
-                        addr,
-                        &explored.func,
-                        &explored.segment,
-                        options,
-                        scratch,
-                    ),
+                UnpatchedLazyFn::X64(ir_x64::compile_single_unpatched_with_scratch(
+                    addr,
+                    &explored.func,
+                    &explored.segment,
+                    options,
+                    scratch,
                 ))
             }
-            (CompilePipeline::Ir, HostArch::AArch64) => {
+            HostArch::AArch64 => {
                 let state = unsafe { &mut *self.state.get() };
                 let scratch = state
                     .ir_a64_scratch
                     .get_or_insert_with(|| Box::new(ir_a64::LazyIrScratch::new()));
-                Some(UnpatchedLazyFn::A64(
-                    ir_a64::compile_single_unpatched_with_scratch(
-                        addr,
-                        &explored.func,
-                        &explored.segment,
-                        options,
-                        scratch,
-                    ),
+                UnpatchedLazyFn::A64(ir_a64::compile_single_unpatched_with_scratch(
+                    addr,
+                    &explored.func,
+                    &explored.segment,
+                    options,
+                    scratch,
                 ))
             }
-        };
-        let Some(mut unpatched) = unpatched else {
-            unsafe {
-                let state = &mut *self.state.get();
-                state.stats.rejected_misses = state.stats.rejected_misses.saturating_add(1);
-            }
-            return LazyLookup::MissCacheable { reclaimed: false };
         };
 
         let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;

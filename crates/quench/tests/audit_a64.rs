@@ -290,7 +290,7 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
             CompileOptions {
                 target: HostArch::AArch64,
                 threads: Some(1),
-                ..CompileOptions::legacy_direct_default()
+                ..CompileOptions::default()
             },
         ),
         (
@@ -299,7 +299,7 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
                 target: HostArch::AArch64,
                 threads: Some(1),
                 memory_mode: MemoryMode::Fastmem { mask: None },
-                ..CompileOptions::legacy_direct_default()
+                ..CompileOptions::default()
             },
         ),
         (
@@ -310,7 +310,7 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
                 memory_mode: MemoryMode::Fastmem {
                     mask: Some(0x00FF_FFFF),
                 },
-                ..CompileOptions::legacy_direct_default()
+                ..CompileOptions::default()
             },
         ),
         (
@@ -318,7 +318,7 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
             CompileOptions {
                 target: HostArch::AArch64,
                 threads: Some(1),
-                ..CompileOptions::legacy_direct_turbo_fastmem(None)
+                ..CompileOptions::turbo_fastmem(None)
             },
         ),
     ];
@@ -435,7 +435,7 @@ fn audit_ir_a64_default_and_turbo_and_objdump() {
             CompileOptions {
                 target: HostArch::AArch64,
                 threads: Some(1),
-                ..CompileOptions::ir_default()
+                ..CompileOptions::default()
             },
         ),
         (
@@ -444,7 +444,7 @@ fn audit_ir_a64_default_and_turbo_and_objdump() {
                 target: HostArch::AArch64,
                 threads: Some(1),
                 memory_mode: MemoryMode::Fastmem { mask: None },
-                ..CompileOptions::ir_default()
+                ..CompileOptions::default()
             },
         ),
         (
@@ -455,7 +455,7 @@ fn audit_ir_a64_default_and_turbo_and_objdump() {
                 memory_mode: MemoryMode::Fastmem {
                     mask: Some(0x00FF_FFFF),
                 },
-                ..CompileOptions::ir_default()
+                ..CompileOptions::default()
             },
         ),
         (
@@ -463,7 +463,7 @@ fn audit_ir_a64_default_and_turbo_and_objdump() {
             CompileOptions {
                 target: HostArch::AArch64,
                 threads: Some(1),
-                ..CompileOptions::ir_turbo_fastmem(None)
+                ..CompileOptions::turbo_fastmem(None)
             },
         ),
     ];

@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use quench::arch::arm32::discover;
 use quench::{
-    compile_layout, compile_program, BinaryLayout, CompileOptions, CompilePipeline, CompiledImage,
+    compile_layout, compile_program, BinaryLayout, CompileOptions, CompiledImage,
     HostArch, MemoryMode, Program, SeedSource, Segment, SegmentDesc, CACHE_FLAG_FASTMEM,
     CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE,
     CACHE_FLAG_NO_VERIFY_RET,
@@ -112,9 +112,6 @@ SUBCOMMANDS:
         benchmark discovery and compilation throughput.
           --size-mb <N>          Synthetic guest code size in MiB (default: 4)
           --target <T>           native | x64 | a64 | both (default: native)
-          --pipeline <P>         ir | legacy-direct | both (default: ir; alias: direct)
-          --ir                   Shorthand for --pipeline ir
-          --legacy-direct        Shorthand for --pipeline legacy-direct
           --threads <N>          Worker thread count (default: platform auto)
           --compare-cc           Compare compile time & kernel exec speed vs GCC/Clang
           --cc <gcc|clang>       Primary C compiler (default: auto-detect gcc then clang)
@@ -127,9 +124,6 @@ SUBCOMMANDS:
           --base <addr>          Guest .text base address (default: 0x00100000)
           --entry <addr>         Guest entry address (default: same as --base)
           --target <T>           native | x64 | a64 (default: native)
-          --pipeline <P>         ir | legacy-direct (default: ir; alias: direct)
-          --ir                   Shorthand for --pipeline ir
-          --legacy-direct        Shorthand for --pipeline legacy-direct
           --program-id <id>      64-bit program ID tag (default: 0x0)
           --threads <N>          Worker thread count (default: platform auto)
           --no-fold-literals     Disable PC-relative literal-pool constant folding
@@ -215,44 +209,6 @@ impl TargetSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PipelineSpec {
-    LegacyDirect,
-    Ir,
-    Both,
-}
-
-impl PipelineSpec {
-    fn parse(s: &str, allow_both: bool) -> Result<Self, String> {
-        match s {
-            "ir" => Ok(Self::Ir),
-            "legacy-direct" | "direct" | "legacy" => Ok(Self::LegacyDirect),
-            "both" if allow_both => Ok(Self::Both),
-            _ if allow_both => Err(format!(
-                "invalid --pipeline '{s}' (expected ir, legacy-direct, or both)"
-            )),
-            _ => Err(format!(
-                "invalid --pipeline '{s}' (expected ir or legacy-direct)"
-            )),
-        }
-    }
-
-    fn resolve(self) -> &'static [CompilePipeline] {
-        match self {
-            Self::LegacyDirect => &[CompilePipeline::LegacyDirect],
-            Self::Ir => &[CompilePipeline::Ir],
-            Self::Both => &[CompilePipeline::LegacyDirect, CompilePipeline::Ir],
-        }
-    }
-}
-
-fn pipeline_label(pipeline: CompilePipeline) -> &'static str {
-    match pipeline {
-        CompilePipeline::LegacyDirect => "legacy-direct",
-        CompilePipeline::Ir => "ir",
-    }
-}
-
 // ---------------------------------------------------------------------------
 // `quench compile`
 // ---------------------------------------------------------------------------
@@ -263,7 +219,6 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut base = DEFAULT_BASE;
     let mut entry: Option<u32> = None;
     let mut target = TargetSpec::Native;
-    let mut pipeline = PipelineSpec::Ir;
     let mut program_id: u64 = 0;
     let mut threads: Option<usize> = None;
     let mut fold_literals = true;
@@ -292,15 +247,6 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             "--target" => {
                 target = TargetSpec::parse(next_arg(args, &mut i, a)?, false)?;
-            }
-            "--pipeline" => {
-                pipeline = PipelineSpec::parse(next_arg(args, &mut i, a)?, false)?;
-            }
-            "--ir" => {
-                pipeline = PipelineSpec::Ir;
-            }
-            "--legacy-direct" => {
-                pipeline = PipelineSpec::LegacyDirect;
             }
             "--program-id" => {
                 program_id = parse_u64(next_arg(args, &mut i, a)?, "--program-id")?;
@@ -336,7 +282,6 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let input = input.ok_or_else(|| "missing <input.bin> argument".to_owned())?;
     let output = output.ok_or_else(|| "missing -o <out.qnc> argument".to_owned())?;
     let host_arch = target.resolve()?[0];
-    let compile_pipeline = pipeline.resolve()[0];
     let entry_addr = entry.unwrap_or(base);
 
     let raw = fs::read(&input)
@@ -367,7 +312,6 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
 
     let options = CompileOptions {
         target: host_arch,
-        pipeline: compile_pipeline,
         fold_text_literals: fold_literals,
         emit_vfp_vectors: vfp_vectors,
         memory_mode,
@@ -395,7 +339,6 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
 
     println!("Compiled {} -> {}", input.display(), output.display());
     println!("  target        : {} ({})", host_arch, image.guest_arch);
-    println!("  pipeline      : {}", pipeline_label(compile_pipeline));
     println!("  program_id    : 0x{:016X}", image.program_id);
     println!("  text_hash     : 0x{:016X}", image.text_hash);
     println!("  base / entry  : 0x{base:08X} / 0x{entry_addr:08X}");
@@ -491,7 +434,6 @@ const MAX_BENCH_SIZE_MB: usize = 256;
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut size_mb: usize = 4;
     let mut target = TargetSpec::Native;
-    let mut pipeline = PipelineSpec::Ir;
     let mut threads: Option<usize> = None;
     let mut compare_cc = false;
     let mut cc_override: Option<String> = None;
@@ -514,15 +456,6 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
             "--target" => {
                 target = TargetSpec::parse(next_arg(args, &mut i, a)?, true)?;
-            }
-            "--pipeline" => {
-                pipeline = PipelineSpec::parse(next_arg(args, &mut i, a)?, true)?;
-            }
-            "--ir" => {
-                pipeline = PipelineSpec::Ir;
-            }
-            "--legacy-direct" => {
-                pipeline = PipelineSpec::LegacyDirect;
             }
             "--threads" => {
                 let n = parse_usize(next_arg(args, &mut i, a)?, "--threads")?;
@@ -552,7 +485,6 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
 
     let targets = target.resolve()?;
-    let pipelines = pipeline.resolve();
 
     println!("Quench Synthetic Benchmark (ARMv6K + Thumb-1 + VFPv2 corpus)");
     println!("============================================================");
@@ -579,47 +511,43 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     );
     println!();
     println!(
-        "| Target | Pipeline | Entries | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Host (MB/s) | Output (MiB) | Ratio |"
+        "| Target | Entries | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Host (MB/s) | Output (MiB) | Ratio |"
     );
     println!(
-        "|--------|----------|--------:|---------------:|-------------------:|-------------:|------------:|-------------:|------:|"
+        "|--------|--------:|---------------:|-------------------:|-------------:|------------:|-------------:|------:|"
     );
 
     for &host_arch in &targets {
-        for &compile_pipeline in pipelines {
-            let options = CompileOptions {
-                target: host_arch,
-                pipeline: compile_pipeline,
-                fold_text_literals: true,
-                emit_vfp_vectors: true,
-                threads,
-                ..CompileOptions::default()
-            };
-            let t_comp = Instant::now();
-            let image = compile_program(0, text_hash, &program, &[], options, |_, _| {});
-            let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
-            let secs = (comp_ms / 1000.0).max(1e-9);
-            let out_bytes = image.code.len();
-            let out_mib = out_bytes as f64 / (1024.0 * 1024.0);
-            let guest_mbps = (text_bytes as f64 / 1_000_000.0) / secs;
-            let host_mbps = (out_bytes as f64 / 1_000_000.0) / secs;
-            let ratio = out_bytes as f64 / text_bytes as f64;
-            println!(
-                "| {host_arch:<6} | {:<8} | {:>7} | {disc_ms:>14.2} | {comp_ms:>18.2} | {guest_mbps:>12.2} | {host_mbps:>11.2} | {out_mib:>12.2} | {ratio:>4.2}x |",
-                pipeline_label(compile_pipeline),
-                image.entries.len(),
-            );
-        }
+        let options = CompileOptions {
+            target: host_arch,
+            fold_text_literals: true,
+            emit_vfp_vectors: true,
+            threads,
+            ..CompileOptions::default()
+        };
+        let t_comp = Instant::now();
+        let image = compile_program(0, text_hash, &program, &[], options, |_, _| {});
+        let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+        let secs = (comp_ms / 1000.0).max(1e-9);
+        let out_bytes = image.code.len();
+        let out_mib = out_bytes as f64 / (1024.0 * 1024.0);
+        let guest_mbps = (text_bytes as f64 / 1_000_000.0) / secs;
+        let host_mbps = (out_bytes as f64 / 1_000_000.0) / secs;
+        let ratio = out_bytes as f64 / text_bytes as f64;
+        println!(
+            "| {host_arch:<6} | {:>7} | {disc_ms:>14.2} | {comp_ms:>18.2} | {guest_mbps:>12.2} | {host_mbps:>11.2} | {out_mib:>12.2} | {ratio:>4.2}x |",
+            image.entries.len(),
+        );
     }
 
     if compare_cc {
         println!();
-        run_compare_cc(&targets, pipelines, threads, cc_override.as_deref(), cc_funcs)?;
+        run_compare_cc(&targets, threads, cc_override.as_deref(), cc_funcs)?;
     }
 
     if lazy_bench {
         println!();
-        run_lazy_bench(pipelines, threads)?;
+        run_lazy_bench(threads)?;
     }
 
     Ok(())
@@ -1234,7 +1162,6 @@ fn invoke_cc_shared(cc: &str, opt: &str, src: &Path, out: &Path, extra: &[&str])
 
 fn run_compare_cc(
     targets: &[HostArch],
-    pipelines: &[CompilePipeline],
     threads: Option<usize>,
     cc_override: Option<&str>,
     cc_funcs: usize,
@@ -1254,24 +1181,17 @@ fn run_compare_cc(
 
     let mut quench_rows: Vec<(String, f64, usize)> = Vec::new();
     for &host_arch in targets {
-        for &compile_pipeline in pipelines {
-            let options = CompileOptions {
-                target: host_arch,
-                pipeline: compile_pipeline,
-                fold_text_literals: true,
-                emit_vfp_vectors: true,
-                threads,
-                ..CompileOptions::default()
-            };
-            let t0 = Instant::now();
-            let img = compile_program(0, text_hash, &arm_prog, &[], options, |_, _| {});
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            quench_rows.push((
-                format!("quench ({host_arch}, {})", pipeline_label(compile_pipeline)),
-                ms,
-                img.code.len(),
-            ));
-        }
+        let options = CompileOptions {
+            target: host_arch,
+            fold_text_literals: true,
+            emit_vfp_vectors: true,
+            threads,
+            ..CompileOptions::default()
+        };
+        let t0 = Instant::now();
+        let img = compile_program(0, text_hash, &arm_prog, &[], options, |_, _| {});
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        quench_rows.push((format!("quench ({host_arch})"), ms, img.code.len()));
     }
 
     let ext = shared_lib_ext();
@@ -1340,7 +1260,7 @@ fn run_compare_cc(
 
     // 2. Execution-speed comparison (native host only, Unix dlopen)
     println!();
-    run_exec_compare(tmp.path(), &primary_cc, pipelines, threads)
+    run_exec_compare(tmp.path(), &primary_cc, threads)
 }
 
 fn generate_compare_cc_workload(base: u32, count: usize) -> (Program, String) {
@@ -2165,7 +2085,6 @@ impl Drop for DynLib {
 fn run_exec_compare(
     _tmp_dir: &Path,
     _cc: &str,
-    _pipelines: &[CompilePipeline],
     _threads: Option<usize>,
 ) -> Result<(), String> {
     println!("### Execution Speed Comparison");
@@ -2178,7 +2097,6 @@ fn run_exec_compare(
 fn setup_turbo_fastmem<const N: usize>(
     arm_prog: &Program,
     native_arch: HostArch,
-    pipeline: CompilePipeline,
     threads: Option<usize>,
     addrs: [u32; N],
     ram_init: &[u8],
@@ -2186,7 +2104,7 @@ fn setup_turbo_fastmem<const N: usize>(
     let mut arena = FastmemArena::new_4gb()?;
     arena.map_ram(RAM_BASE, RAM_SIZE)?;
     arena.write_slice(RAM_BASE, ram_init)?;
-    let mut turbo_opts = CompileOptions::turbo_fastmem(None).with_pipeline(pipeline);
+    let mut turbo_opts = CompileOptions::turbo_fastmem(None);
     turbo_opts.target = native_arch;
     turbo_opts.threads = threads;
     let turbo_image =
@@ -2216,14 +2134,12 @@ struct CompiledBenchSet<const N: usize> {
 fn compile_bench_set<const N: usize>(
     arm_prog: &Program,
     native_arch: HostArch,
-    pipeline: CompilePipeline,
     threads: Option<usize>,
     addrs: [u32; N],
     ram_init: &[u8],
 ) -> Result<CompiledBenchSet<N>, String> {
     let options = CompileOptions {
         target: native_arch,
-        pipeline,
         threads,
         ..CompileOptions::default()
     };
@@ -2231,16 +2147,13 @@ fn compile_bench_set<const N: usize>(
     let default_module = image.into_loaded_exec()?;
     let mut default_entries = [std::ptr::null::<u8>(); N];
     for (i, &addr) in addrs.iter().enumerate() {
-        default_entries[i] = default_module.lookup(addr).ok_or_else(|| {
-            format!(
-                "missing {} default entry for kernel {i} at 0x{addr:08X}",
-                pipeline_label(pipeline)
-            )
-        })?;
+        default_entries[i] = default_module
+            .lookup(addr)
+            .ok_or_else(|| format!("missing default entry for kernel {i} at 0x{addr:08X}"))?;
     }
 
     #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
-    let turbo_res = setup_turbo_fastmem(arm_prog, native_arch, pipeline, threads, addrs, ram_init);
+    let turbo_res = setup_turbo_fastmem(arm_prog, native_arch, threads, addrs, ram_init);
     #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
     let turbo_res: Result<((), (), [*const u8; N]), String> =
         Err("4 GiB fastmem requires a 64-bit non-Horizon host".to_owned());
@@ -2262,7 +2175,6 @@ fn compile_bench_set<const N: usize>(
 fn run_exec_compare(
     tmp_dir: &Path,
     cc: &str,
-    pipelines: &[CompilePipeline],
     threads: Option<usize>,
 ) -> Result<(), String> {
     let Some(native_arch) = HostArch::native() else {
@@ -2352,18 +2264,9 @@ fn run_exec_compare(
     }
 
     let ram_init: Vec<u8> = ram_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut sets: Vec<(CompilePipeline, CompiledBenchSet<4>)> =
-        Vec::with_capacity(pipelines.len());
-    for &p in pipelines {
-        sets.push((
-            p,
-            compile_bench_set(&arm_prog, native_arch, p, threads, addrs, &ram_init)?,
-        ));
-    }
-    let has_turbo = sets.iter().all(|(_, s)| s.turbo.is_some());
-    let turbo_skip_reason = sets
-        .iter()
-        .find_map(|(_, s)| s.turbo_skip_reason.as_deref());
+    let set = compile_bench_set(&arm_prog, native_arch, threads, addrs, &ram_init)?;
+    let has_turbo = set.turbo.is_some();
+    let turbo_skip_reason = set.turbo_skip_reason.as_deref();
 
     // Derive raw pointers once, keeping them valid for the entire benchmark scope.
     let ram_bytes = ram_words.as_mut_ptr() as *mut u8;
@@ -2421,43 +2324,20 @@ fn run_exec_compare(
         "### Execution Speed Comparison (native {native_arch}, median of {BENCH_RUNS} runs after {BENCH_WARMUP} warmup)"
     );
     println!();
-    if sets.len() == 2 {
-        if has_turbo {
-            println!(
-                "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) | Checksum |"
-            );
-            println!(
-                "|--------|----------------:|----------------:|----------------:|-----------------:|---------------:|-------------:|-----------:|----------|"
-            );
-        } else {
-            println!(
-                "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Direct (Default) | IR (Default) | Checksum |"
-            );
-            println!(
-                "|--------|----------------:|----------------:|----------------:|-----------------:|-------------:|----------|"
-            );
-        }
+    if has_turbo {
+        println!(
+            "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Quench (Default) | Quench (Turbo) | Checksum |"
+        );
+        println!(
+            "|--------|----------------:|----------------:|----------------:|-----------------:|---------------:|----------|"
+        );
     } else {
-        let lbl = if sets[0].0 == CompilePipeline::Ir {
-            "Quench IR"
-        } else {
-            "Quench"
-        };
-        if has_turbo {
-            println!(
-                "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | {lbl} (Default) | {lbl} (Turbo) | Checksum |"
-            );
-            println!(
-                "|--------|----------------:|----------------:|----------------:|-----------------:|---------------:|----------|"
-            );
-        } else {
-            println!(
-                "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | {lbl} (Default) | Checksum |"
-            );
-            println!(
-                "|--------|----------------:|----------------:|----------------:|-----------------:|----------|"
-            );
-        }
+        println!(
+            "| Kernel | Native {cc} -O2 | Native {cc} -O3 | Recomp-to-C -O2 | Quench (Default) | Checksum |"
+        );
+        println!(
+            "|--------|----------------:|----------------:|----------------:|-----------------:|----------|"
+        );
     }
 
     struct KernelSpec {
@@ -2665,30 +2545,24 @@ fn run_exec_compare(
             fmt_cell(s.o3.1, s.o2.1, true),
             fmt_cell(s.rc.1, s.o2.1, true),
         );
-        for &(pipeline, ref set) in &sets {
-            let qd = run_set_default(set, s, &mut vfp, &mut fpscr);
-            if qd.0 != expected {
+        let qd = run_set_default(&set, s, &mut vfp, &mut fpscr);
+        if qd.0 != expected {
+            return Err(format!(
+                "checksum mismatch in '{}' (default): expected=0x{expected:08X}, got=0x{:08X}",
+                s.name, qd.0
+            ));
+        }
+        row.push_str(&format!(" | {}", fmt_cell(qd.1, s.o2.1, true)));
+        if has_turbo {
+            let qt = run_set_turbo(&set, s, &mut vfp, &mut fpscr)
+                .expect("has_turbo verified");
+            if qt.0 != expected {
                 return Err(format!(
-                    "checksum mismatch in '{}' ({} default): expected=0x{expected:08X}, got=0x{:08X}",
-                    s.name,
-                    pipeline_label(pipeline),
-                    qd.0
+                    "checksum mismatch in '{}' (turbo): expected=0x{expected:08X}, got=0x{:08X}",
+                    s.name, qt.0
                 ));
             }
-            row.push_str(&format!(" | {}", fmt_cell(qd.1, s.o2.1, true)));
-            if has_turbo {
-                let qt = run_set_turbo(set, s, &mut vfp, &mut fpscr)
-                    .expect("has_turbo verified for all sets");
-                if qt.0 != expected {
-                    return Err(format!(
-                        "checksum mismatch in '{}' ({} turbo): expected=0x{expected:08X}, got=0x{:08X}",
-                        s.name,
-                        pipeline_label(pipeline),
-                        qt.0
-                    ));
-                }
-                row.push_str(&format!(" | {}", fmt_cell(qt.1, s.o2.1, true)));
-            }
+            row.push_str(&format!(" | {}", fmt_cell(qt.1, s.o2.1, true)));
         }
         row.push_str(&format!(" | `0x{expected:08X}` |"));
         println!("{row}");
@@ -2701,46 +2575,27 @@ fn run_exec_compare(
         println!("Note: `Turbo` columns skipped ({reason}).");
     }
 
-    // 3. Stage 2 IR targeted ARMv6K kernels (always verify Direct == IR == Rust reference).
+    // 3. Targeted register-cache & page-group kernels (verify against Rust reference).
     println!();
     println!(
-        "### Stage 2 IR Targeted Kernels (native {native_arch}, median of {BENCH_RUNS} runs after {BENCH_WARMUP} warmup)"
+        "### Targeted IR Kernels (native {native_arch}, median of {BENCH_RUNS} runs after {BENCH_WARMUP} warmup)"
     );
     println!();
 
     let (s2_prog, s2_addrs) = build_stage2_kernels_arm32(DEFAULT_BASE);
-    let s2_direct = compile_bench_set(
-        &s2_prog,
-        native_arch,
-        CompilePipeline::LegacyDirect,
-        threads,
-        s2_addrs,
-        &ram_init,
-    )?;
-    let s2_ir = compile_bench_set(
-        &s2_prog,
-        native_arch,
-        CompilePipeline::Ir,
-        threads,
-        s2_addrs,
-        &ram_init,
-    )?;
-    let s2_has_turbo = s2_direct.turbo.is_some() && s2_ir.turbo.is_some();
+    let s2_set = compile_bench_set(&s2_prog, native_arch, threads, s2_addrs, &ram_init)?;
+    let s2_has_turbo = s2_set.turbo.is_some();
 
     let ref_upper = ref_upper_reg_loop(ALU_ITERS, ALU_SEED);
     let mut ref_ram_words = ram_words.clone();
     let ref_struct = ref_struct_pagetable_burst(&mut ref_ram_words, STRUCT_COUNT, STRUCT_REPS);
 
     if s2_has_turbo {
-        println!(
-            "| Kernel | Direct (Default) | Direct (Turbo) | IR (Default) | IR (Turbo) | IR vs Direct (Def) | IR vs Direct (Turbo) | Checksum |"
-        );
-        println!(
-            "|--------|-----------------:|---------------:|-------------:|-----------:|-------------------:|---------------------:|----------|"
-        );
+        println!("| Kernel | Quench (Default) | Quench (Turbo) | Checksum |");
+        println!("|--------|-----------------:|---------------:|----------|");
     } else {
-        println!("| Kernel | Direct (Default) | IR (Default) | IR vs Direct (Def) | Checksum |");
-        println!("|--------|-----------------:|-------------:|-------------------:|----------|");
+        println!("| Kernel | Quench (Default) | Checksum |");
+        println!("|--------|-----------------:|----------|");
     }
 
     struct S2Spec {
@@ -2830,54 +2685,38 @@ fn run_exec_compare(
     };
 
     for s in &s2_specs {
-        let dd = run_s2_default(&s2_direct, s, &mut vfp, &mut fpscr);
-        let id = run_s2_default(&s2_ir, s, &mut vfp, &mut fpscr);
-        let dt = s2_has_turbo
-            .then(|| run_s2_turbo(&s2_direct, s, &mut vfp, &mut fpscr).expect("s2 turbo direct"));
-        let it = s2_has_turbo
-            .then(|| run_s2_turbo(&s2_ir, s, &mut vfp, &mut fpscr).expect("s2 turbo ir"));
-        let dt_bad = dt.is_some_and(|v| v.0 != s.expected);
-        let it_bad = it.is_some_and(|v| v.0 != s.expected);
-        if dd.0 != s.expected || id.0 != s.expected || dt_bad || it_bad {
+        let qd = run_s2_default(&s2_set, s, &mut vfp, &mut fpscr);
+        let qt = s2_has_turbo
+            .then(|| run_s2_turbo(&s2_set, s, &mut vfp, &mut fpscr).expect("s2 turbo"));
+        let qt_bad = qt.is_some_and(|v| v.0 != s.expected);
+        if qd.0 != s.expected || qt_bad {
             return Err(format!(
-                "stage2 checksum mismatch in '{}': ref=0x{:08X}, direct_default=0x{:08X}, direct_turbo={}, ir_default=0x{:08X}, ir_turbo={}",
+                "targeted kernel checksum mismatch in '{}': ref=0x{:08X}, default=0x{:08X}, turbo={}",
                 s.name,
                 s.expected,
-                dd.0,
-                dt.map_or_else(|| "skipped".to_owned(), |v| format!("0x{:08X}", v.0)),
-                id.0,
-                it.map_or_else(|| "skipped".to_owned(), |v| format!("0x{:08X}", v.0)),
+                qd.0,
+                qt.map_or_else(|| "skipped".to_owned(), |v| format!("0x{:08X}", v.0)),
             ));
         }
         let fmt_s2 = |ms: f64| -> String {
             let ns_iter = (ms * 1_000_000.0) / (s.iters as f64);
             format!("{ms:.3} ms ({ns_iter:.1} ns)")
         };
-        let speedup_def = dd.1 / id.1.max(1e-9);
-        if let (Some(dt), Some(it)) = (dt, it) {
-            let speedup_turbo = dt.1 / it.1.max(1e-9);
+        if let Some(qt) = qt {
             println!(
-                "| {} | {} | {} | {} | {} | {speedup_def:.2}x | {speedup_turbo:.2}x | `0x{:08X}` |",
+                "| {} | {} | {} | `0x{:08X}` |",
                 s.name,
-                fmt_s2(dd.1),
-                fmt_s2(dt.1),
-                fmt_s2(id.1),
-                fmt_s2(it.1),
+                fmt_s2(qd.1),
+                fmt_s2(qt.1),
                 s.expected,
             );
         } else {
-            println!(
-                "| {} | {} | {} | {speedup_def:.2}x | `0x{:08X}` |",
-                s.name,
-                fmt_s2(dd.1),
-                fmt_s2(id.1),
-                s.expected,
-            );
+            println!("| {} | {} | `0x{:08X}` |", s.name, fmt_s2(qd.1), s.expected);
         }
     }
     println!();
     println!(
-        "Note: `upper_reg_loop` keeps all loop state in unpinned upper GPRs `r5..r11` (exercises `HotRegCache` + loop-locked promotion). `struct_pagetable_burst` performs 8 contiguous `u32` reads (`+0..+28`) and 8 contiguous `u32` writes (`+32..+60`) off a single base pointer `r4` per basic block (exercises `page_group` coalescing in `Default` `PageTable` mode). `IR vs Direct (Def)` / `IR vs Direct (Turbo)` > 1.00x means IR is faster."
+        "Note: `upper_reg_loop` keeps all loop state in unpinned upper GPRs `r5..r11` (exercises `HotRegCache` + loop-locked promotion). `struct_pagetable_burst` performs 8 contiguous `u32` reads (`+0..+28`) and 8 contiguous `u32` writes (`+32..+60`) off a single base pointer `r4` per basic block (exercises `page_group` coalescing in `Default` `PageTable` mode)."
     );
 
     Ok(())
@@ -2888,7 +2727,7 @@ fn run_exec_compare(
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "horizon")]
-fn run_lazy_bench(_pipelines: &[CompilePipeline], _threads: Option<usize>) -> Result<(), String> {
+fn run_lazy_bench(_threads: Option<usize>) -> Result<(), String> {
     println!("Lazy On-Demand Compilation Benchmark");
     println!("------------------------------------");
     println!("(skipped on Horizon target)");
@@ -2969,31 +2808,16 @@ fn percentile_us(sorted_ns: &[u64], pct: usize) -> f64 {
 }
 
 #[cfg(not(target_os = "horizon"))]
-fn run_lazy_bench(pipelines: &[CompilePipeline], threads: Option<usize>) -> Result<(), String> {
-    for (idx, &compile_pipeline) in pipelines.iter().enumerate() {
-        if idx > 0 {
-            println!();
-        }
-        run_lazy_bench_pipeline(compile_pipeline, threads)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "horizon"))]
-fn run_lazy_bench_pipeline(
-    compile_pipeline: CompilePipeline,
-    threads: Option<usize>,
-) -> Result<(), String> {
+fn run_lazy_bench(threads: Option<usize>) -> Result<(), String> {
     let Some(native_arch) = HostArch::native() else {
         println!("Lazy On-Demand Compilation Benchmark");
         println!("------------------------------------");
         println!("(skipped: unsupported native host architecture)");
         return Ok(());
     };
-    let p_lbl = pipeline_label(compile_pipeline);
 
     println!(
-        "Lazy On-Demand Compilation Benchmark (native {native_arch}, pipeline={p_lbl}, Arm32Host::minimal, zero interpreter)"
+        "Lazy On-Demand Compilation Benchmark (native {native_arch}, Arm32Host::minimal, zero interpreter)"
     );
     println!("--------------------------------------------------------------------------------");
 
@@ -3003,16 +2827,13 @@ fn run_lazy_bench_pipeline(
     let code_arc: Arc<[u8]> = Arc::from(corpus.text.bytes.as_slice());
     let default_opts = CompileOptions {
         target: native_arch,
-        pipeline: compile_pipeline,
         threads,
         ..CompileOptions::default()
     };
-    let lazy_cfg = LazyConfig::default()
-        .with_pipeline(compile_pipeline)
-        .with_reader(CodeReader::StaticSlice {
-            base: DEFAULT_BASE,
-            bytes: code_arc,
-        });
+    let lazy_cfg = LazyConfig::default().with_reader(CodeReader::StaticSlice {
+        base: DEFAULT_BASE,
+        bytes: code_arc,
+    });
     let loaded = LoadedModule::empty_lazy(default_opts, lazy_cfg)?;
 
     let mut vfp = [0u32; 32];
@@ -3086,12 +2907,10 @@ fn run_lazy_bench_pipeline(
     .into_loaded_exec()?;
     let lazy_default = LoadedModule::empty_lazy(
         default_opts,
-        LazyConfig::default()
-            .with_pipeline(compile_pipeline)
-            .with_reader(CodeReader::StaticSlice {
-                base: DEFAULT_BASE,
-                bytes: Arc::clone(&kernel_bytes),
-            }),
+        LazyConfig::default().with_reader(CodeReader::StaticSlice {
+            base: DEFAULT_BASE,
+            bytes: Arc::clone(&kernel_bytes),
+        }),
     )?;
 
     let (mut ram_words, ram_init) = init_exec_ram();
@@ -3114,7 +2933,6 @@ fn run_lazy_bench_pipeline(
         let (mut arena, aot_turbo, aot_turbo_entries) = setup_turbo_fastmem(
             &arm_prog,
             native_arch,
-            compile_pipeline,
             threads,
             addrs,
             &ram_init,
@@ -3122,13 +2940,12 @@ fn run_lazy_bench_pipeline(
         // Map guest .text so unfolded PC-relative literal loads under LazyConfig::default() succeed.
         arena.map_ram(DEFAULT_BASE, text_page_len)?;
         arena.write_slice(DEFAULT_BASE, &arm_prog.text.bytes)?;
-        let mut turbo_opts = CompileOptions::turbo_fastmem(None).with_pipeline(compile_pipeline);
+        let mut turbo_opts = CompileOptions::turbo_fastmem(None);
         turbo_opts.target = native_arch;
         turbo_opts.threads = threads;
         let lazy_turbo = LoadedModule::empty_lazy(
             turbo_opts,
             LazyConfig::default()
-                .with_pipeline(compile_pipeline)
                 .with_emit_vfp_vectors(false)
                 .with_reader(CodeReader::StaticSlice {
                     base: DEFAULT_BASE,
@@ -3359,7 +3176,7 @@ fn run_lazy_bench_pipeline(
     }
     println!();
     println!(
-        "Note: percentages show Lazy throughput relative to matching AOT mode (100% = parity). Pipeline: `{p_lbl}`. Pure-lazy modules compile with `LazyConfig::default()` (`fold_literals=false`, `StaticSlice` reader); Turbo uses `CompileOptions::turbo_fastmem(None)` with `emit_vfp_vectors=false`."
+        "Note: percentages show Lazy throughput relative to matching AOT mode (100% = parity). Pure-lazy modules compile with `LazyConfig::default()` (`fold_literals=false`, `StaticSlice` reader); Turbo uses `CompileOptions::turbo_fastmem(None)` with `emit_vfp_vectors=false`."
     );
     if let Some(reason) = turbo_skip_reason {
         println!("Note: `Turbo` columns skipped ({reason}).");

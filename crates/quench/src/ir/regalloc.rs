@@ -2,8 +2,7 @@
 //!
 //! Uses `u64` masks and fixed inline slot arrays (`MAX_CACHE_SLOTS = 16`) so zero heap
 //! allocations occur during register allocation. Works uniformly across 16-GPR ARM32
-//! (with pinned host registers matching `emit_x64` / `emit_a64`) and 32+-GPR guests
-//! such as MIPS or PowerPC.
+//! (with pinned host registers) and 32+-GPR guests such as MIPS or PowerPC.
 
 use crate::ir::{GuestReg, IrFunction, IrOp, MAX_GUEST_REGS};
 
@@ -14,7 +13,7 @@ type SpillSlot = (GuestReg, u8);
 type VictimChoice = (usize, u8, Option<SpillSlot>);
 type VictimCandidate = (usize, u32, u8, Option<SpillSlot>);
 
-/// x86_64 pinned ARM32 GPR assignments matching `arch::arm32::emit_x64`.
+/// x86_64 pinned ARM32 GPR assignments.
 const fn x64_pinned_arm32() -> [Option<u8>; MAX_GUEST_REGS] {
     let mut p = [None; MAX_GUEST_REGS];
     p[0] = Some(7); // r0 -> RDI
@@ -26,7 +25,7 @@ const fn x64_pinned_arm32() -> [Option<u8>; MAX_GUEST_REGS] {
     p
 }
 
-/// AArch64 pinned ARM32 GPR assignments matching `arch::arm32::emit_a64`.
+/// AArch64 pinned ARM32 GPR assignments.
 const fn a64_pinned_arm32() -> [Option<u8>; MAX_GUEST_REGS] {
     let mut p = [None; MAX_GUEST_REGS];
     let mut i = 0;
@@ -58,7 +57,7 @@ pub struct RegCacheConfig {
 }
 
 impl RegCacheConfig {
-    /// ARM32 configuration matching `emit_x64`'s pinned ABI registers.
+    /// ARM32 configuration using Quench's pinned x86_64 ABI registers.
     pub const fn x86_64_arm32() -> Self {
         Self {
             pinned: x64_pinned_arm32(),
@@ -66,7 +65,7 @@ impl RegCacheConfig {
         }
     }
 
-    /// ARM32 configuration matching `emit_a64`'s pinned ABI registers (`r0..r15 -> w0..w15`).
+    /// ARM32 configuration using Quench's pinned AArch64 ABI registers (`r0..r15 -> w0..w15`).
     pub const fn aarch64_arm32() -> Self {
         Self {
             pinned: a64_pinned_arm32(),
