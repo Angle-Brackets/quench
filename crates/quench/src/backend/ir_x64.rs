@@ -7393,8 +7393,8 @@ impl<'a> FnEmitter<'a> {
             0
         };
         self.vacate_temps((1 << RAX) | flag_clobber | if need_c { 1 << RDX } else { 0 }, cg);
-        if need_c || (flag_clobber & (1 << RDX)) != 0 {
-            self.invalidate_gpr_mask(flag_clobber & !(1 << RAX) | if need_c { 1 << RDX } else { 0 });
+        if need_c || (flag_clobber & !(1 << RAX)) != 0 {
+            self.invalidate_gpr_mask((flag_clobber & !(1 << RAX)) | if need_c { 1 << RDX } else { 0 });
         }
         let d = self.load_vreg_owned(
             src,
@@ -8003,7 +8003,8 @@ impl<'a> FnEmitter<'a> {
             self.flush_gpr_all();
         }
         self.vacate_temps(self.stub_clobber_mask(), cg);
-        self.invalidate_gpr_mask((1 << RCX) | (1 << RDX) | (1 << R10));
+        // `ColdSlowFp` (is_write == true) stages the stored value into `R11` for `SlowWrite32`.
+        self.invalidate_gpr_mask((1 << RCX) | (1 << RDX) | (1 << R10) | (1 << R11));
         self.load_vreg_into(R10, base, IrWidth::W32, cg);
         if disp != 0 {
             self.buf.alu_r32_imm32(X64Alu::Add, R10, disp);

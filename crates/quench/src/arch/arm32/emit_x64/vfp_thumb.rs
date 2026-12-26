@@ -360,11 +360,13 @@ impl FnEmitter<'_> {
             let addr_reg = if p_delta == 0 {
                 self.read_gpr_not(rn, pc8, R10, (1 << RAX) | (1 << R11))
             } else if let Some(rn_p) = self.gpr_reg(rn) {
+                self.clobber_fwd(R10);
                 self.buf.lea_r32_mem(R10, rn_p, p_delta as i32);
                 R10
             } else {
                 self.load_gpr(R10, rn, pc8);
                 self.buf.alu_r32_imm32(AluOp::Add, R10, p_delta as i32);
+                self.clobber_fwd(R10);
                 R10
             };
             let sd = (first & 31) as u8;
@@ -691,11 +693,13 @@ impl FnEmitter<'_> {
                 let addr_reg = if off == 0 {
                     self.read_gpr_not(rb, a + 4, R10, if (op & (1 << 11)) == 0 { 1 << R11 } else { 0 })
                 } else if let Some(rb_p) = pinned_gpr(rb) {
+                    self.clobber_fwd(R10);
                     self.buf.lea_r32_mem(R10, rb_p, off as i32);
                     R10
                 } else {
                     self.load_gpr(R10, rb, a + 4);
                     self.buf.alu_r32_imm32(AluOp::Add, R10, off as i32);
+                    self.clobber_fwd(R10);
                     R10
                 };
                 match ((op & (1 << 11)) != 0, byte) {
@@ -729,6 +733,7 @@ impl FnEmitter<'_> {
                 let addr_reg = if off == 0 {
                     sp_reg
                 } else {
+                    self.clobber_fwd(R10);
                     self.buf.lea_r32_mem(R10, sp_reg, off as i32);
                     R10
                 };
@@ -750,11 +755,13 @@ impl FnEmitter<'_> {
                 let addr_reg = if off == 0 {
                     self.read_gpr_not(rb, a + 4, R10, if (op & (1 << 11)) == 0 { 1 << R11 } else { 0 })
                 } else if let Some(rb_p) = pinned_gpr(rb) {
+                    self.clobber_fwd(R10);
                     self.buf.lea_r32_mem(R10, rb_p, off as i32);
                     R10
                 } else {
                     self.load_gpr(R10, rb, a + 4);
                     self.buf.alu_r32_imm32(AluOp::Add, R10, off as i32);
+                    self.clobber_fwd(R10);
                     R10
                 };
                 if (op & (1 << 11)) != 0 {
@@ -1557,6 +1564,7 @@ fn thumb_misc(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
             let sp_reg = pinned_gpr(13).unwrap();
             if (op & (1 << 11)) != 0 {
                 // POP
+                em.clobber_fwd(R10);
                 em.buf.mov_r32_r32(R10, sp_reg);
                 if extra {
                     words[n] = SpanWord::Gpr(15);
@@ -1569,6 +1577,7 @@ fn thumb_misc(em: &mut FnEmitter<'_>, a: u32, op: u32) -> bool {
                 }
             } else {
                 // PUSH
+                em.clobber_fwd(R10);
                 em.buf.lea_r32_mem(R10, sp_reg, ((count * 4) as i32).wrapping_neg());
                 if extra {
                     words[n] = SpanWord::Gpr(14);

@@ -5079,6 +5079,13 @@ impl FnEmitter<'_> {
     }
 
     #[inline(always)]
+    pub(crate) fn clobber_fwd(&mut self, host_r32: u8) {
+        if matches!(self.fwd_gpr, Some((_, h)) if h == host_r32) {
+            self.fwd_gpr = None;
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn allow_fwd_from_last_store(&mut self) {
         self.next_fwd_gpr = self.last_store;
     }

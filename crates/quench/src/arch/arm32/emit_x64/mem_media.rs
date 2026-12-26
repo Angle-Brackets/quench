@@ -145,6 +145,7 @@ impl FnEmitter<'_> {
             } else if !writeback && delta == 0 {
                 self.read_gpr_not(rn, pc8, R10, if !load { 1 << R11 } else { 0 })
             } else if let Some(rn_p) = self.gpr_reg(rn) {
+                self.clobber_fwd(R10);
                 if delta != 0 {
                     self.buf.lea_r32_mem(R10, rn_p, delta);
                 } else {
@@ -155,6 +156,7 @@ impl FnEmitter<'_> {
                 self.load_gpr(R10, rn, pc8);
                 if delta != 0 {
                     self.buf.alu_r32_imm32(AluOp::Add, R10, delta);
+                    self.clobber_fwd(R10);
                 }
                 R10
             }
@@ -265,6 +267,7 @@ impl FnEmitter<'_> {
             } else if !writeback && !pair && delta == 0 {
                 self.read_gpr_not(rn, pc8, R10, if !load { 1 << R11 } else { 0 })
             } else if let Some(rn_p) = self.gpr_reg(rn) {
+                self.clobber_fwd(R10);
                 if delta != 0 {
                     self.buf.lea_r32_mem(R10, rn_p, delta);
                 } else {
@@ -275,6 +278,7 @@ impl FnEmitter<'_> {
                 self.load_gpr(R10, rn, pc8);
                 if delta != 0 {
                     self.buf.alu_r32_imm32(AluOp::Add, R10, delta);
+                    self.clobber_fwd(R10);
                 }
                 R10
             }
@@ -660,6 +664,7 @@ impl FnEmitter<'_> {
 
         // `r10d` = starting guest address `p`.
         if let Some(rn_p) = pinned_gpr(rn) {
+            self.clobber_fwd(R10);
             if p_delta != 0 {
                 self.buf.lea_r32_mem(R10, rn_p, p_delta as i32);
             } else {
@@ -802,6 +807,7 @@ impl FnEmitter<'_> {
                 }
             }
         } else {
+            self.clear_fwd_gpr();
             self.buf.ldr_u8_mem(RAX, RBX, offsets::CTX_EXCLUSIVE as i32);
             self.buf.test_r32_r32(RAX, RAX);
             let j_fail1 = self.buf.jcc_rel32(cc::Z);

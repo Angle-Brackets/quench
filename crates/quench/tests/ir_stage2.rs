@@ -3304,3 +3304,116 @@ fn reg_r10_flag_clobber_and_single_gpr_flag_loop() {
         CompileOptions::turbo_fastmem(None),
     );
 }
+
+#[test]
+fn emit_x64_fwd_gpr_not_clobbered_by_store_addr() {
+    // Regression test for Dynarmic fuzz case #6 (seed 0xc5ebb169f8f7be5c):
+    // `ADC r9, r9, r3` leaves unpinned `r9` forwarded in `R10`; subsequent `STR`/`STRH`/`STRD`
+    // with pinned base `r0` and non-zero offset overwrote `R10` with the effective address
+    // before `read_gpr(rd, ..., R11)`, storing the address instead of `r9`.
+    let mut b = Builder::new(BASE);
+    let entry = b.addr();
+    // STR r9, [r0, #7]
+    b.arm(dp_reg_imm(AL, OP_ADC, false, 9, 9, 3, LSL, 0));
+    b.arm(ldr_str_imm(AL, false, false, true, true, false, 0, 9, 7));
+    // STRH r9, [r0, #16]
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 9, 9, 2, LSL, 0));
+    b.arm(extra_mem_imm(AL, true, true, false, false, 1, 0, 9, 16));
+    // STRD r8, r9, [r0, #24] (SH=11, L=0)
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 9, 9, 1, LSL, 0));
+    b.arm(extra_mem_imm(AL, true, true, false, false, 3, 0, 8, 24));
+    b.arm(bx(AL, 14));
+
+    let program = Program::new(Segment::new(BASE, b.bytes), vec![(entry, SeedSource::Entry)]);
+    let ram = RamInit::default();
+    let mut init = InitState::default();
+    init.r[0] = HEAP + 0x100;
+    init.r[2] = 0x0000_0200;
+    init.r[3] = 0x0000_0085;
+    init.r[8] = 0x1122_3344;
+    init.r[9] = 0x0000_0001;
+    init.c = 1;
+
+    let d_snap = assert_direct_eq_ir(
+        "emit_x64_fwd_gpr_store_addr/default",
+        &program,
+        entry,
+        &init,
+        &ram,
+        CompileOptions::default(),
+    );
+    let expected_str = init.r[9].wrapping_add(init.r[3]).wrapping_add(1);
+    let expected_strh = expected_str.wrapping_add(init.r[2]) as u16;
+    let expected_strd_hi = expected_str.wrapping_add(init.r[2]).wrapping_add(init.r[1]);
+    let off = 0x100usize;
+    assert_eq!(
+        u32::from_le_bytes(d_snap.heap[off + 7..off + 11].try_into().unwrap()),
+        expected_str,
+        "STR must store r9 value, not effective address"
+    );
+    assert_eq!(
+        u16::from_le_bytes(d_snap.heap[off + 16..off + 18].try_into().unwrap()),
+        expected_strh,
+        "STRH must store r9 value, not effective address"
+    );
+    assert_eq!(
+        u32::from_le_bytes(d_snap.heap[off + 24..off + 28].try_into().unwrap()),
+        init.r[8],
+    );
+    assert_eq!(
+        u32::from_le_bytes(d_snap.heap[off + 28..off + 32].try_into().unwrap()),
+        expected_strd_hi,
+        "STRD high word must store r9 value, not effective address"
+    );
+    assert_direct_eq_ir(
+        "emit_x64_fwd_gpr_store_addr/turbo",
+        &program,
+        entry,
+        &init,
+        &ram,
+        CompileOptions::turbo_fastmem(None),
+    );
+}
+
+#[test]
+fn ir_x64_slow_vstr_preserves_dirty_r11_cached_gpr() {
+    // Regression test for Dynarmic fuzz case #102 (seed 0x9ff4dae0bcb9c58c):
+    // `emit_store_fp` (PageTable path) omitted `1 << R11` from `invalidate_gpr_mask`,
+    // allowing `ColdSlowFp` (SlowWrite32) to overwrite a dirty unpinned guest GPR cached in `R11`.
+    let mut b = Builder::new(BASE);
+    let entry = b.addr();
+    // Exact pattern from case #102: dirty r9 = r7 + (r6 << 7) = 0x80, then slow VSTR.F32 / VSTR.F64.
+    b.arm(dp_imm(AL, OP_ADD, true, 1, 2, 0x11, 0));
+    b.arm(ldr_str_imm(AL, false, false, true, true, false, 0, 10, 0x34));
+    b.arm(ldr_str_imm(AL, false, false, true, false, false, 0, 6, 0x24));
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 7, 9, 6, LSL, 7)); // r9 = 0x80
+    b.arm(dp_reg_imm(AL, OP_SUB, false, 3, 11, 5, LSR, 2));
+    b.arm(vfp_vstr_s(14, 0, 0x4C)); // VSTR s14, [r0, #0x4c] -> SLOW_BASE
+    b.arm(ldr_str_imm(AL, false, false, true, true, false, 0, 7, 0xAC));
+    b.arm(vfp_vstr_d(7, 0, 0x58)); // VSTR d7, [r0, #0x58] -> SLOW_BASE (64-bit slow path)
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 3, 3, 9, LSL, 15));
+    b.arm(bx(AL, 14));
+
+    let program = Program::new(Segment::new(BASE, b.bytes), vec![(entry, SeedSource::Entry)]);
+    let ram = RamInit::default();
+    let mut init = InitState::default();
+    init.r[0] = SLOW_BASE + 0x1C0;
+    init.r[1] = 0xCC31_28EF;
+    init.r[3] = 0x0000_C910;
+    init.r[5] = 0x7A2A_E2DF;
+    init.r[6] = 0xFFFF_FFFF;
+    init.r[7] = 0x0000_0100;
+    init.r[10] = 0x1234_5678;
+    init.vfp[14] = 0x3F80_0000; // 1.0f
+    init.vfp[15] = 0x4000_0000; // 2.0f
+
+    let snap = assert_direct_eq_ir(
+        "ir_x64_slow_vstr_r11/default",
+        &program,
+        entry,
+        &init,
+        &ram,
+        CompileOptions::default(),
+    );
+    assert_eq!(snap.r[9], 0x0000_0080, "slow VSTR must not clobber dirty cached r9 in R11");
+}

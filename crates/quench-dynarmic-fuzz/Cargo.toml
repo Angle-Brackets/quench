@@ -1,0 +1,25 @@
+[package]
+name = "quench-dynarmic-fuzz"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+authors = ["Soupa"]
+publish = false
+description = "Standalone 3-way differential fuzzer comparing Quench Direct & IR against Dynarmic (A32/v6K)"
+
+[workspace]
+
+[dependencies]
+quench = { path = "../quench" }
+
+[profile.dev.package.quench]
+opt-level = 3
+
+[profile.test.package.quench]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

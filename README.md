@@ -296,12 +296,17 @@ Verified in CI run `51826420439` (`9af73c3`; **4/4 jobs passing**: `macos-latest
 - **Unit & differential tests** — Direct ARMv6K / Thumb-1 / VFPv2 instruction semantics and edge cases (flags, carry/overflow, NaN propagation, rounding modes, page-table boundaries, cache corruption rejection), plus Stage 2 `Direct == Ir` differential tests (`crates/quench/tests/ir_stage2.rs`: 220-program seeded fuzzer in Default + Turbo, pure-lazy IR, synthetic 32-GPR IR execution).
 - **`iced-x86` & `aarch64-linux-gnu-objdump` auditing** — Dev-only validation decoding emitted `direct` and `ir` machine code (`tests/audit_x64.rs`, `tests/audit_a64.rs`) to verify instruction boundaries, encodings, zero `x18`/`w18`, and ABI invariants.
 - **Two-tier fuzzing** — Targeted instruction/CFG fuzzing plus hardened `QUENCH01` cache deserialization fuzzing.
+- **3-way Dynarmic differential fuzzing (`crates/quench-dynarmic-fuzz`)** — Standalone crate *excluded* from the root workspace so `crates/quench` stays pure Rust with zero C/C++/CMake/git dependencies. Compares **Dynarmic (`azahar-emu/dynarmic` `a46601580d5512d324104f985b5f0209dc980ddc`, `A32`/`v6K`) == Quench Direct == Quench IR** (plus pure-lazy IR and Turbo fastmem where applicable), verifying GPRs, `NZCV`, `Q`, `GE`, `Thumb`, `FPSCR`, `VFP`, RAM, and exact MMIO traces across page groups, cold paths (page crossings, unmapped slow callbacks, mixed mapped→unmapped straddles, budget preemption/resume, ungrouped slow FP, lazy call graphs), partial flags, conditional diamonds, Thumb-1, and VFPv2 arithmetic/`VCMP`/`VCVT`:
+  ```bash
+  QUENCH_DYNARMIC_CASES=2000 cargo test --release --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml -- --nocapture
+  ```
 - **Cross-platform GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
   - `ubuntu-latest` (`x86_64`): workspace tests, `clippy -D warnings`, release `bench --target both --compare-cc`
   - `macos-latest` (`aarch64` Apple Silicon): `MAP_JIT`, `pthread_jit_write_protect_np`, `sys_icache_invalidate`
   - `ubuntu-24.04-arm` (`aarch64` Linux): `dc cvau` / `ic ivau` cache maintenance + `mprotect(RX)`
   - `windows-latest` (`x86_64`): `VirtualAlloc` / `VirtualProtect`, `FlushInstructionCache`, `extern "sysv64"` ABI
-  - Scheduled / manual `nightly-bench-fuzz`: extended release tests and 8 MiB `--compare-cc` sweep
+  - `dynarmic-diff` (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`): `clippy -D warnings` + 500-case Dynarmic 3-way differential fuzz suite on both `x86_64` and `AArch64` (2,000 cases in `nightly-bench-fuzz`)
+  - Scheduled / manual `nightly-bench-fuzz`: extended release tests, 2,000-case Dynarmic fuzz, and 8 MiB `--compare-cc` sweep
 
 ## Staged Roadmap
 

@@ -4,6 +4,9 @@ members = [
     "crates/quench",
     "crates/quench-cli",
 ]
+exclude = [
+    "crates/quench-dynarmic-fuzz",
+]
 
 [workspace.package]
 version = "0.1.0"
