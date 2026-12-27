@@ -10,6 +10,9 @@
 use std::ptr::null_mut;
 use std::sync::Arc;
 
+use quench::arch::ppc32::fp::{
+    force_25_bit, ppc_neg_f64, round_f64_to_f32_rn, soft_fma_f32_single, soft_fma_f64,
+};
 use quench::binary::{Program, SeedSource, Segment};
 #[cfg(target_pointer_width = "64")]
 use quench::FastmemArena;
@@ -1368,9 +1371,96 @@ impl PsRefState {
     }
 }
 
+#[cfg(all(unix, target_arch = "aarch64"))]
+unsafe extern "C" {
+    fn fegetround() -> i32;
+    fn fesetround(round: i32) -> i32;
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn ppc_rn_to_mxcsr_rc(rn: u32) -> u32 {
+    match rn & 3 {
+        0 => 0x0000,
+        1 => 0x6000,
+        2 => 0x4000,
+        _ => 0x2000,
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+const fn ppc_rn_to_fe(rn: u32) -> i32 {
+    match rn & 3 {
+        0 => 0x0000_0000,
+        1 => 0x00C0_0000,
+        2 => 0x0040_0000,
+        _ => 0x0080_0000,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
-fn round_to_f32_as_f64(x: f64) -> f64 {
-    (x as f32) as f64
+fn get_mxcsr() -> u32 {
+    let mut val = 0u32;
+    unsafe {
+        core::arch::asm!("stmxcsr [{}]", in(reg) &mut val, options(nostack, preserves_flags));
+    }
+    val
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn set_mxcsr(val: u32) {
+    unsafe {
+        core::arch::asm!("ldmxcsr [{}]", in(reg) &val, options(nostack, preserves_flags, readonly));
+    }
+}
+
+struct RoundGuard(u32);
+
+impl RoundGuard {
+    fn new(ppc_rn: u32) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let old = get_mxcsr();
+            set_mxcsr((old & !0x6000) | ppc_rn_to_mxcsr_rc(ppc_rn));
+            Self(old)
+        }
+        #[cfg(all(unix, target_arch = "aarch64"))]
+        unsafe {
+            let old = fegetround();
+            let _ = fesetround(ppc_rn_to_fe(ppc_rn));
+            Self(old as u32)
+        }
+        #[cfg(not(any(target_arch = "x86_64", all(unix, target_arch = "aarch64"))))]
+        {
+            let _ = ppc_rn;
+            Self(0)
+        }
+    }
+}
+
+impl Drop for RoundGuard {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            set_mxcsr(self.0);
+        }
+        #[cfg(all(unix, target_arch = "aarch64"))]
+        unsafe {
+            let _ = fesetround(self.0 as i32);
+        }
+    }
+}
+
+#[inline(never)]
+fn fp_div_rn(a: f64, b: f64, rn: u32) -> f64 {
+    let _g = RoundGuard::new(rn);
+    std::hint::black_box(std::hint::black_box(a) / std::hint::black_box(b))
+}
+
+#[inline]
+fn ref_neg_b(b: f64) -> f64 {
+    if b.is_nan() { b } else { f64::from_bits(b.to_bits() ^ (1u64 << 63)) }
 }
 
 #[inline]
@@ -1488,78 +1578,97 @@ pub fn ref_exec_paired_singles(words: &[u32], st: &mut PsRefState) {
                 let b1 = f64::from_bits(st.fpr[frb][1]);
                 let c0 = f64::from_bits(st.fpr[frc][0]);
                 let c1 = f64::from_bits(st.fpr[frc][1]);
+                let rn = st.fpscr & 3;
+                let ftz = (st.fpscr & 4) != 0;
+                let mul_zero = |x: f64, y: f64| {
+                    f64::from_bits((x.to_bits() ^ y.to_bits()) & (1u64 << 63))
+                };
 
                 let handled = match xo_5 {
                     21 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 + b0).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 + b1).to_bits();
+                        st.fpr[frd][0] = round_f64_to_f32_rn(soft_fma_f64(a0, 1.0, b0, rn), rn, ftz).to_bits();
+                        st.fpr[frd][1] = round_f64_to_f32_rn(soft_fma_f64(a1, 1.0, b1, rn), rn, ftz).to_bits();
                         true
                     }
                     20 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 - b0).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 - b1).to_bits();
+                        st.fpr[frd][0] = round_f64_to_f32_rn(soft_fma_f64(a0, 1.0, ref_neg_b(b0), rn), rn, ftz).to_bits();
+                        st.fpr[frd][1] = round_f64_to_f32_rn(soft_fma_f64(a1, 1.0, ref_neg_b(b1), rn), rn, ftz).to_bits();
                         true
                     }
                     18 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 / b0).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 / b1).to_bits();
+                        st.fpr[frd][0] = round_f64_to_f32_rn(fp_div_rn(a0, b0, rn), rn, ftz).to_bits();
+                        st.fpr[frd][1] = round_f64_to_f32_rn(fp_div_rn(a1, b1, rn), rn, ftz).to_bits();
                         true
                     }
                     25 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 * c0).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 * c1).to_bits();
+                        let c0r = force_25_bit(c0);
+                        let c1r = force_25_bit(c1);
+                        st.fpr[frd][0] = round_f64_to_f32_rn(soft_fma_f64(a0, c0r, mul_zero(a0, c0r), rn), rn, ftz).to_bits();
+                        st.fpr[frd][1] = round_f64_to_f32_rn(soft_fma_f64(a1, c1r, mul_zero(a1, c1r), rn), rn, ftz).to_bits();
                         true
                     }
                     12 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 * c0).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 * c0).to_bits();
+                        let c0r = force_25_bit(c0);
+                        st.fpr[frd][0] = round_f64_to_f32_rn(soft_fma_f64(a0, c0r, mul_zero(a0, c0r), rn), rn, ftz).to_bits();
+                        st.fpr[frd][1] = round_f64_to_f32_rn(soft_fma_f64(a1, c0r, mul_zero(a1, c0r), rn), rn, ftz).to_bits();
                         true
                     }
                     13 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 * c1).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 * c1).to_bits();
+                        let c1r = force_25_bit(c1);
+                        st.fpr[frd][0] = round_f64_to_f32_rn(soft_fma_f64(a0, c1r, mul_zero(a0, c1r), rn), rn, ftz).to_bits();
+                        st.fpr[frd][1] = round_f64_to_f32_rn(soft_fma_f64(a1, c1r, mul_zero(a1, c1r), rn), rn, ftz).to_bits();
                         true
                     }
                     29 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 * c0 + b0).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 * c1 + b1).to_bits();
+                        let c0r = force_25_bit(c0);
+                        let c1r = force_25_bit(c1);
+                        st.fpr[frd][0] = soft_fma_f32_single(a0, c0r, b0, rn, ftz).to_bits();
+                        st.fpr[frd][1] = soft_fma_f32_single(a1, c1r, b1, rn, ftz).to_bits();
                         true
                     }
                     28 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 * c0 - b0).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 * c1 - b1).to_bits();
+                        let c0r = force_25_bit(c0);
+                        let c1r = force_25_bit(c1);
+                        st.fpr[frd][0] = soft_fma_f32_single(a0, c0r, ref_neg_b(b0), rn, ftz).to_bits();
+                        st.fpr[frd][1] = soft_fma_f32_single(a1, c1r, ref_neg_b(b1), rn, ftz).to_bits();
                         true
                     }
                     31 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(-(a0 * c0 + b0)).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(-(a1 * c1 + b1)).to_bits();
+                        let c0r = force_25_bit(c0);
+                        let c1r = force_25_bit(c1);
+                        st.fpr[frd][0] = ppc_neg_f64(soft_fma_f32_single(a0, c0r, b0, rn, ftz)).to_bits();
+                        st.fpr[frd][1] = ppc_neg_f64(soft_fma_f32_single(a1, c1r, b1, rn, ftz)).to_bits();
                         true
                     }
                     30 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(-(a0 * c0 - b0)).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(-(a1 * c1 - b1)).to_bits();
+                        let c0r = force_25_bit(c0);
+                        let c1r = force_25_bit(c1);
+                        st.fpr[frd][0] = ppc_neg_f64(soft_fma_f32_single(a0, c0r, ref_neg_b(b0), rn, ftz)).to_bits();
+                        st.fpr[frd][1] = ppc_neg_f64(soft_fma_f32_single(a1, c1r, ref_neg_b(b1), rn, ftz)).to_bits();
                         true
                     }
                     14 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 * c0 + b0).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 * c0 + b1).to_bits();
+                        let c0r = force_25_bit(c0);
+                        st.fpr[frd][0] = soft_fma_f32_single(a0, c0r, b0, rn, ftz).to_bits();
+                        st.fpr[frd][1] = soft_fma_f32_single(a1, c0r, b1, rn, ftz).to_bits();
                         true
                     }
                     15 => {
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 * c1 + b0).to_bits();
-                        st.fpr[frd][1] = round_to_f32_as_f64(a1 * c1 + b1).to_bits();
+                        let c1r = force_25_bit(c1);
+                        st.fpr[frd][0] = soft_fma_f32_single(a0, c1r, b0, rn, ftz).to_bits();
+                        st.fpr[frd][1] = soft_fma_f32_single(a1, c1r, b1, rn, ftz).to_bits();
                         true
                     }
                     10 => {
-                        // ps_sum0: ps0 rounded, ps1 copied verbatim from frC.ps1
-                        st.fpr[frd][0] = round_to_f32_as_f64(a0 + b1).to_bits();
-                        st.fpr[frd][1] = st.fpr[frc][1];
+                        // ps_sum0: ps0 rounded, ps1 rounded from frC.ps1
+                        st.fpr[frd][0] = round_f64_to_f32_rn(soft_fma_f64(a0, 1.0, b1, rn), rn, ftz).to_bits();
+                        st.fpr[frd][1] = round_f64_to_f32_rn(c1, rn, ftz).to_bits();
                         true
                     }
                     11 => {
-                        // ps_sum1: ps0 copied verbatim from frC.ps0, ps1 rounded
-                        st.fpr[frd][0] = st.fpr[frc][0];
-                        st.fpr[frd][1] = round_to_f32_as_f64(a0 + b1).to_bits();
+                        // ps_sum1: ps0 rounded from frC.ps0, ps1 rounded
+                        st.fpr[frd][0] = round_f64_to_f32_rn(c0, rn, ftz).to_bits();
+                        st.fpr[frd][1] = round_f64_to_f32_rn(soft_fma_f64(a0, 1.0, b1, rn), rn, ftz).to_bits();
                         true
                     }
                     23 => {
@@ -1634,9 +1743,11 @@ fn ref_psq(st: &mut PsRefState, fr: usize, ea: u32, gqr: u32, w: bool, is_store:
         let ps1 = f64::from_bits(st.fpr[fr][1]);
         match st_type {
             0 => {
-                st.write32_be(ea, (ps0 as f32).to_bits());
+                let rn = st.fpscr & 3;
+                let ftz = (st.fpscr & 4) != 0;
+                st.write32_be(ea, (round_f64_to_f32_rn(ps0, rn, ftz) as f32).to_bits());
                 if !w {
-                    st.write32_be(ea.wrapping_add(4), (ps1 as f32).to_bits());
+                    st.write32_be(ea.wrapping_add(4), (round_f64_to_f32_rn(ps1, rn, ftz) as f32).to_bits());
                 }
             }
             4 => {

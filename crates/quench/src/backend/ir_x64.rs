@@ -46,7 +46,7 @@ use crate::arch::arm32::lift::{
 use crate::arch::GuestArch;
 use crate::backend::x64::{
     cc, AluOp as X64Alu, ShiftOp, X64Buf, R10, R11, R12, R14, R15, R8, R9, RAX, RBX, RCX, RDI,
-    RDX, RSI, RSP, XMM0, XMM1, XMM2,
+    RDX, RSI, RSP, XMM0, XMM1, XMM2, XMM3,
 };
 use crate::backend::HostArch;
 use crate::binary::{BinaryLayout, OriginData, NO_ORIGIN};
@@ -834,7 +834,7 @@ pub(crate) fn compile_ppc32_ir_x64(
     CompiledImage {
         guest_arch: GuestArch::Ppc32,
         host_arch: HostArch::X86_64,
-        flags: options.cache_flags(),
+        flags: options.cache_flags_for(GuestArch::Ppc32),
         fastmem_mask: match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
             MemoryMode::PageTable => None,
@@ -1048,6 +1048,7 @@ struct CodegenScratch {
     budget_exits: Vec<BudgetExit>,
     cold_mem: Vec<ColdSlowMem>,
     cold_fp: Vec<ColdSlowFp>,
+    cold_fma: Vec<ColdFmaTieFix>,
     cold_groups: Vec<ColdPageGroup>,
     cold_group_ops_pool: Vec<ColdGroupOp>,
     cold_vfp_vec: Vec<ColdVfpVec>,
@@ -1101,6 +1102,7 @@ impl CodegenScratch {
             budget_exits: Vec::new(),
             cold_mem: Vec::new(),
             cold_fp: Vec::new(),
+            cold_fma: Vec::new(),
             cold_groups: Vec::new(),
             cold_group_ops_pool: Vec::new(),
             cold_vfp_vec: Vec::new(),
@@ -1153,6 +1155,7 @@ impl CodegenScratch {
         self.budget_exits.clear();
         self.cold_mem.clear();
         self.cold_fp.clear();
+        self.cold_fma.clear();
         self.cold_groups.clear();
         self.cold_group_ops_pool.clear();
         self.cold_vfp_vec.clear();
@@ -1871,6 +1874,10 @@ fn analyze_self_loop(
             IrOp::FpCvt { kind: FpCvtKind::RoundF32, .. } => {
                 is_pure_alu = false;
             }
+            IrOp::FpCvt { kind: FpCvtKind::Force25Bit, .. } => {
+                clobbered |= 1u32 << RCX;
+                is_pure_alu = false;
+            }
             IrOp::Div { .. }
             | IrOp::Saturate { .. }
             | IrOp::Pkh { .. }
@@ -1900,9 +1907,22 @@ fn analyze_self_loop(
                 is_pure_alu = false;
             }
             IrOp::FpBin { op: FpBinOp::NMul, .. }
-            | IrOp::FpUnary { op: FpUnaryOp::Abs | FpUnaryOp::Neg, .. }
+            | IrOp::FpUnary { op: FpUnaryOp::Abs | FpUnaryOp::Neg | FpUnaryOp::PpcNeg, .. }
             | IrOp::FpMla { op: FpMlaOp::NMla, .. } => {
                 clobbered |= 1u32 << RCX;
+                is_pure_alu = false;
+            }
+            IrOp::FpMla { op: FpMlaOp::Fma | FpMlaOp::Fms, .. } => {
+                if !options.use_x64_fma3 {
+                    return None;
+                }
+                is_pure_alu = false;
+            }
+            IrOp::FpMla { op: FpMlaOp::FmaS | FpMlaOp::FmsS, .. } => {
+                if !options.use_x64_fma3 {
+                    return None;
+                }
+                clobbered |= (1u32 << RCX) | (1u32 << RDX);
                 is_pure_alu = false;
             }
             IrOp::FpBin { .. }
@@ -2162,6 +2182,16 @@ struct ColdSlowFp {
     is_write: bool,
 }
 
+struct ColdFmaTieFix {
+    j_tie: usize,
+    resume_pos: usize,
+    x_l: u8,
+    x_r: u8,
+    x_a: u8,
+    b_in_rdx: bool,
+    sub: bool,
+}
+
 struct ColdPageGroup {
     j_cross: usize,
     j_null: usize,
@@ -2249,6 +2279,7 @@ struct FnEmitter<'a> {
     budget_exits: Vec<BudgetExit>,
     cold_mem: Vec<ColdSlowMem>,
     cold_fp: Vec<ColdSlowFp>,
+    cold_fma: Vec<ColdFmaTieFix>,
     cold_groups: Vec<ColdPageGroup>,
     cold_group_ops_pool: Vec<ColdGroupOp>,
     cold_stale: Option<ColdStaleCheck>,
@@ -2319,6 +2350,7 @@ fn emit_ir_function_attempt(
         budget_exits: std::mem::take(&mut cg.budget_exits),
         cold_mem: std::mem::take(&mut cg.cold_mem),
         cold_fp: std::mem::take(&mut cg.cold_fp),
+        cold_fma: std::mem::take(&mut cg.cold_fma),
         cold_groups: std::mem::take(&mut cg.cold_groups),
         cold_group_ops_pool: std::mem::take(&mut cg.cold_group_ops_pool),
         cold_stale: None,
@@ -2613,6 +2645,7 @@ fn emit_ir_function_attempt(
     cg.budget_exits = em.budget_exits;
     cg.cold_mem = em.cold_mem;
     cg.cold_fp = em.cold_fp;
+    cg.cold_fma = em.cold_fma;
     cg.cold_groups = em.cold_groups;
     cg.cold_group_ops_pool = em.cold_group_ops_pool;
     cg.cold_vfp_vec = em.cold_vfp_vec;
@@ -4026,7 +4059,10 @@ impl<'a> FnEmitter<'a> {
         let IrOp::FpMla { dst, op: fop, acc, lhs, rhs, double } = self.ir.ops[idx] else {
             return None;
         };
-        if !matches!(fop, FpMlaOp::Mla | FpMlaOp::Mls) || idx + 1 >= end {
+        if !matches!(fop, FpMlaOp::Mla | FpMlaOp::Mls | FpMlaOp::Fma | FpMlaOp::Fms)
+            || (matches!(fop, FpMlaOp::Fma | FpMlaOp::Fms) && !self.options.use_x64_fma3)
+            || idx + 1 >= end
+        {
             return None;
         }
         let (write_off, round_f32, cvt_dst, wreg) = match self.ir.ops[idx + 1] {
@@ -4066,6 +4102,25 @@ impl<'a> FnEmitter<'a> {
         self.cur_op_rel = cur_rel + write_off as u32;
         self.snapshot_fp_aliases(wreg, double, cg);
         self.cur_op_rel = cur_rel;
+
+        // For PPC32 hardware FMA3 `Fma`/`Fms`, fuse directly into `x_a` in one instruction.
+        if matches!(fop, FpMlaOp::Fma | FpMlaOp::Fms) {
+            let x_l = self.read_fp_xmm(lhs, true, XMM0, 0, cg);
+            let x_r = self.read_fp_xmm(rhs, true, XMM1, 1u16 << x_l, cg);
+            let x_a = self.vfp_read_write(VfpReg::from_parts(wreg, true), (1u16 << x_l) | (1u16 << x_r));
+            if fop == FpMlaOp::Fma {
+                self.buf.vfmadd231sd(x_a, x_l, x_r);
+            } else {
+                self.buf.vfmsub231sd(x_a, x_l, x_r);
+            }
+            if round_f32 {
+                self.buf.cvtsd2ss(x_a, x_a);
+                self.buf.cvtss2sd(x_a, x_a);
+                cg.set_vloc(cvt_dst, VLoc::Unassigned, self.block_gen);
+            }
+            cg.set_vloc(dst, VLoc::Unassigned, self.block_gen);
+            return Some(idx + write_off + 1);
+        }
 
         // Compute rounded `lhs * rhs` into `XMM0` first (strict non-FMA VFPv2 semantics).
         // Stream uncached `FpAlias` operands directly from `vfp_ptr` when `VfpCache` is tight.
@@ -6304,6 +6359,21 @@ impl<'a> FnEmitter<'a> {
                         self.invalidate_gpr_mask(1 << RCX);
                         self.emit_fp_negate(double, XMM0);
                     }
+                    FpUnaryOp::PpcNeg => {
+                        if x_s != XMM0 {
+                            self.buf.movaps_xmm_xmm(XMM0, x_s);
+                        }
+                        self.vacate_temps(1 << RCX, cg);
+                        self.invalidate_gpr_mask(1 << RCX);
+                        if double {
+                            self.buf.ucomisd(XMM0, XMM0);
+                        } else {
+                            self.buf.ucomiss(XMM0, XMM0);
+                        }
+                        let j_nan = self.buf.jcc_rel8(cc::P);
+                        self.emit_fp_negate(double, XMM0);
+                        self.buf.patch_rel8(j_nan, self.buf.pos());
+                    }
                     FpUnaryOp::Sqrt => {
                         if double {
                             self.buf.sqrtsd(XMM0, x_s);
@@ -6315,6 +6385,81 @@ impl<'a> FnEmitter<'a> {
                 self.bind_fp_temp_or_store(dst, XMM0, double, cg);
             }
             IrOp::FpMla { dst, op: fop, acc, lhs, rhs, double } => {
+                if matches!(fop, FpMlaOp::Fma | FpMlaOp::Fms | FpMlaOp::FmaS | FpMlaOp::FmsS) {
+                    let is_single = matches!(fop, FpMlaOp::FmaS | FpMlaOp::FmsS);
+                    let sub = matches!(fop, FpMlaOp::Fms | FpMlaOp::FmsS);
+                    if self.options.use_x64_fma3 {
+                        if is_single {
+                            self.vacate_temps((1 << RAX) | (1 << RCX) | (1 << RDX), cg);
+                            self.invalidate_gpr_mask((1 << RCX) | (1 << RDX));
+                        }
+                        let x_l = self.read_fp_xmm(lhs, true, XMM0, 1u16 << XMM2, cg);
+                        let x_r = self.read_fp_xmm(
+                            rhs,
+                            true,
+                            XMM1,
+                            (1u16 << XMM2) | (1u16 << x_l),
+                            cg,
+                        );
+                        let x_a = self.read_fp_xmm(
+                            acc,
+                            true,
+                            XMM2,
+                            (1u16 << x_l) | (1u16 << x_r),
+                            cg,
+                        );
+                        let b_in_rdx = is_single && x_a == XMM2;
+                        if b_in_rdx {
+                            self.buf.movq_r64_xmm(RDX, XMM2);
+                        } else if x_a != XMM2 {
+                            self.buf.movaps_xmm_xmm(XMM2, x_a);
+                        }
+                        if sub {
+                            self.buf.vfmsub231sd(XMM2, x_l, x_r);
+                        } else {
+                            self.buf.vfmadd231sd(XMM2, x_l, x_r);
+                        }
+                        if is_single {
+                            self.buf.movq_r64_xmm(RAX, XMM2);
+                            and_eax_imm32(&mut self.buf, 0x1FFF_FFFF);
+                            cmp_eax_imm32(&mut self.buf, 0x1000_0000);
+                            let j_tie = self.buf.jcc_rel32(cc::E);
+                            let resume_pos = self.buf.pos();
+                            self.cold_fma.push(ColdFmaTieFix {
+                                j_tie,
+                                resume_pos,
+                                x_l,
+                                x_r,
+                                x_a,
+                                b_in_rdx,
+                                sub,
+                            });
+                            self.buf.cvtsd2ss(XMM2, XMM2);
+                            self.buf.cvtss2sd(XMM2, XMM2);
+                        }
+                        self.bind_fp_temp_or_store(dst, XMM2, true, cg);
+                    } else {
+                        // Software exact FMA fallback via `StubId::PpcHelper` (`HELPER_SOFT_FMA = 5`).
+                        let off = self.abi.soft_fma_args as i32;
+                        let x_l = self.read_fp_xmm(lhs, true, XMM0, 0, cg);
+                        let x_r = self.read_fp_xmm(rhs, true, XMM1, 1u16 << x_l, cg);
+                        let x_a = self.read_fp_xmm(acc, true, XMM2, (1u16 << x_l) | (1u16 << x_r), cg);
+                        self.buf.movsd_store(RBX, off, x_l);
+                        self.buf.movsd_store(RBX, off + 8, x_r);
+                        self.buf.movsd_store(RBX, off + 16, x_a);
+                        self.flush_gpr_all();
+                        self.vacate_temps(self.stub_clobber_mask(), cg);
+                        self.flush_vfp_all();
+                        let packed = (5u32 << 29) | (sub as u32) | ((is_single as u32) << 1);
+                        self.buf.mov_r32_imm32(R10, 0);
+                        self.buf.mov_r32_imm32(R11, 0);
+                        self.buf.mov_r32_imm32(RAX, packed);
+                        self.stub_call(StubId::PpcHelper);
+                        self.buf.movsd_load(XMM0, RBX, off);
+                        self.bind_fp_temp_or_store(dst, XMM0, true, cg);
+                    }
+                    return;
+                }
                 // Non-FMA rounded product first, then add/sub (matches VFPv2 & `emit_x64`).
                 let x_l = self.read_fp_xmm(lhs, double, XMM0, 0, cg);
                 let x_r = self.read_fp_xmm(rhs, double, XMM1, 1u16 << x_l, cg);
@@ -6347,6 +6492,7 @@ impl<'a> FnEmitter<'a> {
                         if double { self.buf.subsd(XMM0, x_a); } else { self.buf.subss(XMM0, x_a); }
                         self.bind_fp_temp_or_store(dst, XMM0, double, cg);
                     }
+                    FpMlaOp::Fma | FpMlaOp::Fms | FpMlaOp::FmaS | FpMlaOp::FmsS => unreachable!(),
                 }
             }
             IrOp::FpCmp { lhs, rhs, double, quiet: _ } => {
@@ -8685,7 +8831,11 @@ impl<'a> FnEmitter<'a> {
     fn emit_fp_cvt(&mut self, dst: VReg, src: VReg, kind: FpCvtKind, cg: &mut CodegenScratch) {
         let out_double = matches!(
             kind,
-            FpCvtKind::F32ToF64 | FpCvtKind::S32ToF64 | FpCvtKind::U32ToF64 | FpCvtKind::RoundF32
+            FpCvtKind::F32ToF64
+                | FpCvtKind::S32ToF64
+                | FpCvtKind::U32ToF64
+                | FpCvtKind::RoundF32
+                | FpCvtKind::Force25Bit
         );
         match kind {
             FpCvtKind::F32ToF64 => {
@@ -8700,6 +8850,15 @@ impl<'a> FnEmitter<'a> {
                 let x = self.read_fp_xmm(src, true, XMM0, 0, cg);
                 self.buf.cvtsd2ss(XMM0, x);
                 self.buf.cvtss2sd(XMM0, XMM0);
+            }
+            FpCvtKind::Force25Bit => {
+                let x = self.read_fp_xmm(src, true, XMM0, 0, cg);
+                self.vacate_temps(1 << RCX, cg);
+                self.invalidate_gpr_mask(1 << RCX);
+                self.buf.movq_r64_xmm(RCX, x);
+                self.buf.alu_r64_imm32(X64Alu::Add, RCX, 0x0800_0000);
+                self.buf.alu_r64_imm32(X64Alu::And, RCX, !0x0FFF_FFFFu32 as i32);
+                self.buf.movq_xmm_r64(XMM0, RCX);
             }
             FpCvtKind::S32ToF32 => {
                 let x = self.read_fp_xmm(src, false, XMM0, 0, cg);
@@ -9289,6 +9448,63 @@ impl<'a> FnEmitter<'a> {
                 }
                 self.stub_call(StubId::SlowWrite32);
             }
+            self.buf.jmp_to(cf.resume_pos);
+        }
+
+        // 2b. Cold PPC32 single-precision FMA double-rounding tie-break (2Sum EFT).
+        let cold_fma = std::mem::take(&mut self.cold_fma);
+        for cf in cold_fma {
+            let slow_pos = self.buf.pos();
+            self.buf.patch_rel32(cf.j_tie, slow_pos);
+            let off = self.abi.soft_fma_args as i32;
+            self.buf.ldr_r64_mem(RCX, RBX, self.abi.ctx_fpscr as i32);
+            self.buf.ldr_r32_mem(RCX, RCX, 0);
+            self.buf.test_r32_imm32(RCX, 3);
+            let j_not_rn = self.buf.jcc_rel32(cc::NE);
+            self.buf.patch_rel32(j_not_rn, cf.resume_pos);
+            self.buf.movsd_store(RBX, off, cf.x_l);
+            self.buf.movsd_store(RBX, off + 8, cf.x_r);
+            if cf.b_in_rdx {
+                self.buf.str_r64_mem(RDX, RBX, off + 16);
+            } else {
+                self.buf.movsd_store(RBX, off + 16, cf.x_a);
+            }
+            self.buf.movsd_store(RBX, off + 24, XMM0);
+            self.buf.movsd_store(RBX, off + 32, XMM1);
+            self.buf.movsd_store(RBX, off + 40, XMM3);
+            self.buf.movsd_load(XMM0, RBX, off + 16);
+            if cf.sub {
+                self.buf.mov_r64_imm64(RCX, 0x8000_0000_0000_0000);
+                self.buf.movq_xmm_r64(XMM1, RCX);
+                self.buf.xorpd(XMM0, XMM1);
+            }
+            self.buf.movaps_xmm_xmm(XMM1, XMM0);
+            self.buf.subsd(XMM1, XMM2); // a_prime = b_s - s
+            self.buf.movaps_xmm_xmm(XMM3, XMM2);
+            self.buf.addsd(XMM3, XMM1); // b_prime = s + a_prime
+            self.buf.subsd(XMM0, XMM3); // delta_b = b_s - b_prime
+            self.buf.movsd_load(XMM3, RBX, off); // a
+            self.buf.vfmadd231sd_mem(XMM1, XMM3, RBX, off + 8); // delta_a = fma(a, c, a_prime)
+            self.buf.addsd(XMM0, XMM1); // err = delta_a + delta_b
+            self.buf.xorps(XMM1, XMM1);
+            self.buf.ucomisd(XMM0, XMM1);
+            let j_nan = self.buf.jcc_rel32(cc::P);
+            let j_eq = self.buf.jcc_rel32(cc::E);
+            self.buf.movq_r64_xmm(RAX, XMM2);
+            self.buf.movq_r64_xmm(RCX, XMM0);
+            self.buf.alu_r64_r64(X64Alu::Xor, RCX, RAX);
+            self.buf.shift_r64_imm(ShiftOp::Shr, RCX, 63);
+            self.buf.mov_r32_imm32(RDX, 1);
+            self.buf.alu_r64_r64(X64Alu::Add, RAX, RDX);
+            self.buf.shift_r64_imm(ShiftOp::Shl, RCX, 1);
+            self.buf.alu_r64_r64(X64Alu::Sub, RAX, RCX);
+            self.buf.movq_xmm_r64(XMM2, RAX);
+            let skip_pos = self.buf.pos();
+            self.buf.patch_rel32(j_nan, skip_pos);
+            self.buf.patch_rel32(j_eq, skip_pos);
+            self.buf.movsd_load(XMM0, RBX, off + 24);
+            self.buf.movsd_load(XMM1, RBX, off + 32);
+            self.buf.movsd_load(XMM3, RBX, off + 40);
             self.buf.jmp_to(cf.resume_pos);
         }
 

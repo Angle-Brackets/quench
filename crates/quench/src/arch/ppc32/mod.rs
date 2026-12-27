@@ -2,6 +2,7 @@
 
 pub mod abi;
 pub mod discover;
+pub mod fp;
 pub mod helpers;
 pub mod lift;
 

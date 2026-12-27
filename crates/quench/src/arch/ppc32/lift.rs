@@ -223,6 +223,7 @@ pub fn lift_function_with_scratch(
         last_was_interpret: false,
         last_cmp: None,
         last_cr0_res: None,
+        known_single_fp: 0,
     };
 
     let mut stale_emitted = false;
@@ -258,6 +259,7 @@ pub fn lift_function_with_scratch(
             lifter.block_open = true;
             lifter.last_cmp = None;
             lifter.last_cr0_res = None;
+            lifter.known_single_fp = 0;
             if addr == entry && !stale_emitted && options.emit_stale_checks {
                 arena.push_op(IrOp::StaleCheck { guest_pc: entry });
                 stale_emitted = true;
@@ -343,6 +345,8 @@ struct Lifter<'a> {
     last_was_interpret: bool,
     last_cmp: Option<LastCmp>,
     last_cr0_res: Option<VReg>,
+    /// Bitmask of FPR lanes (`0..32` = `ps0`, `32..64` = `ps1`) known to hold `f32`-exact values.
+    known_single_fp: u64,
 }
 
 impl<'a> Lifter<'a> {
@@ -359,6 +363,7 @@ impl<'a> Lifter<'a> {
         self.block_open = true;
         self.last_cmp = None;
         self.last_cr0_res = None;
+        self.known_single_fp = 0;
         bid
     }
 
@@ -368,6 +373,7 @@ impl<'a> Lifter<'a> {
         self.block_open = false;
         self.last_cmp = None;
         self.last_cr0_res = None;
+        self.known_single_fp = 0;
     }
 
     #[inline]
@@ -474,6 +480,40 @@ impl<'a> Lifter<'a> {
     }
 
     #[inline]
+    fn is_fp_single(&self, slot: u8) -> bool {
+        (self.known_single_fp & (1u64 << slot)) != 0
+    }
+
+    #[inline]
+    fn mark_fp_single(&mut self, slot: u8) {
+        self.known_single_fp |= 1u64 << slot;
+    }
+
+    #[inline]
+    fn clear_fp_single(&mut self, slot: u8) {
+        self.known_single_fp &= !(1u64 << slot);
+    }
+
+    #[inline]
+    fn set_fp_single(&mut self, slot: u8, single: bool) {
+        if single {
+            self.mark_fp_single(slot);
+        } else {
+            self.clear_fp_single(slot);
+        }
+    }
+
+    #[inline]
+    fn emit_force_25_bit(&self, arena: &mut IrArena, val: VReg, slot: u8) -> VReg {
+        if self.is_fp_single(slot) {
+            return val;
+        }
+        let d = arena.alloc_vreg();
+        arena.push_op(IrOp::FpCvt { dst: d, src: val, kind: FpCvtKind::Force25Bit });
+        d
+    }
+
+    #[inline]
     fn emit_alu(&self, arena: &mut IrArena, op: AluOp, lhs: VReg, rhs: VReg, flags: FlagMask) -> VReg {
         let d = arena.alloc_vreg();
         arena.push_op(IrOp::Alu {
@@ -571,6 +611,7 @@ impl<'a> Lifter<'a> {
         arena.push_op(IrOp::Interpret { guest_pc: pc, opcode: insn });
         self.last_cmp = None;
         self.last_cr0_res = None;
+        self.known_single_fp = 0;
     }
 
     #[inline]
@@ -589,6 +630,7 @@ impl<'a> Lifter<'a> {
         }
         self.last_cmp = None;
         self.last_cr0_res = None;
+        self.known_single_fp = 0;
     }
 
     #[inline]
@@ -1074,6 +1116,10 @@ impl<'a> Lifter<'a> {
         if let IrOp::Branch { target_block } = &mut arena.ops[j_slow] {
             *target_block = cont_bb;
         }
+        if !is_store {
+            self.mark_fp_single(ps0(fr));
+            self.mark_fp_single(ps1(fr));
+        }
     }
 
     /// Emits `fctiw` / `fctiwz` returning an `f64` carrying `0xFFF8_0000_0000_0000 | (i32_res as u32)`.
@@ -1250,77 +1296,58 @@ impl<'a> Lifter<'a> {
         });
         let nan_val = self.emit_const(arena, 0x8000_0000);
         let final_lo = self.emit_select_vreg(arena, IrCond::Eq, nan_val, result_lo);
-        let upper = self.emit_const(arena, FCTIW_UPPER);
+        // On Gekko/Broadway hardware, negative values rounding to 0 set bit 32 (0xFFF8_0001).
+        let src_hi = arena.alloc_vreg();
+        let src_lo_unused = arena.alloc_vreg();
+        arena.push_op(IrOp::GprFromFp {
+            dst_lo: src_lo_unused,
+            dst_hi: src_hi,
+            src,
+            double: true,
+        });
+        let is_neg = self.emit_shift_imm(arena, ShiftKind::Lsr, src_hi, 31);
+        arena.push_op(IrOp::AluImm {
+            dst: VReg::NONE,
+            op: AluOp::Cmp,
+            lhs: final_lo,
+            imm: 0,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NZCV,
+        });
+        let is_zero = self.emit_select(arena, IrCond::Eq, 1, 0);
+        let neg_zero = self.emit_alu(arena, AluOp::And, is_neg, is_zero, FlagMask::NONE);
+        let upper = self.emit_alu_imm(arena, AluOp::Or, neg_zero, FCTIW_UPPER as i32, FlagMask::NONE);
         let out = arena.alloc_vreg();
         arena.push_op(IrOp::FpFromGpr { dst: out, src_lo: final_lo, src_hi: upper, double: true });
         out
     }
 
-    /// Emits `op` for `fmadd`/`fmsub`/`fnmadd`/`fnmsub` with PPC operand order `(a * c) +/- b`.
+    /// Emits `op` for `fmadd[s]`/`fmsub[s]`/`fnmadd[s]`/`fnmsub[s]` with PPC operand order
+    /// `(a * c) +/- b`, true IEEE-754 fused multiply-add, single-rounding for `single == true`,
+    /// and post-rounding non-NaN negation for `fnmadd[s]`/`fnmsub[s]`.
     fn emit_ppc_fma(
         &self,
         arena: &mut IrArena,
         kind: PpcFmaKind,
+        single: bool,
         a: VReg,
         c: VReg,
         b: VReg,
     ) -> VReg {
-        match kind {
-            PpcFmaKind::Madd => {
-                let d = arena.alloc_vreg();
-                arena.push_op(IrOp::FpMla {
-                    dst: d,
-                    op: FpMlaOp::Mla,
-                    acc: b,
-                    lhs: a,
-                    rhs: c,
-                    double: true,
-                });
-                d
-            }
-            PpcFmaKind::Msub => {
-                // Backend `NMls` computes `(lhs * rhs) - acc`.
-                let d = arena.alloc_vreg();
-                arena.push_op(IrOp::FpMla {
-                    dst: d,
-                    op: FpMlaOp::NMls,
-                    acc: b,
-                    lhs: a,
-                    rhs: c,
-                    double: true,
-                });
-                d
-            }
-            PpcFmaKind::Nmadd => {
-                // Compute `-((a * c) + b)` via `Mla` + `Neg` for exact `-0.0` sign parity.
-                let t = arena.alloc_vreg();
-                arena.push_op(IrOp::FpMla {
-                    dst: t,
-                    op: FpMlaOp::Mla,
-                    acc: b,
-                    lhs: a,
-                    rhs: c,
-                    double: true,
-                });
-                let d = arena.alloc_vreg();
-                arena.push_op(IrOp::FpUnary { dst: d, op: FpUnaryOp::Neg, src: t, double: true });
-                d
-            }
-            PpcFmaKind::Nmsub => {
-                // Compute `-((a * c) - b)` via `NMls` + `Neg` for exact `-0.0` / rounding parity.
-                let t = arena.alloc_vreg();
-                arena.push_op(IrOp::FpMla {
-                    dst: t,
-                    op: FpMlaOp::NMls,
-                    acc: b,
-                    lhs: a,
-                    rhs: c,
-                    double: true,
-                });
-                let d = arena.alloc_vreg();
-                arena.push_op(IrOp::FpUnary { dst: d, op: FpUnaryOp::Neg, src: t, double: true });
-                d
-            }
+        let fop = match (kind, single) {
+            (PpcFmaKind::Madd | PpcFmaKind::Nmadd, false) => FpMlaOp::Fma,
+            (PpcFmaKind::Msub | PpcFmaKind::Nmsub, false) => FpMlaOp::Fms,
+            (PpcFmaKind::Madd | PpcFmaKind::Nmadd, true) => FpMlaOp::FmaS,
+            (PpcFmaKind::Msub | PpcFmaKind::Nmsub, true) => FpMlaOp::FmsS,
+        };
+        let t = arena.alloc_vreg();
+        arena.push_op(IrOp::FpMla { dst: t, op: fop, acc: b, lhs: a, rhs: c, double: true });
+        if matches!(kind, PpcFmaKind::Nmadd | PpcFmaKind::Nmsub) {
+            let d = arena.alloc_vreg();
+            arena.push_op(IrOp::FpUnary { dst: d, op: FpUnaryOp::PpcNeg, src: t, double: true });
+            d
+        } else {
+            t
         }
     }
 
@@ -1974,6 +2001,7 @@ impl<'a> Lifter<'a> {
                     self.emit_write_gpr(arena, ra, new_ra);
                 }
                 self.emit_dup_ps0_if_pse(arena, pc, rd);
+                self.mark_fp_single(ps0(rd));
                 true
             }
             50 | 51 => {
@@ -1989,6 +2017,7 @@ impl<'a> Lifter<'a> {
                     page_group: NO_PAGE_GROUP,
                 });
                 self.emit_write_fp(arena, ps0(rd), d);
+                self.clear_fp_single(ps0(rd));
                 if op == 51 && ra != 0 {
                     let new_ra = self.emit_alu_imm(arena, AluOp::Add, ea, simm, FlagMask::NONE);
                     self.emit_write_gpr(arena, ra, new_ra);
@@ -2675,6 +2704,7 @@ impl<'a> Lifter<'a> {
                     self.emit_write_gpr(arena, ra, ea);
                 }
                 self.emit_dup_ps0_if_pse(arena, pc, rd);
+                self.mark_fp_single(ps0(rd));
                 return true;
             }
             599 | 631 => {
@@ -2692,6 +2722,7 @@ impl<'a> Lifter<'a> {
                     page_group: NO_PAGE_GROUP,
                 });
                 self.emit_write_fp(arena, ps0(rd), d);
+                self.clear_fp_single(ps0(rd));
                 if xo_10 == 631 && ra != 0 {
                     self.emit_write_gpr(arena, ra, ea);
                 }
@@ -3104,7 +3135,12 @@ impl<'a> Lifter<'a> {
         let res = match xo_5 {
             21 | 20 | 25 | 18 => {
                 let a = self.emit_read_fp(arena, ps0(fra));
-                let other = self.emit_read_fp(arena, ps0(if xo_5 == 25 { frc } else { frb }));
+                let other_raw = self.emit_read_fp(arena, ps0(if xo_5 == 25 { frc } else { frb }));
+                let other = if xo_5 == 25 {
+                    self.emit_force_25_bit(arena, other_raw, ps0(frc))
+                } else {
+                    other_raw
+                };
                 let fop = match xo_5 {
                     21 => FpBinOp::Add,
                     20 => FpBinOp::Sub,
@@ -3118,15 +3154,15 @@ impl<'a> Lifter<'a> {
             28..=31 => {
                 let a = self.emit_read_fp(arena, ps0(fra));
                 let b = self.emit_read_fp(arena, ps0(frb));
-                let c = self.emit_read_fp(arena, ps0(frc));
+                let c_raw = self.emit_read_fp(arena, ps0(frc));
+                let c = self.emit_force_25_bit(arena, c_raw, ps0(frc));
                 let kind = match xo_5 {
                     29 => PpcFmaKind::Madd,
                     28 => PpcFmaKind::Msub,
                     31 => PpcFmaKind::Nmadd,
                     _ => PpcFmaKind::Nmsub,
                 };
-                let t = self.emit_ppc_fma(arena, kind, a, c, b);
-                self.emit_round_f32(arena, t)
+                self.emit_ppc_fma(arena, kind, true, a, c, b)
             }
             24 => {
                 // fres[.]
@@ -3140,6 +3176,7 @@ impl<'a> Lifter<'a> {
                 self.last_cmp = None;
                 self.last_cr0_res = None;
                 self.emit_dup_ps0_if_pse(arena, pc, frd);
+                self.mark_fp_single(ps0(frd));
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3153,6 +3190,7 @@ impl<'a> Lifter<'a> {
         };
         self.emit_write_fp(arena, ps0(frd), res);
         self.emit_dup_ps0_if_pse(arena, pc, frd);
+        self.mark_fp_single(ps0(frd));
         if rc_bit {
             self.emit_update_cr1_from_fpscr(arena);
         }
@@ -3187,6 +3225,7 @@ impl<'a> Lifter<'a> {
                 let d = arena.alloc_vreg();
                 arena.push_op(IrOp::FpBin { dst: d, op: fop, lhs: a, rhs: other, double: true });
                 self.emit_write_fp(arena, ps0(frd), d);
+                self.clear_fp_single(ps0(frd));
                 true
             }
             28..=31 => {
@@ -3199,8 +3238,9 @@ impl<'a> Lifter<'a> {
                     31 => PpcFmaKind::Nmadd,
                     _ => PpcFmaKind::Nmsub,
                 };
-                let d = self.emit_ppc_fma(arena, kind, a, c, b);
+                let d = self.emit_ppc_fma(arena, kind, false, a, c, b);
                 self.emit_write_fp(arena, ps0(frd), d);
+                self.clear_fp_single(ps0(frd));
                 true
             }
             23 => {
@@ -3208,8 +3248,10 @@ impl<'a> Lifter<'a> {
                 let a = self.emit_read_fp(arena, ps0(fra));
                 let c = self.emit_read_fp(arena, ps0(frc));
                 let b = self.emit_read_fp(arena, ps0(frb));
+                let both_single = self.is_fp_single(ps0(frc)) && self.is_fp_single(ps0(frb));
                 let d = self.emit_fp_sel(arena, a, c, b);
                 self.emit_write_fp(arena, ps0(frd), d);
+                self.set_fp_single(ps0(frd), both_single);
                 true
             }
             26 => {
@@ -3223,6 +3265,7 @@ impl<'a> Lifter<'a> {
                 });
                 self.last_cmp = None;
                 self.last_cr0_res = None;
+                self.clear_fp_single(ps0(frd));
                 true
             }
             _ => false,
@@ -3246,8 +3289,10 @@ impl<'a> Lifter<'a> {
             }
             72 => {
                 // fmr[.]
+                let src_single = self.is_fp_single(ps0(frb));
                 let b = self.emit_read_fp(arena, ps0(frb));
                 self.emit_write_fp(arena, ps0(frd), b);
+                self.set_fp_single(ps0(frd), src_single);
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3255,10 +3300,12 @@ impl<'a> Lifter<'a> {
             }
             264 => {
                 // fabs[.]
+                let src_single = self.is_fp_single(ps0(frb));
                 let b = self.emit_read_fp(arena, ps0(frb));
                 let d = arena.alloc_vreg();
                 arena.push_op(IrOp::FpUnary { dst: d, op: FpUnaryOp::Abs, src: b, double: true });
                 self.emit_write_fp(arena, ps0(frd), d);
+                self.set_fp_single(ps0(frd), src_single);
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3266,10 +3313,12 @@ impl<'a> Lifter<'a> {
             }
             40 => {
                 // fneg[.]
+                let src_single = self.is_fp_single(ps0(frb));
                 let b = self.emit_read_fp(arena, ps0(frb));
                 let d = arena.alloc_vreg();
                 arena.push_op(IrOp::FpUnary { dst: d, op: FpUnaryOp::Neg, src: b, double: true });
                 self.emit_write_fp(arena, ps0(frd), d);
+                self.set_fp_single(ps0(frd), src_single);
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3277,22 +3326,26 @@ impl<'a> Lifter<'a> {
             }
             136 => {
                 // fnabs[.]
+                let src_single = self.is_fp_single(ps0(frb));
                 let b = self.emit_read_fp(arena, ps0(frb));
                 let t = arena.alloc_vreg();
                 arena.push_op(IrOp::FpUnary { dst: t, op: FpUnaryOp::Abs, src: b, double: true });
                 let d = arena.alloc_vreg();
                 arena.push_op(IrOp::FpUnary { dst: d, op: FpUnaryOp::Neg, src: t, double: true });
                 self.emit_write_fp(arena, ps0(frd), d);
+                self.set_fp_single(ps0(frd), src_single);
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
                 true
             }
             12 => {
-                // frsp[.]
+                // frsp[.] (duplicates ps0 -> ps1 when HID2.PSE is set, matching Gekko hardware)
                 let b = self.emit_read_fp(arena, ps0(frb));
                 let d = self.emit_round_f32(arena, b);
                 self.emit_write_fp(arena, ps0(frd), d);
+                self.emit_dup_ps0_if_pse(arena, pc, frd);
+                self.mark_fp_single(ps0(frd));
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3303,6 +3356,7 @@ impl<'a> Lifter<'a> {
                 let b = self.emit_read_fp(arena, ps0(frb));
                 let d = self.emit_fctiw(arena, b, xo_10 == 15);
                 self.emit_write_fp(arena, ps0(frd), d);
+                self.clear_fp_single(ps0(frd));
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3320,6 +3374,7 @@ impl<'a> Lifter<'a> {
                     double: true,
                 });
                 self.emit_write_fp(arena, ps0(frd), d);
+                self.clear_fp_single(ps0(frd));
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3474,6 +3529,8 @@ impl<'a> Lifter<'a> {
                 let d1 = self.emit_round_f32(arena, t1);
                 self.emit_write_fp(arena, ps0(frd), d0);
                 self.emit_write_fp(arena, ps1(frd), d1);
+                self.mark_fp_single(ps0(frd));
+                self.mark_fp_single(ps1(frd));
                 true
             }
             25 | 12 | 13 => {
@@ -3482,15 +3539,23 @@ impl<'a> Lifter<'a> {
                 let a1 = self.emit_read_fp(arena, ps1(fra));
                 let (c0, c1) = match xo_5 {
                     25 => (
-                        self.emit_read_fp(arena, ps0(frc)),
-                        self.emit_read_fp(arena, ps1(frc)),
+                        {
+                            let r0 = self.emit_read_fp(arena, ps0(frc));
+                            self.emit_force_25_bit(arena, r0, ps0(frc))
+                        },
+                        {
+                            let r1 = self.emit_read_fp(arena, ps1(frc));
+                            self.emit_force_25_bit(arena, r1, ps1(frc))
+                        },
                     ),
                     12 => {
-                        let c = self.emit_read_fp(arena, ps0(frc));
+                        let r0 = self.emit_read_fp(arena, ps0(frc));
+                        let c = self.emit_force_25_bit(arena, r0, ps0(frc));
                         (c, c)
                     }
                     _ => {
-                        let c = self.emit_read_fp(arena, ps1(frc));
+                        let r1 = self.emit_read_fp(arena, ps1(frc));
+                        let c = self.emit_force_25_bit(arena, r1, ps1(frc));
                         (c, c)
                     }
                 };
@@ -3514,6 +3579,8 @@ impl<'a> Lifter<'a> {
                 let d1 = self.emit_round_f32(arena, t1);
                 self.emit_write_fp(arena, ps0(frd), d0);
                 self.emit_write_fp(arena, ps1(frd), d1);
+                self.mark_fp_single(ps0(frd));
+                self.mark_fp_single(ps1(frd));
                 true
             }
             28..=31 | 14 | 15 => {
@@ -3524,16 +3591,24 @@ impl<'a> Lifter<'a> {
                 let b1 = self.emit_read_fp(arena, ps1(frb));
                 let (c0, c1) = match xo_5 {
                     14 => {
-                        let c = self.emit_read_fp(arena, ps0(frc));
+                        let r0 = self.emit_read_fp(arena, ps0(frc));
+                        let c = self.emit_force_25_bit(arena, r0, ps0(frc));
                         (c, c)
                     }
                     15 => {
-                        let c = self.emit_read_fp(arena, ps1(frc));
+                        let r1 = self.emit_read_fp(arena, ps1(frc));
+                        let c = self.emit_force_25_bit(arena, r1, ps1(frc));
                         (c, c)
                     }
                     _ => (
-                        self.emit_read_fp(arena, ps0(frc)),
-                        self.emit_read_fp(arena, ps1(frc)),
+                        {
+                            let r0 = self.emit_read_fp(arena, ps0(frc));
+                            self.emit_force_25_bit(arena, r0, ps0(frc))
+                        },
+                        {
+                            let r1 = self.emit_read_fp(arena, ps1(frc));
+                            self.emit_force_25_bit(arena, r1, ps1(frc))
+                        },
                     ),
                 };
                 let kind = match xo_5 {
@@ -3542,16 +3617,16 @@ impl<'a> Lifter<'a> {
                     31 => PpcFmaKind::Nmadd,
                     _ => PpcFmaKind::Madd,
                 };
-                let t0 = self.emit_ppc_fma(arena, kind, a0, c0, b0);
-                let t1 = self.emit_ppc_fma(arena, kind, a1, c1, b1);
-                let d0 = self.emit_round_f32(arena, t0);
-                let d1 = self.emit_round_f32(arena, t1);
+                let d0 = self.emit_ppc_fma(arena, kind, true, a0, c0, b0);
+                let d1 = self.emit_ppc_fma(arena, kind, true, a1, c1, b1);
                 self.emit_write_fp(arena, ps0(frd), d0);
                 self.emit_write_fp(arena, ps1(frd), d1);
+                self.mark_fp_single(ps0(frd));
+                self.mark_fp_single(ps1(frd));
                 true
             }
             10 => {
-                // ps_sum0: ps0 = round_f32(frA.0 + frB.1), ps1 = frC.1 (unrounded)
+                // ps_sum0: ps0 = round_f32(frA.0 + frB.1), ps1 = round_f32(frC.1)
                 let a0 = self.emit_read_fp(arena, ps0(fra));
                 let b1 = self.emit_read_fp(arena, ps1(frb));
                 let c1 = self.emit_read_fp(arena, ps1(frc));
@@ -3564,12 +3639,15 @@ impl<'a> Lifter<'a> {
                     double: true,
                 });
                 let d0 = self.emit_round_f32(arena, t0);
+                let d1 = self.emit_round_f32(arena, c1);
                 self.emit_write_fp(arena, ps0(frd), d0);
-                self.emit_write_fp(arena, ps1(frd), c1);
+                self.emit_write_fp(arena, ps1(frd), d1);
+                self.mark_fp_single(ps0(frd));
+                self.mark_fp_single(ps1(frd));
                 true
             }
             11 => {
-                // ps_sum1: ps0 = frC.0 (unrounded), ps1 = round_f32(frA.0 + frB.1)
+                // ps_sum1: ps0 = round_f32(frC.0), ps1 = round_f32(frA.0 + frB.1)
                 let a0 = self.emit_read_fp(arena, ps0(fra));
                 let b1 = self.emit_read_fp(arena, ps1(frb));
                 let c0 = self.emit_read_fp(arena, ps0(frc));
@@ -3581,13 +3659,18 @@ impl<'a> Lifter<'a> {
                     rhs: b1,
                     double: true,
                 });
+                let d0 = self.emit_round_f32(arena, c0);
                 let d1 = self.emit_round_f32(arena, t1);
-                self.emit_write_fp(arena, ps0(frd), c0);
+                self.emit_write_fp(arena, ps0(frd), d0);
                 self.emit_write_fp(arena, ps1(frd), d1);
+                self.mark_fp_single(ps0(frd));
+                self.mark_fp_single(ps1(frd));
                 true
             }
             23 => {
                 // ps_sel (no rounding)
+                let s0 = self.is_fp_single(ps0(frc)) && self.is_fp_single(ps0(frb));
+                let s1 = self.is_fp_single(ps1(frc)) && self.is_fp_single(ps1(frb));
                 let a0 = self.emit_read_fp(arena, ps0(fra));
                 let a1 = self.emit_read_fp(arena, ps1(fra));
                 let b0 = self.emit_read_fp(arena, ps0(frb));
@@ -3598,6 +3681,8 @@ impl<'a> Lifter<'a> {
                 let d1 = self.emit_fp_sel(arena, a1, c1, b1);
                 self.emit_write_fp(arena, ps0(frd), d0);
                 self.emit_write_fp(arena, ps1(frd), d1);
+                self.set_fp_single(ps0(frd), s0);
+                self.set_fp_single(ps1(frd), s1);
                 true
             }
             24 | 26 => {
@@ -3615,6 +3700,8 @@ impl<'a> Lifter<'a> {
                 });
                 self.last_cmp = None;
                 self.last_cr0_res = None;
+                self.mark_fp_single(ps0(frd));
+                self.mark_fp_single(ps1(frd));
                 true
             }
             _ => false,
@@ -3646,10 +3733,14 @@ impl<'a> Lifter<'a> {
             }
             72 => {
                 // ps_mr (no rounding)
+                let s0 = self.is_fp_single(ps0(frb));
+                let s1 = self.is_fp_single(ps1(frb));
                 let b0 = self.emit_read_fp(arena, ps0(frb));
                 let b1 = self.emit_read_fp(arena, ps1(frb));
                 self.emit_write_fp(arena, ps0(frd), b0);
                 self.emit_write_fp(arena, ps1(frd), b1);
+                self.set_fp_single(ps0(frd), s0);
+                self.set_fp_single(ps1(frd), s1);
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3657,6 +3748,8 @@ impl<'a> Lifter<'a> {
             }
             264 => {
                 // ps_abs (no rounding)
+                let s0 = self.is_fp_single(ps0(frb));
+                let s1 = self.is_fp_single(ps1(frb));
                 let b0 = self.emit_read_fp(arena, ps0(frb));
                 let b1 = self.emit_read_fp(arena, ps1(frb));
                 let d0 = arena.alloc_vreg();
@@ -3665,6 +3758,8 @@ impl<'a> Lifter<'a> {
                 arena.push_op(IrOp::FpUnary { dst: d1, op: FpUnaryOp::Abs, src: b1, double: true });
                 self.emit_write_fp(arena, ps0(frd), d0);
                 self.emit_write_fp(arena, ps1(frd), d1);
+                self.set_fp_single(ps0(frd), s0);
+                self.set_fp_single(ps1(frd), s1);
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3672,6 +3767,8 @@ impl<'a> Lifter<'a> {
             }
             136 => {
                 // ps_nabs (no rounding)
+                let s0 = self.is_fp_single(ps0(frb));
+                let s1 = self.is_fp_single(ps1(frb));
                 let b0 = self.emit_read_fp(arena, ps0(frb));
                 let b1 = self.emit_read_fp(arena, ps1(frb));
                 let t0 = arena.alloc_vreg();
@@ -3684,6 +3781,8 @@ impl<'a> Lifter<'a> {
                 arena.push_op(IrOp::FpUnary { dst: d1, op: FpUnaryOp::Neg, src: t1, double: true });
                 self.emit_write_fp(arena, ps0(frd), d0);
                 self.emit_write_fp(arena, ps1(frd), d1);
+                self.set_fp_single(ps0(frd), s0);
+                self.set_fp_single(ps1(frd), s1);
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3691,6 +3790,8 @@ impl<'a> Lifter<'a> {
             }
             40 => {
                 // ps_neg (no rounding)
+                let s0 = self.is_fp_single(ps0(frb));
+                let s1 = self.is_fp_single(ps1(frb));
                 let b0 = self.emit_read_fp(arena, ps0(frb));
                 let b1 = self.emit_read_fp(arena, ps1(frb));
                 let d0 = arena.alloc_vreg();
@@ -3699,6 +3800,8 @@ impl<'a> Lifter<'a> {
                 arena.push_op(IrOp::FpUnary { dst: d1, op: FpUnaryOp::Neg, src: b1, double: true });
                 self.emit_write_fp(arena, ps0(frd), d0);
                 self.emit_write_fp(arena, ps1(frd), d1);
+                self.set_fp_single(ps0(frd), s0);
+                self.set_fp_single(ps1(frd), s1);
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3708,10 +3811,14 @@ impl<'a> Lifter<'a> {
                 // ps_merge00 / ps_merge01 / ps_merge10 / ps_merge11 (no rounding)
                 let a_slot = if xo_10 == 528 || xo_10 == 560 { ps0(fra) } else { ps1(fra) };
                 let b_slot = if xo_10 == 528 || xo_10 == 592 { ps0(frb) } else { ps1(frb) };
+                let s0 = self.is_fp_single(a_slot);
+                let s1 = self.is_fp_single(b_slot);
                 let v0 = self.emit_read_fp(arena, a_slot);
                 let v1 = self.emit_read_fp(arena, b_slot);
                 self.emit_write_fp(arena, ps0(frd), v0);
                 self.emit_write_fp(arena, ps1(frd), v1);
+                self.set_fp_single(ps0(frd), s0);
+                self.set_fp_single(ps1(frd), s1);
                 if rc_bit {
                     self.emit_update_cr1_from_fpscr(arena);
                 }
@@ -3983,7 +4090,7 @@ mod tests {
         )));
         assert!(arena.ops.iter().any(|op| matches!(
             op,
-            IrOp::FpMla { op: FpMlaOp::NMls, .. }
+            IrOp::FpMla { op: FpMlaOp::Fms, .. }
         )));
     }
 
@@ -4086,7 +4193,16 @@ mod tests {
             .ops
             .iter()
             .any(|op| matches!(op, IrOp::BranchCond { cond: IrCond::Eq, .. })));
-        assert!(!arena.ops.iter().any(|op| matches!(op, IrOp::BranchZero { .. })));
+        // Only `frsp`'s `HID2.PSE` duplication guard emits a single `BranchZero`;
+        // `addic./bne`, `bdnz`, and `bdz` all lower directly to `BranchCond`.
+        assert_eq!(
+            arena
+                .ops
+                .iter()
+                .filter(|op| matches!(op, IrOp::BranchZero { .. }))
+                .count(),
+            1
+        );
         assert!(arena
             .ops
             .iter()

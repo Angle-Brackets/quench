@@ -33,7 +33,7 @@ pub mod lazy;
 pub use cache::{
     CacheHeader, CompiledImage, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED,
     CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET,
-    CACHE_MAGIC, FORMAT_VERSION,
+    CACHE_FLAG_X64_FMA3, CACHE_MAGIC, FORMAT_VERSION,
 };
 pub use exec_buf::ExecBuffer;
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
@@ -96,12 +96,30 @@ pub struct CompileOptions {
     pub verify_return_pc: bool,
     /// Emit per-function entry stale checks for direct AOT-to-AOT calls.
     pub emit_stale_checks: bool,
+    /// Emit hardware VEX FMA3 instructions for PPC32 fused multiply-add on `x86_64`
+    /// (falls back to the pure-Rust exact software FMA helper when `false`).
+    pub use_x64_fma3: bool,
+}
+
+fn default_use_x64_fma3(target: HostArch) -> bool {
+    if target != HostArch::X86_64 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
+        let target = HostArch::native().unwrap_or(HostArch::X86_64);
         Self {
-            target: HostArch::native().unwrap_or(HostArch::X86_64),
+            target,
             fold_text_literals: true,
             emit_vfp_vectors: true,
             threads: None,
@@ -109,6 +127,7 @@ impl Default for CompileOptions {
             emit_budget_checks: true,
             verify_return_pc: true,
             emit_stale_checks: true,
+            use_x64_fma3: default_use_x64_fma3(target),
         }
     }
 }
@@ -138,6 +157,16 @@ impl CompileOptions {
         flags
     }
 
+    /// Computes guest-specific `QUENCH01` header flags (adds [`CACHE_FLAG_X64_FMA3`]
+    /// only for PPC32 targeting `x86_64` with `use_x64_fma3 == true`).
+    pub(crate) fn cache_flags_for(&self, guest: GuestArch) -> u16 {
+        let mut flags = self.cache_flags();
+        if guest == GuestArch::Ppc32 && self.target == HostArch::X86_64 && self.use_x64_fma3 {
+            flags |= CACHE_FLAG_X64_FMA3;
+        }
+        flags
+    }
+
     /// Aggressive native-host configuration using a 4 GiB fastmem arena with
     /// budget checks, return-PC verification, entry stale checks, and VFP
     /// short-vector checks disabled.
@@ -147,8 +176,9 @@ impl CompileOptions {
     /// Direct AOT-to-AOT calls omit entry stale checks when `emit_stale_checks == false`
     /// (indirect lookups still honor staleness).
     pub fn turbo_fastmem(mask: Option<u32>) -> Self {
+        let target = HostArch::native().unwrap_or(HostArch::X86_64);
         Self {
-            target: HostArch::native().unwrap_or(HostArch::X86_64),
+            target,
             fold_text_literals: true,
             emit_vfp_vectors: false,
             threads: None,
@@ -156,6 +186,7 @@ impl CompileOptions {
             emit_budget_checks: false,
             verify_return_pc: false,
             emit_stale_checks: false,
+            use_x64_fma3: default_use_x64_fma3(target),
         }
     }
 }
@@ -472,7 +503,7 @@ impl LoadedModule {
             Vec::new(),
             OriginData::default(),
         )
-        .with_flags(options.cache_flags())
+        .with_flags(options.cache_flags_for(guest_arch))
         .with_fastmem_mask(fastmem_mask)
         .with_lazy_config(config)
     }
@@ -1253,6 +1284,7 @@ impl LoadedModule {
                 std::ptr::null()
             },
             ir_spill: [0; 8],
+            soft_fma_args: [0; 6],
         };
         ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
         ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;

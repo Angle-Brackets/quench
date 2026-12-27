@@ -25,8 +25,20 @@ pub const CACHE_FLAG_NO_BUDGET: u16 = 1 << 2;
 pub const CACHE_FLAG_NO_VERIFY_RET: u16 = 1 << 3;
 /// Cache flag indicating per-function AOT entry stale checks were omitted.
 pub const CACHE_FLAG_NO_STALE: u16 = 1 << 4;
+/// Cache flag indicating PPC32 `x86_64` code uses hardware FMA3 instructions.
+pub const CACHE_FLAG_X64_FMA3: u16 = 1 << 5;
 /// Bitmask of all recognized `QUENCH01` cache header flags.
-pub const CACHE_FLAG_KNOWN_MASK: u16 = 0x001F;
+pub const CACHE_FLAG_KNOWN_MASK: u16 = 0x003F;
+
+fn check_host_cpu_features(flags: u16) -> Result<(), String> {
+    if (flags & CACHE_FLAG_X64_FMA3) != 0 {
+        #[cfg(target_arch = "x86_64")]
+        if !std::arch::is_x86_feature_detected!("fma") {
+            return Err("Quench image requires x86_64 FMA3 CPU support".to_owned());
+        }
+    }
+    Ok(())
+}
 
 fn validate_cache_flags(flags: u16) -> Result<(), String> {
     if (flags & !CACHE_FLAG_KNOWN_MASK) != 0 {
@@ -347,6 +359,7 @@ impl CompiledImage {
                 self.host_arch, native
             ));
         }
+        check_host_cpu_features(self.flags)?;
         validate_image_tables(
             self.host_arch,
             self.enter_offset,
@@ -395,6 +408,7 @@ pub(crate) fn read_streaming_module<R: Read>(
             hdr.host_arch, native
         ));
     }
+    check_host_cpu_features(hdr.flags)?;
 
     let n_entries = hdr.entry_count as usize;
     let n_pieces = hdr.piece_count as usize;

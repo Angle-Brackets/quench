@@ -5,6 +5,7 @@ use crate::arch::ppc32::abi::{
     mem_read16_be, mem_read32_be, mem_read8, mem_write16_be, mem_write32_be, mem_write8,
     Ppc32Context, Ppc32ExecContext,
 };
+use crate::arch::ppc32::fp::{round_f64_to_f32_rn, soft_fma_f32_single, soft_fma_f64};
 use crate::runtime::cache::{CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED};
 
 macro_rules! aot_helper_fn {
@@ -61,6 +62,7 @@ const HELPER_PSQ_STORE: u32 = 1;
 const HELPER_FRES: u32 = 2;
 const HELPER_FRSQRTE: u32 = 3;
 const HELPER_DCBZ: u32 = 4;
+const HELPER_SOFT_FMA: u32 = 5;
 
 /// 32-entry Chebyshev piecewise-linear `(base, dec)` table for `2 / m - 1`
 /// on `m in [1.0, 2.0)` scaled by `2^20` (max relative error `< 1 / 8401`,
@@ -154,16 +156,19 @@ fn fres_estimate(x: f64) -> f64 {
         return f64::from_bits(sign);
     }
     if exp == 0 {
-        // Zero and subnormal f64 values overflow f32 reciprocal to +-Inf.
-        return f64::from_bits(sign | 0x7FF0_0000_0000_0000);
+        // Zero overflows f32 reciprocal to +-Inf; subnormals clamp to +-f32::MAX on 750CL.
+        if mant == 0 {
+            return f64::from_bits(sign | 0x7FF0_0000_0000_0000);
+        }
+        return f64::from_bits(sign | (f32::MAX as f64).to_bits());
     }
 
     let e = (exp as i32) - 1023;
-    if e > 151 {
+    if exp >= 1149 {
         return f64::from_bits(sign);
     }
-    if e < -129 {
-        return f64::from_bits(sign | 0x7FF0_0000_0000_0000);
+    if exp < 895 {
+        return f64::from_bits(sign | (f32::MAX as f64).to_bits());
     }
 
     let idx = ((mant >> 47) & 0x1F) as usize;
@@ -454,9 +459,19 @@ aot_helper_fn!(
 
             match st_type {
                 0 => {
-                    unsafe { mem.write32_be(ctx, ea, (ps0 as f32).to_bits()) };
+                    let rn = ctx.fpscr & 3;
+                    let ftz = (ctx.fpscr & 4) != 0;
+                    unsafe {
+                        mem.write32_be(ctx, ea, (round_f64_to_f32_rn(ps0, rn, ftz) as f32).to_bits())
+                    };
                     if !w {
-                        unsafe { mem.write32_be(ctx, ea.wrapping_add(4), (ps1 as f32).to_bits()) };
+                        unsafe {
+                            mem.write32_be(
+                                ctx,
+                                ea.wrapping_add(4),
+                                (round_f64_to_f32_rn(ps1, rn, ftz) as f32).to_bits(),
+                            )
+                        };
                     }
                 }
                 4 => {
@@ -537,6 +552,27 @@ aot_helper_fn!(
             for i in (0..32u32).step_by(4) {
                 unsafe { mem.write32_be(ctx, ea.wrapping_add(i), 0) };
             }
+        }
+        HELPER_SOFT_FMA => {
+            let ec_ref = unsafe { &mut *ec };
+            let a = f64::from_bits(ec_ref.soft_fma_args[0]);
+            let c = f64::from_bits(ec_ref.soft_fma_args[1]);
+            let b = f64::from_bits(ec_ref.soft_fma_args[2]);
+            let sub = (payload & 1) != 0;
+            let single = (payload & 2) != 0;
+            let rn = ec_ref.ctx.fpscr & 3;
+            let ftz = (ec_ref.ctx.fpscr & 4) != 0;
+            let b_s = if sub && !b.is_nan() {
+                f64::from_bits(b.to_bits() ^ (1u64 << 63))
+            } else {
+                b
+            };
+            let res = if single {
+                soft_fma_f32_single(a, c, b_s, rn, ftz)
+            } else {
+                soft_fma_f64(a, c, b_s, rn)
+            };
+            ec_ref.soft_fma_args[0] = res.to_bits();
         }
         _ => {}
     }

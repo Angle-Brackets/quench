@@ -1244,7 +1244,7 @@ pub(crate) fn compile_ppc32_ir_a64(
         host_arch: HostArch::AArch64,
         program_id,
         text_hash,
-        flags: options.cache_flags(),
+        flags: options.cache_flags_for(GuestArch::Ppc32),
         fastmem_mask: match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
             MemoryMode::PageTable => None,
@@ -7632,6 +7632,9 @@ impl IrA64Emitter<'_> {
                     .buf
                     .emit(a64::bic64_reg(17, 17, 25, Shift::Lsl, 0));
                 if self.abi.ppc_fpscr_mode {
+                    // Map PPC FPSCR.NI (bit 2) -> AArch64 FPCR.FZ (bit 24).
+                    self.sc.buf.emit(a64::tbz(16, 2, 2));
+                    self.sc.buf.emit(a64::orr64_bit(17, 17, 24));
                     // Translate PPC FPSCR.RN[1:0] (00=RN, 01=RZ, 10=+Inf, 11=-Inf)
                     // to AArch64 FPCR[23:22] (00=RN, 01=+Inf, 10=-Inf, 11=RZ):
                     // a1 = b0, a0 = b0 ^ b1.
@@ -8287,6 +8290,16 @@ impl IrA64Emitter<'_> {
                         FpUnaryOp::Neg => {
                             self.sc.buf.emit(a64::fneg_s(sd, ss));
                         }
+                        FpUnaryOp::PpcNeg => {
+                            self.save_hw_flags_to_w23();
+                            self.hw_nzcv_valid = false;
+                            if sd != ss {
+                                self.sc.buf.emit(a64::fmov_s(sd, ss));
+                            }
+                            self.sc.buf.emit(a64::fcmp_s(sd, sd));
+                            self.sc.buf.emit(a64::b_cond(cond::VS, 2));
+                            self.sc.buf.emit(a64::fneg_s(sd, sd));
+                        }
                         FpUnaryOp::Sqrt => {
                             self.sc.buf.emit(a64::fsqrt_s(sd, ss));
                         }
@@ -8306,6 +8319,17 @@ impl IrA64Emitter<'_> {
                     self.emit_save_s30_s31();
                     self.load_fp_d_into(30, src);
                     self.sc.buf.emit(a64::fsqrt_d(30, 30));
+                    self.store_fp_d_from(dst, 30);
+                    self.emit_restore_s30_s31();
+                } else if fop == FpUnaryOp::PpcNeg {
+                    self.restore_vmla_scratch();
+                    self.save_hw_flags_to_w23();
+                    self.hw_nzcv_valid = false;
+                    self.emit_save_s30_s31();
+                    self.load_fp_d_into(30, src);
+                    self.sc.buf.emit(a64::fcmp_d(30, 30));
+                    self.sc.buf.emit(a64::b_cond(cond::VS, 2));
+                    self.sc.buf.emit(a64::fneg_d(30, 30));
                     self.store_fp_d_from(dst, 30);
                     self.emit_restore_s30_s31();
                 } else {
@@ -8361,6 +8385,88 @@ impl IrA64Emitter<'_> {
                 true
             }
             IrOp::FpMla { dst, op: mop, acc, lhs, rhs, double } => {
+                if matches!(mop, FpMlaOp::Fma | FpMlaOp::Fms | FpMlaOp::FmaS | FpMlaOp::FmsS) {
+                    self.restore_vmla_scratch();
+                    self.emit_save_s30_s31();
+                    self.load_fp_d_into(30, lhs);
+                    self.load_fp_d_into(31, rhs);
+                    self.load_fp_d_into(29, acc);
+                    let is_single = matches!(mop, FpMlaOp::FmaS | FpMlaOp::FmsS);
+                    let is_sub = matches!(mop, FpMlaOp::Fms | FpMlaOp::FmsS);
+                    if !is_single {
+                        let ins = if is_sub {
+                            a64::fnmsub_d(30, 30, 31, 29)
+                        } else {
+                            a64::fmadd_d(30, 30, 31, 29)
+                        };
+                        self.sc.buf.emit(ins);
+                        self.store_fp_d_from(dst, 30);
+                    } else {
+                        self.save_hw_flags_to_w23();
+                        self.hw_nzcv_valid = false;
+                        let ins = if is_sub {
+                            a64::fnmsub_d(28, 30, 31, 29)
+                        } else {
+                            a64::fmadd_d(28, 30, 31, 29)
+                        };
+                        self.sc.buf.emit(ins);
+                        self.sc.buf.emit(a64::fmov_x_from_d(16, 28));
+                        self.sc
+                            .buf
+                            .emit(a64::and32_imm(16, 16, 0x1FFF_FFFF).unwrap());
+                        self.sc
+                            .buf
+                            .emit(a64::eor32_imm(16, 16, 0x1000_0000).unwrap());
+                        let j_skip_tie = self.sc.buf.emit(a64::nop());
+                        // Tie check only applies in RN=0 (round-to-nearest-even).
+                        self.sc
+                            .buf
+                            .emit(a64::ldr64_uoff(16, 19, self.abi.ctx_fpscr));
+                        self.sc.buf.emit(a64::ldr32_uoff(16, 16, 0));
+                        self.sc.buf.emit(a64::and32_imm(16, 16, 3).unwrap());
+                        let j_not_rn = self.sc.buf.emit(a64::nop());
+                        // Exact Ole Møller 2Sum EFT on (a=d30, c=d31, b=d29, s=d28).
+                        self.sc.buf.emit(if is_sub {
+                            a64::fneg_d(26, 29)
+                        } else {
+                            a64::fmov_d(26, 29)
+                        });
+                        self.sc.buf.emit(a64::fsub_d(27, 26, 28)); // a_prime = b_s - s
+                        self.sc.buf.emit(a64::fadd_d(25, 28, 27)); // b_prime = s + a_prime
+                        self.sc.buf.emit(a64::fmadd_d(27, 30, 31, 27)); // delta_a = fma(a, c, a_prime)
+                        self.sc.buf.emit(a64::fsub_d(26, 26, 25)); // delta_b = b_s - b_prime
+                        self.sc.buf.emit(a64::fadd_d(26, 27, 26)); // err = delta_a + delta_b
+                        self.sc.buf.emit(a64::fcmp_d_zero(26));
+                        let j_nan = self.sc.buf.emit(a64::nop());
+                        let j_eq = self.sc.buf.emit(a64::nop());
+                        self.sc.buf.emit(a64::fmov_x_from_d(16, 28));
+                        self.sc.buf.emit(a64::fmov_x_from_d(17, 26));
+                        self.sc.buf.emit(a64::eor64_reg(17, 17, 16, Shift::Lsl, 0));
+                        self.sc.buf.emit(a64::tbz(17, 63, 3));
+                        self.sc.buf.emit(a64::sub64_imm(16, 16, 1, false));
+                        self.sc.buf.emit(a64::b_rel(2));
+                        self.sc.buf.emit(a64::add64_imm(16, 16, 1, false));
+                        self.sc.buf.emit(a64::fmov_d_from_x(28, 16));
+                        let p_skip = self.sc.buf.pos();
+                        self.sc
+                            .buf
+                            .patch(j_skip_tie, a64::cbnz32(16, p_skip as i32 - j_skip_tie as i32));
+                        self.sc
+                            .buf
+                            .patch(j_not_rn, a64::cbnz32(16, p_skip as i32 - j_not_rn as i32));
+                        self.sc
+                            .buf
+                            .patch(j_nan, a64::b_cond(cond::VS, p_skip as i32 - j_nan as i32));
+                        self.sc
+                            .buf
+                            .patch(j_eq, a64::b_cond(cond::EQ, p_skip as i32 - j_eq as i32));
+                        self.sc.buf.emit(a64::fcvt_s_from_d(28, 28));
+                        self.sc.buf.emit(a64::fcvt_d_from_s(28, 28));
+                        self.store_fp_d_from(dst, 28);
+                    }
+                    self.emit_restore_s30_s31();
+                    return true;
+                }
                 // ARM VFPv2 multiply-accumulate rounds the product FIRST (non-fused!).
                 if !double {
                     if let (VLoc::GuestFpS(s_acc), VLoc::GuestFpS(s_lhs), VLoc::GuestFpS(s_rhs), VLoc::GuestFpS(sd)) =
@@ -8376,7 +8482,7 @@ impl IrA64Emitter<'_> {
                                     FpMlaOp::Mla => self.sc.buf.emit(a64::fadd_s(sd, s_acc, tmp)),
                                     FpMlaOp::Mls => self.sc.buf.emit(a64::fsub_s(sd, s_acc, tmp)),
                                     FpMlaOp::NMls => self.sc.buf.emit(a64::fsub_s(sd, tmp, s_acc)),
-                                    FpMlaOp::NMla => unreachable!(),
+                                    _ => unreachable!(),
                                 };
                             }
                         } else {
@@ -8402,7 +8508,7 @@ impl IrA64Emitter<'_> {
                                     FpMlaOp::Mla => self.sc.buf.emit(a64::fadd_s(sd, s_acc, tmp)),
                                     FpMlaOp::Mls => self.sc.buf.emit(a64::fsub_s(sd, s_acc, tmp)),
                                     FpMlaOp::NMls => self.sc.buf.emit(a64::fsub_s(sd, tmp, s_acc)),
-                                    FpMlaOp::NMla => unreachable!(),
+                                    _ => unreachable!(),
                                 };
                             }
                             self.sc.buf.emit(a64::fmov_s_from_w(tmp, 16));
@@ -8428,7 +8534,7 @@ impl IrA64Emitter<'_> {
                                 FpMlaOp::Mla => self.sc.buf.emit(a64::fadd_s(30, 29, 30)),
                                 FpMlaOp::Mls => self.sc.buf.emit(a64::fsub_s(30, 29, 30)),
                                 FpMlaOp::NMls => self.sc.buf.emit(a64::fsub_s(30, 30, 29)),
-                                FpMlaOp::NMla => unreachable!(),
+                                _ => unreachable!(),
                             };
                         }
                         self.sc.buf.emit(a64::fmov_w_from_s(16, 30));
@@ -8458,7 +8564,7 @@ impl IrA64Emitter<'_> {
                             FpMlaOp::Mla => self.sc.buf.emit(a64::fadd_d(30, 31, 30)),
                             FpMlaOp::Mls => self.sc.buf.emit(a64::fsub_d(30, 31, 30)),
                             FpMlaOp::NMls => self.sc.buf.emit(a64::fsub_d(30, 30, 31)),
-                            FpMlaOp::NMla => unreachable!(),
+                            _ => unreachable!(),
                         };
                     }
                     self.store_fp_d_from(dst, 30);
@@ -8577,6 +8683,14 @@ impl IrA64Emitter<'_> {
                         self.load_fp_d_into(30, src);
                         self.sc.buf.emit(a64::fcvt_s_from_d(30, 30));
                         self.sc.buf.emit(a64::fcvt_d_from_s(30, 30));
+                        self.store_fp_d_from(dst, 30);
+                        self.emit_restore_s30_s31();
+                    }
+                    FpCvtKind::Force25Bit => {
+                        self.emit_save_s30_s31();
+                        self.load_fp_d_into(30, src);
+                        self.sc.buf.emit(a64::urshr_d_imm(30, 30, 28));
+                        self.sc.buf.emit(a64::shl_d_imm(30, 30, 28));
                         self.store_fp_d_from(dst, 30);
                         self.emit_restore_s30_s31();
                     }

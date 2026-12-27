@@ -501,6 +501,15 @@ pub const fn eor32_imm(rd: u8, rn: u8, val: u32) -> Option<u32> {
 pub const fn ands32_imm(rd: u8, rn: u8, val: u32) -> Option<u32> {
     logical32_imm(0b11, rd, rn, val)
 }
+/// `orr xd, xn, #(1 << bit)` for a single bit `0..=63`.
+#[inline(always)]
+pub const fn orr64_bit(rd: u8, rn: u8, bit: u8) -> u32 {
+    debug_assert!(bit < 64);
+    0xB240_0000
+        | ((((64 - bit) & 63) as u32) << 16)
+        | ((rn as u32 & 31) << 5)
+        | (rd as u32 & 31)
+}
 
 // ---------------------------------------------------------------------------
 // Variable shifts, bitfields, bit ops, conditional select
@@ -1180,6 +1189,55 @@ pub const fn fnmul_d(dd: u8, dn: u8, dm: u8) -> u32 {
     fp_2src(1, 0b1000, dd, dn, dm)
 }
 
+/// `fmadd sd, sn, sm, sa` (`sd = fma(sn, sm, sa)`)
+#[inline(always)]
+pub const fn fmadd_s(sd: u8, sn: u8, sm: u8, sa: u8) -> u32 {
+    0x1F00_0000
+        | ((sm as u32 & 31) << 16)
+        | ((sa as u32 & 31) << 10)
+        | ((sn as u32 & 31) << 5)
+        | (sd as u32 & 31)
+}
+/// `fnmsub sd, sn, sm, sa` (`sd = fma(sn, sm, -sa)`)
+#[inline(always)]
+pub const fn fnmsub_s(sd: u8, sn: u8, sm: u8, sa: u8) -> u32 {
+    0x1F20_8000
+        | ((sm as u32 & 31) << 16)
+        | ((sa as u32 & 31) << 10)
+        | ((sn as u32 & 31) << 5)
+        | (sd as u32 & 31)
+}
+/// `fmadd dd, dn, dm, da` (`dd = fma(dn, dm, da)`)
+#[inline(always)]
+pub const fn fmadd_d(dd: u8, dn: u8, dm: u8, da: u8) -> u32 {
+    0x1F40_0000
+        | ((dm as u32 & 31) << 16)
+        | ((da as u32 & 31) << 10)
+        | ((dn as u32 & 31) << 5)
+        | (dd as u32 & 31)
+}
+/// `fnmsub dd, dn, dm, da` (`dd = fma(dn, dm, -da)`)
+#[inline(always)]
+pub const fn fnmsub_d(dd: u8, dn: u8, dm: u8, da: u8) -> u32 {
+    0x1F60_8000
+        | ((dm as u32 & 31) << 16)
+        | ((da as u32 & 31) << 10)
+        | ((dn as u32 & 31) << 5)
+        | (dd as u32 & 31)
+}
+/// Scalar ASIMD `urshr dd, dn, #shift` (`1 <= shift <= 64`).
+#[inline(always)]
+pub const fn urshr_d_imm(dd: u8, dn: u8, shift: u8) -> u32 {
+    debug_assert!(shift >= 1 && shift <= 64);
+    0x7F00_2400 | (((128 - shift) as u32) << 16) | ((dn as u32 & 31) << 5) | (dd as u32 & 31)
+}
+/// Scalar ASIMD `shl dd, dn, #shift` (`0 <= shift <= 63`).
+#[inline(always)]
+pub const fn shl_d_imm(dd: u8, dn: u8, shift: u8) -> u32 {
+    debug_assert!(shift <= 63);
+    0x5F00_5400 | (((64 + shift) as u32) << 16) | ((dn as u32 & 31) << 5) | (dd as u32 & 31)
+}
+
 #[inline(always)]
 pub const fn fcmp_s(sn: u8, sm: u8) -> u32 {
     0x1E20_2000 | ((sm as u32 & 31) << 16) | ((sn as u32 & 31) << 5)
@@ -1358,6 +1416,7 @@ mod tests {
             (and32_imm(25, 16, 0xFFF).unwrap(), "and\tw25, w16, #0xfff"),
             (and32_imm(16, 16, 0x0101_0101).unwrap(), "and\tw16, w16, #0x1010101"),
             (and32_imm(23, 23, 0x3000_0000).unwrap(), "and\tw23, w23, #0x30000000"),
+            (orr64_bit(17, 17, 24), "orr\tx17, x17, #0x1000000"),
             (lslv32(0, 1, 2), "lsl\tw0, w1, w2"),
             (lsrv32(0, 1, 2), "lsr\tw0, w1, w2"),
             (asrv32(0, 1, 2), "asr\tw0, w1, w2"),
@@ -1426,6 +1485,12 @@ mod tests {
             (fcmp_s(0, 1), "fcmp\ts0, s1"),
             (fcmp_s_zero(0), "fcmp\ts0, #0.0"),
             (fadd_d(30, 30, 31), "fadd\td30, d30, d31"),
+            (fmadd_s(2, 3, 4, 5), "fmadd\ts2, s3, s4, s5"),
+            (fnmsub_s(2, 3, 4, 5), "fnmsub\ts2, s3, s4, s5"),
+            (fmadd_d(30, 30, 31, 29), "fmadd\td30, d30, d31, d29"),
+            (fnmsub_d(30, 30, 31, 29), "fnmsub\td30, d30, d31, d29"),
+            (urshr_d_imm(30, 30, 28), "urshr\td30, d30, #28"),
+            (shl_d_imm(30, 30, 28), "shl\td30, d30, #28"),
             (fcmp_d(30, 31), "fcmp\td30, d31"),
             (fcmp_d_zero(30), "fcmp\td30, #0.0"),
             (fcvt_d_from_s(30, 5), "fcvt\td30, s5"),

@@ -552,13 +552,16 @@ fn unicorn_diff_scalar_fp() {
         b_rn.emit(op_d(54, 11, 3, 24)); // stfd f11, 24(r3)
         b_rn.emit(op_a(59, 12, 1, 2, 0, 21, false)); // fadds
         b_rn.emit(op_a(59, 13, 1, 2, 0, 20, false)); // fsubs
-        b_rn.emit(op_a(59, 14, 1, 0, 2, 25, false)); // fmuls
+        // Round frC copies to f32 so Gekko Force25Bit matches generic Unicorn PPC32.
+        b_rn.emit(op_x(63, 8, 0, 2, 12, false)); // frsp f8, f2
+        b_rn.emit(op_x(63, 9, 0, 3, 12, false)); // frsp f9, f3
+        b_rn.emit(op_a(59, 14, 1, 0, 8, 25, false)); // fmuls
         b_rn.emit(op_a(59, 15, 1, 2, 0, 18, false)); // fdivs
-        b_rn.emit(op_a(59, 16, 1, 2, 3, 29, false)); // fmadds
-        b_rn.emit(op_a(59, 17, 1, 2, 3, 28, false)); // fmsubs
+        b_rn.emit(op_a(59, 16, 1, 2, 9, 29, false)); // fmadds
+        b_rn.emit(op_a(59, 17, 1, 2, 9, 28, false)); // fmsubs
         if rn <= 1 {
-            b_rn.emit(op_a(59, 18, 1, 2, 3, 31, false)); // fnmadds
-            b_rn.emit(op_a(59, 19, 1, 2, 3, 30, false)); // fnmsubs
+            b_rn.emit(op_a(59, 18, 1, 2, 9, 31, false)); // fnmadds
+            b_rn.emit(op_a(59, 19, 1, 2, 9, 30, false)); // fnmsubs
         }
         b_rn.emit(op_a(63, 20, 1, 2, 0, 21, false)); // fadd
         b_rn.emit(op_a(63, 21, 1, 2, 0, 20, false)); // fsub
@@ -583,7 +586,6 @@ fn unicorn_diff_scalar_fp() {
         b_rn.emit(op_x(31, 11, 3, 4, 983, false)); // stfiwx f11, r3, r4
         b_rn.emit(blr());
         let prog_rn = b_rn.into_program(vec![(CODE_BASE, SeedSource::Entry)]);
-        let fma_mask = if rn <= 1 { 0x0F00_0000 } else { 0x0300_0000 }; // f24..f27 or f24..f25 only
         for (idx, &(f1, f2, f3)) in fp_cases.iter().enumerate() {
             let mut init = InitState {
                 fpscr: rn,
@@ -600,8 +602,7 @@ fn unicorn_diff_scalar_fp() {
                 &ram_fp,
                 CheckConfig {
                     allow_nan_payload_diff: true,
-                    allow_fma_1ulp: true,
-                    fma_1ulp_fpr_mask: fma_mask,
+                    allow_fma_1ulp: false,
                     fpscr_mask: 0x0000_F003, // FPCC + RN
                     ..Default::default()
                 },
@@ -787,39 +788,72 @@ fn unicorn_fuzz_ppc32() {
                     op_x(31, rd, base_r, 0, xo, false)
                 }
                 77..=89 => {
-                    // Scalar FP ops (strictly IEEE-754 non-FMA ops for 0-ULP bit-exact checks).
-                    // Scalar FMAs are omitted here because Quench intentionally uses non-fused
-                    // baseline SSE2 `mulsd`+`addsd`/`subsd` (matching Dolphin's baseline SSE2 JIT
-                    // and keeping `x86_64`/`aarch64` cross-host deterministic), whereas
-                    // Unicorn/QEMU uses fused SoftFloat `muladd` which can diverge by >1 ULP under
-                    // catastrophic `f64` cancellation (and negates pre-rounding on `fnmadd`/`fnmsub`
-                    // under `RN=2/3`). All scalar & paired-single FMAs are directly tested in
-                    // `unicorn_diff_scalar_fp`, `gekko_fuzz_paired_singles_and_psq`, and
-                    // `tests/ppc32.rs`.
+                    // Scalar FP ops including ALL fused FMAs (`allow_fma_1ulp: false` — strict 0-ULP!).
+                    // Round `frC` with `frsp` before `op 59` multiplies/FMAs so Gekko's `Force25Bit`
+                    // quirk agrees with generic Unicorn PPC32. Skip `fnmadd[s]`/`fnmsub[s]` under
+                    // directed rounding (`RN=2/3`) due to Unicorn 2.1.5 / QEMU 5.0 SoftFloat's
+                    // pre-rounding negation bug (verified exact in `tests/ppc32.rs`).
                     let frd = rng.range(32);
                     let fra = rng.range(32);
                     let frb = rng.range(32);
                     let frc = rng.range(32);
-                    match rng.range(12) {
+                    match rng.range(18) {
                         0 => op_a(59, frd, fra, frb, 0, 21, false), // fadds
                         1 => op_a(59, frd, fra, frb, 0, 20, false), // fsubs
-                        2 => op_a(59, frd, fra, 0, frc, 25, false), // fmuls
+                        2 => {
+                            b.emit(op_x(63, frc, 0, frc, 12, false));
+                            op_a(59, frd, fra, 0, frc, 25, false) // fmuls
+                        }
                         3 => op_a(59, frd, fra, frb, 0, 18, false), // fdivs
-                        4 => op_a(63, frd, fra, frb, 0, 21, false), // fadd
-                        5 => op_a(63, frd, fra, frb, 0, 20, false), // fsub
-                        6 => op_a(63, frd, fra, 0, frc, 25, false), // fmul
-                        7 => op_a(63, frd, fra, frb, 0, 18, false), // fdiv
-                        8 => op_a(63, frd, fra, frb, frc, 23, false), // fsel
-                        9 => op_x(
-                            63,
-                            frd,
-                            0,
-                            frb,
-                            [72u32, 264, 40, 136, 12][rng.range_usize(5)],
-                            false,
-                        ), // fmr/fabs/fneg/fnabs/frsp
-                        10 => fcmpu(rng.range(8), fra, frb),
-                        _ => fcmpo(rng.range(8), fra, frb),
+                        4 => {
+                            b.emit(op_x(63, frc, 0, frc, 12, false));
+                            op_a(59, frd, fra, frb, frc, 29, false) // fmadds
+                        }
+                        5 => {
+                            b.emit(op_x(63, frc, 0, frc, 12, false));
+                            op_a(59, frd, fra, frb, frc, 28, false) // fmsubs
+                        }
+                        6 => {
+                            b.emit(op_x(63, frc, 0, frc, 12, false));
+                            let xo = if init.fpscr >= 2 { 29 } else { 31 };
+                            op_a(59, frd, fra, frb, frc, xo, false) // fnmadds / fmadds
+                        }
+                        7 => {
+                            b.emit(op_x(63, frc, 0, frc, 12, false));
+                            let xo = if init.fpscr >= 2 { 28 } else { 30 };
+                            op_a(59, frd, fra, frb, frc, xo, false) // fnmsubs / fmsubs
+                        }
+                        8 => op_a(63, frd, fra, frb, 0, 21, false), // fadd
+                        9 => op_a(63, frd, fra, frb, 0, 20, false), // fsub
+                        10 => op_a(63, frd, fra, 0, frc, 25, false), // fmul
+                        11 => op_a(63, frd, fra, frb, 0, 18, false), // fdiv
+                        12 => op_a(63, frd, fra, frb, frc, 29, false), // fmadd
+                        13 => op_a(63, frd, fra, frb, frc, 28, false), // fmsub
+                        14 => {
+                            let xo = if init.fpscr >= 2 { 29 } else { 31 };
+                            op_a(63, frd, fra, frb, frc, xo, false) // fnmadd / fmadd
+                        }
+                        15 => {
+                            let xo = if init.fpscr >= 2 { 28 } else { 30 };
+                            op_a(63, frd, fra, frb, frc, xo, false) // fnmsub / fmsub
+                        }
+                        16 => op_a(63, frd, fra, frb, frc, 23, false), // fsel
+                        _ => {
+                            if rng.bool() {
+                                op_x(
+                                    63,
+                                    frd,
+                                    0,
+                                    frb,
+                                    [72u32, 264, 40, 136, 12][rng.range_usize(5)],
+                                    false,
+                                )
+                            } else if rng.bool() {
+                                fcmpu(rng.range(8), fra, frb)
+                            } else {
+                                fcmpo(rng.range(8), fra, frb)
+                            }
+                        }
                     }
                 }
                 90..=92 => {
@@ -891,6 +925,7 @@ fn gekko_fuzz_paired_singles_and_psq() {
         let mut b = PpcBuilder::new(CODE_BASE);
         let mut init = InitState {
             hid2: HID2_PSE | HID2_LSQE,
+            fpscr: rng.range(4),
             ..InitState::default()
         };
         let ram = RamInit::seeded(&mut rng);

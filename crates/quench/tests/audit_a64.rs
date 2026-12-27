@@ -523,6 +523,12 @@ fn audit_ppc32_a64_structure_and_objdump() {
     emit(d_form(48, 1, 3, 0)); // lfs f1, 0(r3)
     emit(d_form(50, 2, 3, 8)); // lfd f2, 8(r3)
     emit(a_form(63, 3, 1, 2, 1, 29, false)); // fmadd f3, f1, f1, f2
+    emit(a_form(63, 4, 1, 2, 3, 28, false)); // fmsub
+    emit(a_form(63, 5, 1, 2, 3, 31, false)); // fnmadd
+    emit(a_form(63, 6, 1, 2, 3, 30, false)); // fnmsub
+    emit(a_form(59, 7, 1, 2, 3, 29, false)); // fmadds
+    emit(a_form(59, 8, 1, 0, 2, 25, false)); // fmuls
+    emit(x_form(63, 9, 0, 2, 12, false)); // frsp
     emit(a_form(63, 4, 3, 1, 2, 23, false)); // fsel f4, f3, f2, f1
     emit(x_form(63, 5, 0, 4, 14, false)); // fctiw f5, f4
     emit((63 << 26) | (3 << 23) | (1 << 16) | (2 << 11)); // fcmpu cr3, f1, f2
@@ -530,6 +536,9 @@ fn audit_ppc32_a64_structure_and_objdump() {
     emit(a_form(63, 7, 0, 2, 0, 26, false)); // frsqrte f7, f2
     emit(a_form(4, 10, 1, 2, 0, 21, false)); // ps_add f10, f1, f2
     emit(a_form(4, 11, 1, 2, 3, 14, false)); // ps_madds0 f11, f1, f2, f3
+    emit(a_form(4, 12, 1, 0, 2, 25, false)); // ps_mul
+    emit(a_form(4, 13, 1, 2, 3, 29, false)); // ps_madd
+    emit(a_form(4, 14, 1, 2, 3, 31, false)); // ps_nmadd
     emit(x_form(4, 12, 1, 2, 560, false)); // ps_merge01 f12, f1, f2
     emit(a_form(4, 13, 1, 2, 3, 10, false)); // ps_sum0 f13, f1, f2, f3
     emit(a_form(4, 14, 1, 2, 3, 23, false)); // ps_sel f14, f1, f2, f3

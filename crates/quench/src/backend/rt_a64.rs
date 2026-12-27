@@ -449,6 +449,9 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
     buf.emit(a64::ldr64_uoff(16, 19, abi.ctx_fpscr));
     buf.emit(a64::ldr32_uoff(16, 16, 0));
     if abi.ppc_fpscr_mode {
+        // Map PPC FPSCR.NI (bit 2) -> AArch64 FPCR.FZ (bit 24).
+        buf.emit(a64::tbz(16, 2, 2));
+        buf.emit(a64::orr64_bit(17, 17, 24));
         // Translate PPC FPSCR.RN[1:0] (00=RN, 01=RZ, 10=+Inf, 11=-Inf)
         // to AArch64 FPCR[23:22] (00=RN, 01=+Inf, 10=-Inf, 11=RZ).
         buf.emit(a64::and32_imm(16, 16, 3).unwrap());

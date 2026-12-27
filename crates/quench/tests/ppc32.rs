@@ -15,11 +15,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use quench::arch::ppc32::abi::{HID2_LSQE, HID2_PSE, XER_CA, XER_OV, XER_SO};
+use quench::arch::ppc32::fp::{
+    force_25_bit, ppc_neg_f64, round_f64_to_f32_rn, soft_fma_f32_single, soft_fma_f64,
+};
 use quench::binary::{Program, SeedSource, Segment};
 use quench::{
-    call_original_ppc32, compile_ppc32_program, CodeReader, CompileOptions, CompiledImage,
-    GuestArch, HostArch, LazyConfig, LoadedModule, MemoryMode, Ppc32Code, Ppc32Context,
-    Ppc32ExecContext, Ppc32Host, EXIT_BUDGET, EXIT_NONE, EXIT_SVC, EXIT_UNWIND,
+    call_original_ppc32, compile_ppc32_program, compile_program, CodeReader, CompileOptions,
+    CompiledImage, GuestArch, HostArch, LazyConfig, LoadedModule, MemoryMode, Ppc32Code,
+    Ppc32Context, Ppc32ExecContext, Ppc32Host, CACHE_FLAG_X64_FMA3, EXIT_BUDGET, EXIT_NONE,
+    EXIT_SVC, EXIT_UNWIND,
 };
 #[cfg(target_pointer_width = "64")]
 use quench::FastmemArena;
@@ -213,19 +217,19 @@ impl PpcBuilder {
 // Portable Host FP Rounding Mode Guard (for exact IEEE FPSCR.RN in oracle)
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(all(unix, target_arch = "aarch64"))]
 unsafe extern "C" {
     fn fegetround() -> i32;
     fn fesetround(round: i32) -> i32;
 }
 
-#[cfg(all(unix, target_arch = "x86_64"))]
-const fn ppc_rn_to_fe(rn: u32) -> i32 {
+#[cfg(target_arch = "x86_64")]
+const fn ppc_rn_to_mxcsr_rc(rn: u32) -> u32 {
     match rn & 3 {
-        0 => 0x0000, // FE_TONEAREST
-        1 => 0x0C00, // FE_TOWARDZERO
-        2 => 0x0800, // FE_UPWARD
-        _ => 0x0400, // FE_DOWNWARD
+        0 => 0x0000, // RN
+        1 => 0x6000, // RZ
+        2 => 0x4000, // +Inf
+        _ => 0x2000, // -Inf
     }
 }
 
@@ -239,17 +243,41 @@ const fn ppc_rn_to_fe(rn: u32) -> i32 {
     }
 }
 
-struct RoundGuard(i32);
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn get_mxcsr() -> u32 {
+    let mut val = 0u32;
+    unsafe {
+        core::arch::asm!("stmxcsr [{}]", in(reg) &mut val, options(nostack, preserves_flags));
+    }
+    val
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn set_mxcsr(val: u32) {
+    unsafe {
+        core::arch::asm!("ldmxcsr [{}]", in(reg) &val, options(nostack, preserves_flags, readonly));
+    }
+}
+
+struct RoundGuard(u32);
 
 impl RoundGuard {
     fn new(ppc_rn: u32) -> Self {
-        #[cfg(unix)]
+        #[cfg(target_arch = "x86_64")]
+        {
+            let old = get_mxcsr();
+            set_mxcsr((old & !0x6000) | ppc_rn_to_mxcsr_rc(ppc_rn));
+            Self(old)
+        }
+        #[cfg(all(unix, target_arch = "aarch64"))]
         unsafe {
             let old = fegetround();
             let _ = fesetround(ppc_rn_to_fe(ppc_rn));
-            Self(old)
+            Self(old as u32)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(target_arch = "x86_64", all(unix, target_arch = "aarch64"))))]
         {
             let _ = ppc_rn;
             Self(0)
@@ -259,9 +287,13 @@ impl RoundGuard {
 
 impl Drop for RoundGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(target_arch = "x86_64")]
+        {
+            set_mxcsr(self.0);
+        }
+        #[cfg(all(unix, target_arch = "aarch64"))]
         unsafe {
-            let _ = fesetround(self.0);
+            let _ = fesetround(self.0 as i32);
         }
     }
 }
@@ -793,9 +825,6 @@ impl PpcRefInterp {
     fn set_f1(&mut self, fr: usize, v: f64) {
         self.fpr[fr][1] = v.to_bits();
     }
-    fn round_f32_rn(rn: u32, v: f64) -> f64 {
-        fp_bin_rn(rn, || (v as f32) as f64)
-    }
     fn fctiw_val(&self, x: f64, toward_zero: bool) -> u64 {
         let i = if x.is_nan() {
             i32::MIN
@@ -819,7 +848,12 @@ impl PpcRefInterp {
                 }
             }
         };
-        0xFFF8_0000_0000_0000 | (i as u32 as u64)
+        let upper = if i == 0 && x.is_sign_negative() {
+            0xFFF8_0001_0000_0000
+        } else {
+            0xFFF8_0000_0000_0000
+        };
+        upper | (i as u32 as u64)
     }
     fn eval_bc(&mut self, bo: u32, bi: u32) -> bool {
         let ctr_ok = if (bo & 4) == 0 {
@@ -1482,7 +1516,8 @@ impl PpcRefInterp {
 
     #[allow(clippy::too_many_arguments)]
     fn step_fp(&mut self, dbl: bool, frd: usize, fra: usize, frb: usize, frc: usize, xo5: u32, rc: bool, rn: u32) {
-        let round = |v: f64| if dbl { v } else { fp_bin_rn(rn, || (v as f32) as f64) };
+        let ftz = (self.fpscr & 4) != 0;
+        let round = |v: f64| if dbl { v } else { round_f64_to_f32_rn(v, rn, ftz) };
         match xo5 {
             18 => {
                 let r = round(fp_bin_rn(rn, || self.f0(fra) / self.f0(frb)));
@@ -1503,43 +1538,31 @@ impl PpcRefInterp {
                 if rc { self.update_cr1_from_fpscr(); }
             }
             25 => {
-                let r = round(fp_bin_rn(rn, || self.f0(fra) * self.f0(frc)));
+                let c = if dbl { self.f0(frc) } else { force_25_bit(self.f0(frc)) };
+                let r = round(fp_bin_rn(rn, || self.f0(fra) * c));
                 self.set_f0(frd, r);
                 if !dbl && (self.hid2 & HID2_PSE) != 0 { self.set_f1(frd, r); }
                 if rc { self.update_cr1_from_fpscr(); }
             }
-            28 => {
+            28..=31 => {
                 let a = self.f0(fra);
                 let b = self.f0(frb);
-                let c = self.f0(frc);
-                let r = round(fp_bin_rn(rn, || a * c - b));
-                self.set_f0(frd, r);
-                if !dbl && (self.hid2 & HID2_PSE) != 0 { self.set_f1(frd, r); }
-                if rc { self.update_cr1_from_fpscr(); }
-            }
-            29 => {
-                let a = self.f0(fra);
-                let b = self.f0(frb);
-                let c = self.f0(frc);
-                let r = round(fp_bin_rn(rn, || a * c + b));
-                self.set_f0(frd, r);
-                if !dbl && (self.hid2 & HID2_PSE) != 0 { self.set_f1(frd, r); }
-                if rc { self.update_cr1_from_fpscr(); }
-            }
-            30 => {
-                let a = self.f0(fra);
-                let b = self.f0(frb);
-                let c = self.f0(frc);
-                let r = round(fp_bin_rn(rn, || -(a * c - b)));
-                self.set_f0(frd, r);
-                if !dbl && (self.hid2 & HID2_PSE) != 0 { self.set_f1(frd, r); }
-                if rc { self.update_cr1_from_fpscr(); }
-            }
-            31 => {
-                let a = self.f0(fra);
-                let b = self.f0(frb);
-                let c = self.f0(frc);
-                let r = round(fp_bin_rn(rn, || -(a * c + b)));
+                let c = if dbl { self.f0(frc) } else { force_25_bit(self.f0(frc)) };
+                let sub = xo5 == 28 || xo5 == 30;
+                let neg = xo5 == 30 || xo5 == 31;
+                let b_s = if sub && !b.is_nan() {
+                    f64::from_bits(b.to_bits() ^ (1u64 << 63))
+                } else {
+                    b
+                };
+                let mut r = if dbl {
+                    soft_fma_f64(a, c, b_s, rn)
+                } else {
+                    soft_fma_f32_single(a, c, b_s, rn, ftz)
+                };
+                if neg {
+                    r = ppc_neg_f64(r);
+                }
                 self.set_f0(frd, r);
                 if !dbl && (self.hid2 & HID2_PSE) != 0 { self.set_f1(frd, r); }
                 if rc { self.update_cr1_from_fpscr(); }
@@ -1555,8 +1578,9 @@ impl PpcRefInterp {
                 match xo10 {
                     0 | 32 => self.fcmp_set((frd >> 2) & 7, self.f0(fra), self.f0(frb)),
                     12 => {
-                        let r = fp_bin_rn(rn, || (self.f0(frb) as f32) as f64);
+                        let r = round_f64_to_f32_rn(self.f0(frb), rn, ftz);
                         self.set_f0(frd, r);
+                        if (self.hid2 & HID2_PSE) != 0 { self.set_f1(frd, r); }
                         if rc { self.update_cr1_from_fpscr(); }
                     }
                     14 => {
@@ -1659,56 +1683,64 @@ impl PpcRefInterp {
             _ => {}
         }
         let rn = self.fpscr & 3;
+        let ftz = (self.fpscr & 4) != 0;
         let a0 = self.f0(fra);
         let a1 = self.f1(fra);
         let b0 = self.f0(frb);
         let b1 = self.f1(frb);
         let c0 = self.f0(frc);
         let c1 = self.f1(frc);
+        let neg_b = |b: f64| {
+            if b.is_nan() { b } else { f64::from_bits(b.to_bits() ^ (1u64 << 63)) }
+        };
         match xo5 {
             10 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 + b1));
-                self.set_f1(frd, Self::round_f32_rn(rn, c1));
+                self.set_f0(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a0 + b1), rn, ftz));
+                self.set_f1(frd, round_f64_to_f32_rn(c1, rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             11 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, c0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a0 + b1));
+                self.set_f0(frd, round_f64_to_f32_rn(c0, rn, ftz));
+                self.set_f1(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a0 + b1), rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             12 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 * c0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 * c0));
+                let c0r = force_25_bit(c0);
+                self.set_f0(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a0 * c0r), rn, ftz));
+                self.set_f1(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a1 * c0r), rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             13 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 * c1));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 * c1));
+                let c1r = force_25_bit(c1);
+                self.set_f0(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a0 * c1r), rn, ftz));
+                self.set_f1(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a1 * c1r), rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             14 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 * c0 + b0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 * c0 + b1));
+                let c0r = force_25_bit(c0);
+                self.set_f0(frd, soft_fma_f32_single(a0, c0r, b0, rn, ftz));
+                self.set_f1(frd, soft_fma_f32_single(a1, c0r, b1, rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             15 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 * c1 + b0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 * c1 + b1));
+                let c1r = force_25_bit(c1);
+                self.set_f0(frd, soft_fma_f32_single(a0, c1r, b0, rn, ftz));
+                self.set_f1(frd, soft_fma_f32_single(a1, c1r, b1, rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             18 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 / b0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 / b1));
+                self.set_f0(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a0 / b0), rn, ftz));
+                self.set_f1(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a1 / b1), rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             20 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 - b0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 - b1));
+                self.set_f0(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a0 - b0), rn, ftz));
+                self.set_f1(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a1 - b1), rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             21 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 + b0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 + b1));
+                self.set_f0(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a0 + b0), rn, ftz));
+                self.set_f1(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a1 + b1), rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             23 => {
@@ -1719,28 +1751,38 @@ impl PpcRefInterp {
                 if rc { self.update_cr1_from_fpscr(); }
             }
             25 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 * c0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 * c1));
+                let c0r = force_25_bit(c0);
+                let c1r = force_25_bit(c1);
+                self.set_f0(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a0 * c0r), rn, ftz));
+                self.set_f1(frd, round_f64_to_f32_rn(fp_bin_rn(rn, || a1 * c1r), rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             28 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 * c0 - b0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 * c1 - b1));
+                let c0r = force_25_bit(c0);
+                let c1r = force_25_bit(c1);
+                self.set_f0(frd, soft_fma_f32_single(a0, c0r, neg_b(b0), rn, ftz));
+                self.set_f1(frd, soft_fma_f32_single(a1, c1r, neg_b(b1), rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             29 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, a0 * c0 + b0));
-                self.set_f1(frd, Self::round_f32_rn(rn, a1 * c1 + b1));
+                let c0r = force_25_bit(c0);
+                let c1r = force_25_bit(c1);
+                self.set_f0(frd, soft_fma_f32_single(a0, c0r, b0, rn, ftz));
+                self.set_f1(frd, soft_fma_f32_single(a1, c1r, b1, rn, ftz));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             30 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, -(a0 * c0 - b0)));
-                self.set_f1(frd, Self::round_f32_rn(rn, -(a1 * c1 - b1)));
+                let c0r = force_25_bit(c0);
+                let c1r = force_25_bit(c1);
+                self.set_f0(frd, ppc_neg_f64(soft_fma_f32_single(a0, c0r, neg_b(b0), rn, ftz)));
+                self.set_f1(frd, ppc_neg_f64(soft_fma_f32_single(a1, c1r, neg_b(b1), rn, ftz)));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             31 => {
-                self.set_f0(frd, Self::round_f32_rn(rn, -(a0 * c0 + b0)));
-                self.set_f1(frd, Self::round_f32_rn(rn, -(a1 * c1 + b1)));
+                let c0r = force_25_bit(c0);
+                let c1r = force_25_bit(c1);
+                self.set_f0(frd, ppc_neg_f64(soft_fma_f32_single(a0, c0r, b0, rn, ftz)));
+                self.set_f1(frd, ppc_neg_f64(soft_fma_f32_single(a1, c1r, b1, rn, ftz)));
                 if rc { self.update_cr1_from_fpscr(); }
             }
             _ => match xo10 {
@@ -2768,7 +2810,8 @@ fn runtime_cache_roundtrip_quench01_ppc32() {
     assert_eq!(hdr.host_arch, opts.target);
     assert_eq!(hdr.program_id, 0xCAFE_1234);
     assert_eq!(hdr.text_hash, seg.hash());
-    assert_eq!(hdr.flags, opts.cache_flags());
+    assert_eq!(hdr.flags, image.flags);
+    assert_eq!(hdr.flags & !CACHE_FLAG_X64_FMA3, opts.cache_flags());
 
     let loaded = LoadedModule::read_exec(Cursor::new(&buf)).expect("read_exec");
     assert_eq!(loaded.guest_arch(), GuestArch::Ppc32);
@@ -3078,4 +3121,206 @@ fn reg_rlwinm_mb_eq_sh_not_srwi() {
             true,
         );
     }
+}
+
+#[test]
+fn gekko_fma_single_rounding_mario_strikers_and_soft_fma() {
+    let mut b = PpcBuilder::new(BASE);
+    let entry = b.addr();
+    b.emit(a_form(59, 4, 1, 2, 3, 29, false)); // fmadds f4, f1, f3, f2
+    b.emit(a_form(59, 5, 1, 2, 3, 28, false)); // fmsubs f5, f1, f3, f2
+    b.emit(a_form(59, 6, 1, 2, 3, 31, false)); // fnmadds f6, f1, f3, f2
+    b.emit(a_form(59, 7, 1, 2, 3, 30, false)); // fnmsubs f7, f1, f3, f2
+    b.emit(a_form(4, 8, 1, 2, 3, 29, false)); // ps_madd f8, f1, f3, f2
+    b.emit(a_form(4, 9, 1, 2, 3, 28, false)); // ps_msub f9, f1, f3, f2
+    b.emit(a_form(4, 10, 1, 2, 3, 31, false)); // ps_nmadd f10, f1, f3, f2
+    b.emit(a_form(4, 11, 1, 2, 3, 30, false)); // ps_nmsub f11, f1, f3, f2
+    b.emit(a_form(4, 12, 1, 2, 3, 14, false)); // ps_madds0 f12, f1, f3, f2
+    b.emit(a_form(4, 13, 1, 2, 3, 15, false)); // ps_madds1 f13, f1, f3, f2
+    b.emit(a_form(63, 14, 1, 2, 3, 29, false)); // fmadd f14, f1, f3, f2
+    b.emit(a_form(63, 15, 1, 2, 3, 28, false)); // fmsub f15, f1, f3, f2
+    b.emit(a_form(63, 16, 1, 2, 3, 31, false)); // fnmadd f16, f1, f3, f2
+    b.emit(a_form(63, 17, 1, 2, 3, 30, false)); // fnmsub f17, f1, f3, f2
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(seg.clone(), vec![(entry, SeedSource::Entry)]);
+    let ram = RamInit::default();
+    let host = HostArch::native().unwrap();
+
+    let hw_opts = CompileOptions { target: host, threads: Some(1), ..CompileOptions::default() };
+    let sw_opts = CompileOptions {
+        target: host,
+        threads: Some(1),
+        use_x64_fma3: false,
+        ..CompileOptions::default()
+    };
+    let hw_mod = compile_ppc32_program(1, seg.hash(), &prog, &[], hw_opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+    let sw_mod = compile_ppc32_program(1, seg.hash(), &prog, &[], sw_opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    let ms_a = f32::from_bits(0x4248_0000) as f64;
+    let ms_c = f32::from_bits(0xbc88_cc38) as f64;
+    let ms_b = f32::from_bits(0x1b1c_72a0) as f64;
+    let half_ulp = f64::from_bits(0x3E70_0000_0000_0000);
+    let tiny = f64::from_bits(0x3C00_0000_0000_0000);
+    let odd = (1.0f32 + f32::EPSILON) as f64;
+
+    let cases: &[(f64, f64, f64, u32)] = &[
+        (ms_a, ms_c, ms_b, 0),
+        (1.0, half_ulp + tiny, 1.0, 0),
+        (odd, 1.0, half_ulp - tiny, 0),
+        (-odd, 1.0, -(half_ulp - tiny), 0),
+        (-1.0, 1.0, -(half_ulp + tiny), 0),
+        (-123.456789, -1.5, -123.456789, 2),
+        (-123.456789, -1.5, -123.456789, 3),
+        (f64::NAN, 2.0, 3.0, 0),
+    ];
+
+    for (idx, &(a, c, bv, rn)) in cases.iter().enumerate() {
+        let mut init = InitState {
+            hid2: HID2_PSE | HID2_LSQE,
+            fpscr: rn,
+            ..InitState::default()
+        };
+        init.fpr[1] = [a.to_bits(), (-a).to_bits()];
+        init.fpr[3] = [c.to_bits(), c.to_bits()];
+        init.fpr[2] = [bv.to_bits(), (-bv).to_bits()];
+        let hw = run_quench(&hw_mod, entry, &init, &ram, MemoryMode::PageTable, false);
+        let sw = run_quench(&sw_mod, entry, &init, &ram, MemoryMode::PageTable, false);
+        let rf = ref_run(&seg, entry, &init, &ram);
+        if idx == 0 {
+            assert_eq!((f64::from_bits(hw.fpr[4][0]) as f32).to_bits(), 0xbf55_bf17);
+            assert_eq!((f64::from_bits(sw.fpr[4][0]) as f32).to_bits(), 0xbf55_bf17);
+        }
+        for r in 4..=17 {
+            for lane in 0..2 {
+                let (h, s, rv) = (hw.fpr[r][lane], sw.fpr[r][lane], rf.fpr[r][lane]);
+                if f64::from_bits(rv).is_nan() {
+                    assert!(f64::from_bits(h).is_nan() && f64::from_bits(s).is_nan(), "case {idx} f{r}.{lane} expected NaN");
+                } else {
+                    assert_eq!(h, rv, "case {idx} hw f{r}.{lane}: got {h:#018x} ref {rv:#018x}");
+                    assert_eq!(s, rv, "case {idx} sw f{r}.{lane}: got {s:#018x} ref {rv:#018x}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gekko_single_precision_quirks_force25bit_frsp_ps_sum_ni_and_estimates() {
+    let mut b = PpcBuilder::new(BASE);
+    let entry = b.addr();
+    // Force25Bit on full-f64 frC (f2 = 1.0/3.0, f3 = 1.0/7.0)
+    b.emit(a_form(59, 4, 1, 0, 2, 25, false)); // fmuls f4, f1, f2
+    b.emit(a_form(59, 5, 1, 3, 2, 29, false)); // fmadds f5, f1, f2, f3
+    b.emit(a_form(4, 6, 1, 0, 2, 25, false)); // ps_mul f6, f1, f2
+    b.emit(a_form(4, 7, 1, 3, 2, 29, false)); // ps_madd f7, f1, f2, f3
+    // frsp duplicates ps0 -> ps1 when HID2.PSE=1
+    b.emit(x_form(63, 8, 0, 2, 12, false)); // frsp f8, f2
+    // ps_sum0 / ps_sum1 round pass-through frC
+    b.emit(a_form(4, 9, 1, 3, 2, 10, false)); // ps_sum0 f9, f1, f3, f2
+    b.emit(a_form(4, 10, 1, 3, 2, 11, false)); // ps_sum1 f10, f1, f3, f2
+    // NaN non-negation on fnmadds / ps_nmadd
+    b.emit(a_form(59, 11, 20, 1, 2, 31, false)); // fnmadds f11, f20(NaN), f2, f1
+    b.emit(a_form(4, 12, 20, 1, 2, 31, false)); // ps_nmadd f12, f20(NaN), f2, f1
+    b.emit(blr());
+
+    let mut b_est = PpcBuilder::new(BASE);
+    let est_entry = b_est.addr();
+    // fres small input clamp & ps_rsqrte single precision
+    b_est.emit(a_form(59, 13, 0, 21, 0, 24, false)); // fres f13, f21(tiny)
+    b_est.emit(a_form(4, 14, 0, 22, 0, 26, false)); // ps_rsqrte f14, f22
+    b_est.emit(a_form(63, 15, 0, 22, 0, 26, false)); // frsqrte f15, f22
+    // fctiw(-0.0) / fctiw(-0.25) -> upper word 0xFFF8_0001
+    b_est.emit(x_form(63, 16, 0, 23, 14, false)); // fctiw f16, f23(-0.0)
+    b_est.emit(x_form(63, 17, 0, 24, 14, false)); // fctiw f17, f24(-0.25)
+    // FPSCR.NI = 1 FTZ on single-precision subnormal output
+    b_est.emit(mtfsb(29, true, false)); // set NI (bit 2 -> 31-2 = 29)
+    b_est.emit(a_form(59, 18, 25, 0, 26, 25, false)); // fmuls f18, f25, f26 -> subnormal f32 -> +-0.0
+    b_est.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let est_seg = Segment::new(BASE, b_est.bytes);
+    let ram = RamInit::default();
+    let mut init = InitState {
+        hid2: HID2_PSE | HID2_LSQE,
+        ..InitState::default()
+    };
+    init.fpr[1] = [1.5f64.to_bits(), (-2.25f64).to_bits()];
+    init.fpr[2] = [(1.0f64 / 3.0).to_bits(), (1.0f64 / 7.0).to_bits()];
+    init.fpr[3] = [(1.0f64 / 7.0).to_bits(), (1.0f64 / 3.0).to_bits()];
+    init.fpr[20] = [0x7FF8_0000_0000_1234, 0x7FF8_0000_0000_5678];
+    init.fpr[21] = [0x37E0_0000_0000_0000, 0]; // exp < 895
+    init.fpr[22] = [1e-100f64.to_bits(), 5.0f64.to_bits()];
+    init.fpr[23] = [(-0.0f64).to_bits(), 0];
+    init.fpr[24] = [(-0.25f64).to_bits(), 0];
+    init.fpr[25] = [(-f32::MIN_POSITIVE as f64).to_bits(), 0];
+    init.fpr[26] = [0.5f64.to_bits(), 0];
+
+    let prog = Program::new(seg.clone(), vec![(entry, SeedSource::Entry)]);
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+    let q = run_quench(&loaded, entry, &init, &ram, MemoryMode::PageTable, false);
+    let rf = ref_run(&seg, entry, &init, &ram);
+
+    let est_prog = Program::new(est_seg.clone(), vec![(est_entry, SeedSource::Entry)]);
+    let est_loaded = compile_ppc32_program(1, est_seg.hash(), &est_prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+    let q_est = run_quench(&est_loaded, est_entry, &init, &ram, MemoryMode::PageTable, false);
+
+    for r in [4usize, 5, 6, 7, 8, 9, 10] {
+        assert_eq!(q.fpr[r], rf.fpr[r], "f{r} mismatch: got={:x?} ref={:x?}", q.fpr[r], rf.fpr[r]);
+    }
+    // frsp duplicated ps0 -> ps1
+    assert_eq!(q.fpr[8][0], q.fpr[8][1]);
+    // NaN sign bit stayed 0 (not negated) on fnmadds & ps_nmadd
+    assert_eq!(q.fpr[11][0] >> 63, 0);
+    assert_eq!(q.fpr[12][0] >> 63, 0);
+    assert_eq!(q.fpr[12][1] >> 63, 0);
+    // fres small input clamps to +f32::MAX (not +Inf)
+    assert_eq!(q_est.fpr[13][0], (f32::MAX as f64).to_bits());
+    // ps_rsqrte is f32-rounded (overflows to +Inf for 1e-100); scalar frsqrte keeps f64 range.
+    assert_eq!(q_est.fpr[14][0], f64::INFINITY.to_bits());
+    assert!(f64::from_bits(q_est.fpr[15][0]).is_finite());
+    // fctiw negative zeros set upper word 0xFFF8_0001
+    assert_eq!(q_est.fpr[16][0], 0xFFF8_0001_0000_0000);
+    assert_eq!(q_est.fpr[17][0], 0xFFF8_0001_0000_0000);
+    // FPSCR.NI = 1 flushed subnormal single output to -0.0
+    assert_eq!(q_est.fpr[18][0], (-0.0f64).to_bits());
+}
+
+#[test]
+fn quench01_x64_fma3_flag_roundtrip() {
+    let host = HostArch::native().unwrap();
+    let arm_seg = Segment::new(0x0010_0000, [0xE12F_FF1Eu32.to_le_bytes()].concat());
+    let arm_prog = Program::new(arm_seg.clone(), vec![(0x0010_0000, SeedSource::Entry)]);
+    let opts_fma = CompileOptions { target: host, threads: Some(1), use_x64_fma3: true, ..CompileOptions::default() };
+    let arm_img = compile_program(1, arm_seg.hash(), &arm_prog, &[], opts_fma, |_, _| {});
+    assert_eq!(arm_img.flags & CACHE_FLAG_X64_FMA3, 0, "ARM32 must never set CACHE_FLAG_X64_FMA3");
+
+    let mut b = PpcBuilder::new(BASE);
+    let entry = b.addr();
+    b.emit(a_form(63, 3, 1, 2, 3, 29, false));
+    b.emit(blr());
+    let ppc_seg = Segment::new(BASE, b.bytes);
+    let ppc_prog = Program::new(ppc_seg.clone(), vec![(entry, SeedSource::Entry)]);
+    let ppc_img = compile_ppc32_program(1, ppc_seg.hash(), &ppc_prog, &[], opts_fma, |_, _| {});
+    #[cfg(target_arch = "x86_64")]
+    assert_ne!(ppc_img.flags & CACHE_FLAG_X64_FMA3, 0);
+    let mut buf = Vec::new();
+    ppc_img.write_to(&mut buf).unwrap();
+    let hdr = CompiledImage::read_header(Cursor::new(&buf)).unwrap();
+    assert_eq!(hdr.flags, ppc_img.flags);
+    let _loaded = LoadedModule::read_exec(Cursor::new(&buf)).unwrap();
 }

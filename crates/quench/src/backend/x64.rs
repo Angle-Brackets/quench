@@ -978,6 +978,80 @@ impl X64Buf {
     pub fn cvtsd2si_r64(&mut self, dst: u8, xmm: u8) {
         self.emit_rr(Some(0xF2), true, 0x0F, Some(0x2D), dst, xmm, false);
     }
+
+    // VEX 3-byte FMA3 scalar instructions (requires host CPU FMA3 support)
+    #[inline]
+    fn emit_vex_fma_rr(&mut self, double: bool, op: u8, dst: u8, src1: u8, rm: u8) {
+        debug_assert!(dst < 16 && src1 < 16 && rm < 16);
+        let r = (!(dst >> 3)) & 1;
+        let b = (!(rm >> 3)) & 1;
+        let w = double as u8;
+        let vvvv = (!src1) & 0xF;
+        self.emit_u8(0xC4);
+        self.emit_u8((r << 7) | 0x40 | (b << 5) | 0x02);
+        self.emit_u8((w << 7) | (vvvv << 3) | 0x01);
+        self.emit_u8(op);
+        self.emit_u8(Self::modrm(3, dst, rm));
+    }
+
+    #[inline]
+    fn emit_vex_fma_mem(&mut self, double: bool, op: u8, dst: u8, src1: u8, base: u8, disp: i32) {
+        debug_assert!(dst < 16 && src1 < 16 && base < 16);
+        let r = (!(dst >> 3)) & 1;
+        let b = (!(base >> 3)) & 1;
+        let w = double as u8;
+        let vvvv = (!src1) & 0xF;
+        self.emit_u8(0xC4);
+        self.emit_u8((r << 7) | 0x40 | (b << 5) | 0x02);
+        self.emit_u8((w << 7) | (vvvv << 3) | 0x01);
+        self.emit_u8(op);
+        let (mod_bits, disp_len) = Self::disp_encoding(base, disp);
+        self.emit_u8(Self::modrm(mod_bits, dst, base));
+        if (base & 7) == 4 {
+            self.emit_u8(0x24);
+        }
+        self.emit_disp(disp_len, disp);
+    }
+
+    /// `dst = fma(src1, rm, dst)` (binary64).
+    pub fn vfmadd231sd(&mut self, dst: u8, src1: u8, rm: u8) {
+        self.emit_vex_fma_rr(true, 0xB9, dst, src1, rm);
+    }
+
+    /// `dst = fma(src1, rm, -dst)` (binary64).
+    pub fn vfmsub231sd(&mut self, dst: u8, src1: u8, rm: u8) {
+        self.emit_vex_fma_rr(true, 0xBB, dst, src1, rm);
+    }
+
+    /// `dst = fma(src1, [base + disp], dst)` (binary64).
+    pub fn vfmadd231sd_mem(&mut self, dst: u8, src1: u8, base: u8, disp: i32) {
+        self.emit_vex_fma_mem(true, 0xB9, dst, src1, base, disp);
+    }
+
+    /// `dst = fma(src1, [base + disp], -dst)` (binary64).
+    pub fn vfmsub231sd_mem(&mut self, dst: u8, src1: u8, base: u8, disp: i32) {
+        self.emit_vex_fma_mem(true, 0xBB, dst, src1, base, disp);
+    }
+
+    /// `dst = fma(src1, rm, dst)` (binary32).
+    pub fn vfmadd231ss(&mut self, dst: u8, src1: u8, rm: u8) {
+        self.emit_vex_fma_rr(false, 0xB9, dst, src1, rm);
+    }
+
+    /// `dst = fma(src1, rm, -dst)` (binary32).
+    pub fn vfmsub231ss(&mut self, dst: u8, src1: u8, rm: u8) {
+        self.emit_vex_fma_rr(false, 0xBB, dst, src1, rm);
+    }
+
+    /// `dst = fma(dst, src1, rm)` (binary64).
+    pub fn vfmadd213sd(&mut self, dst: u8, src1: u8, rm: u8) {
+        self.emit_vex_fma_rr(true, 0xA9, dst, src1, rm);
+    }
+
+    /// `dst = fma(dst, src1, -rm)` (binary64).
+    pub fn vfmsub213sd(&mut self, dst: u8, src1: u8, rm: u8) {
+        self.emit_vex_fma_rr(true, 0xAB, dst, src1, rm);
+    }
 }
 
 #[cfg(test)]
@@ -1148,6 +1222,17 @@ mod tests {
         c.emit("movabs r15,0x1122334455667788", |b| b.mov_r64_imm64(R15, 0x1122_3344_5566_7788));
 
         c.emit("movsx  eax,al", |b| b.movsx_r32_r8(RAX, RAX));
+
+        // VEX 3-byte FMA3 scalar forms (low/high XMM & special base regs)
+        c.emit("vfmadd231sd xmm2,xmm0,xmm1", |b| b.vfmadd231sd(XMM2, XMM0, XMM1));
+        c.emit("vfmsub231sd xmm15,xmm14,xmm13", |b| b.vfmsub231sd(XMM15, XMM14, XMM13));
+        c.emit("vfmadd231sd xmm3,xmm9,QWORD PTR [rbp+0x0]", |b| b.vfmadd231sd_mem(XMM3, XMM9, RBP, 0));
+        c.emit("vfmsub231sd xmm12,xmm4,QWORD PTR [r12+0x8]", |b| b.vfmsub231sd_mem(XMM12, XMM4, R12, 8));
+        c.emit("vfmadd231sd xmm1,xmm2,QWORD PTR [r13+0x10]", |b| b.vfmadd231sd_mem(XMM1, XMM2, R13, 16));
+        c.emit("vfmadd231ss xmm2,xmm0,xmm1", |b| b.vfmadd231ss(XMM2, XMM0, XMM1));
+        c.emit("vfmsub231ss xmm15,xmm14,xmm13", |b| b.vfmsub231ss(XMM15, XMM14, XMM13));
+        c.emit("vfmadd213sd xmm2,xmm0,xmm1", |b| b.vfmadd213sd(XMM2, XMM0, XMM1));
+        c.emit("vfmsub213sd xmm8,xmm7,xmm15", |b| b.vfmsub213sd(XMM8, XMM7, XMM15));
         c.emit("movsx  eax,spl", |b| b.movsx_r32_r8(RAX, RSP));
         c.emit("movsx  eax,bpl", |b| b.movsx_r32_r8(RAX, RBP));
         c.emit("movsx  eax,sil", |b| b.movsx_r32_r8(RAX, RSI));

@@ -324,6 +324,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         verify_return_pc,
         emit_stale_checks,
         threads,
+        ..CompileOptions::default()
     };
 
     let t0 = Instant::now();

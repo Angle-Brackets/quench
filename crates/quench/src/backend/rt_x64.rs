@@ -381,9 +381,15 @@ pub(crate) fn emit_sync_mxcsr_from_eax_for(buf: &mut X64Buf, abi: ContextOffsets
     buf.ldr_r32_mem(RCX, RBX, abi.scratch_fp as i32);
     buf.alu_r32_imm32(AluOp::And, RCX, !0xE040u32 as i32);
     if abi.ppc_fpscr_mode {
+        // Map PPC FPSCR.NI (bit 2) -> x86 MXCSR.FTZ (bit 15 = 0x8000), leaving DAZ off
+        // so input denormals stay active per Gekko spec.
+        buf.mov_r32_r32(RDX, RAX);
+        buf.alu_r32_imm32(AluOp::And, RDX, 4);
+        buf.shift_r32_imm(ShiftOp::Shl, RDX, 13);
+        buf.alu_r32_r32(AluOp::Or, RCX, RDX);
         // Translate PPC FPSCR.RN[1:0] (00=RN, 01=RZ, 10=+Inf, 11=-Inf)
         // to x86 MXCSR RC[14:13]     (00=RN, 01=-Inf, 10=+Inf, 11=RZ):
-        // a0 = b0, a1 = b0 ^ b1. Leave FTZ/DAZ off for IEEE parity.
+        // a0 = b0, a1 = b0 ^ b1.
         buf.mov_r32_r32(RDX, RAX);
         buf.alu_r32_imm32(AluOp::And, RDX, 1);
         buf.mov_r32_r32(R10, RAX);

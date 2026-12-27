@@ -364,6 +364,8 @@ pub enum FpUnaryOp {
     Abs,
     Neg,
     Sqrt,
+    /// PowerPC negation: flips sign bit on finite/Inf/zero values, leaves NaN bits unchanged.
+    PpcNeg,
 }
 
 /// Fused/non-fused floating-point multiply-accumulate kind.
@@ -374,6 +376,14 @@ pub enum FpMlaOp {
     Mls,
     NMla,
     NMls,
+    /// IEEE-754 single-rounding `f64` fused multiply-add: `fma(lhs, rhs, acc)`.
+    Fma,
+    /// IEEE-754 single-rounding `f64` fused multiply-subtract: `fma(lhs, rhs, -acc)`.
+    Fms,
+    /// Exact single-rounding single-precision FMA (`f64` inputs -> single rounding to `f32` -> `f64`).
+    FmaS,
+    /// Exact single-rounding single-precision FMS (`f64` inputs -> single rounding to `f32` -> `f64`).
+    FmsS,
 }
 
 /// Floating-point <-> floating-point / integer conversion kind.
@@ -392,6 +402,8 @@ pub enum FpCvtKind {
     U32ToF64,
     /// Single-op `f64 -> f32 -> f64` rounding, bit-exact with `F64ToF32` followed by `F32ToF64`.
     RoundF32,
+    /// Gekko/Broadway 25-bit mantissa rounding for `frC` before single-precision multiplies/FMAs.
+    Force25Bit,
 }
 
 /// PowerPC helper callback kind invoked via [`IrOp::PpcHelper`].
@@ -403,6 +415,7 @@ pub enum PpcHelperKind {
     Fres = 2,
     Frsqrte = 3,
     Dcbz = 4,
+    SoftFma = 5,
 }
 
 /// Flat micro-IR instruction. Kept `Copy` and `<= 32` bytes for cache-friendly arenas.

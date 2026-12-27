@@ -41,6 +41,7 @@ pub(crate) struct ContextOffsets {
     pub stale_ptr: u16,
     pub overrides_base: u16,
     pub ir_spill: u16,
+    pub soft_fma_args: u16,
 
     pub fn_slow_read8: u16,
     pub fn_slow_read16: u16,
@@ -90,6 +91,7 @@ impl ContextOffsets {
         stale_ptr: arm32_offsets::STALE_PTR,
         overrides_base: arm32_offsets::OVERRIDES_BASE,
         ir_spill: arm32_offsets::IR_SPILL,
+        soft_fma_args: 0,
 
         fn_slow_read8: arm32_offsets::FN_SLOW_READ8,
         fn_slow_read16: arm32_offsets::FN_SLOW_READ16,
@@ -138,6 +140,7 @@ impl ContextOffsets {
         stale_ptr: ppc32_offsets::STALE_PTR,
         overrides_base: ppc32_offsets::OVERRIDES_BASE,
         ir_spill: ppc32_offsets::IR_SPILL,
+        soft_fma_args: ppc32_offsets::SOFT_FMA_ARGS,
 
         fn_slow_read8: ppc32_offsets::FN_SLOW_READ8,
         fn_slow_read16: ppc32_offsets::FN_SLOW_READ16,
