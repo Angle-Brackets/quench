@@ -10,7 +10,7 @@ Static recompilation projects typically ship a generated C codebase that users w
 - **No fallback interpreter required:** Built-in lazy on-demand compilation catches missed indirect jumps, jump tables, and dynamic overlays on first hit (~10–16 µs p50 on small synthetic functions; ~81 µs average on larger real-world game functions), while still letting you opt out (`.without_lazy_fallback()`) if you have your own interpreter.
 - **Native Rust hooks & live overlays out of the box:** Intercept any guest function in Rust (`OverrideFn`), call back into the original guest code (`call_original`), and patch or hot-swap overlays at runtime (`invalidate_code_range`) without recompiling the whole binary.
 - **Fast codegen without LLVM's weight:** Compiles ~450×–550× faster than `gcc -O2`; in **Turbo (`Fastmem`) mode**, it runs **1.6×–4.5× faster than Recomp-to-C `-O2`** on call- and memory-heavy kernels and approaches scalar `gcc -O2` on hot loops. In **Default (`PageTable`) mode**, software page-table checks reduce the `mem_stride` advantage to `1.09×` Recomp-to-C `-O2` while ALU and FP stay near `gcc -O2`.
-- **Cross-platform W→RX runtime ready to embed:** Emits `x86_64` and `aarch64` with built-in executable memory management for Linux, macOS (`MAP_JIT`), Windows (`VirtualAlloc`), Android, and Horizon/Nintendo Switch (untested on hardware), backed by a shared micro-IR designed for future MIPS and PowerPC frontends.
+- **Cross-platform W→RX runtime ready to embed:** Emits `x86_64` and `aarch64` with built-in executable memory management for Linux, macOS (`MAP_JIT`), Windows (`VirtualAlloc`), Android, and Horizon/Nintendo Switch (untested on hardware), backed by a shared micro-IR supporting ARM32 and PowerPC 32-bit (with MIPS planned).
 
 ## Where Quench Fits in the Ecosystem
 
@@ -110,7 +110,7 @@ flowchart TD
     classDef lazy fill:#b45309,stroke:#fcd34d,color:#ffffff
 ```
 
-- **Frontend & Micro-IR:** Scans functions from the guest binary and lifts them into a small shared IR (ARM32 today; MIPS and PowerPC planned).
+- **Frontend & Micro-IR:** Scans functions from the guest binary and lifts them into a small shared IR (ARMv6K/Thumb-1/VFPv2 and PowerPC 32-bit Gekko/Broadway today; MIPS planned).
 - **Optimizer & Codegen:** Runs fast linear passes and register caching, then emits `x86_64` or `aarch64` directly with no external compiler.
 - **Cache & Runtime:** Saves position-independent native code to `.qnc` for instant repeat launches, maps it into W→RX memory, and supports native Rust function hooks (`OverrideFn` + `call_original`).
 - **Lazy Fallback:** Compiles missed indirect jumps and dynamic overlays on demand into dynamic executable slabs — no fallback interpreter needed.
@@ -141,13 +141,17 @@ flowchart TD
 
 ## Workspace Crates & CLI
 
-- **`crates/quench`** — Core compiler library (`binary`, `ir`, `arch::arm32`, `backend`, `runtime`). Pure Rust with **zero C/C++/LLVM/GCC and zero git dependencies** (runtime deps: `log`, `rayon`, and `libc` on non-Horizon Unix; `iced-x86` is an `x86_64`-only dev-dependency).
-- **`crates/quench-cli`** — Standalone `quench` CLI for compiling raw ARM32 blobs, inspecting `QUENCH01` headers, and running compile/execution benchmarks.
-- **`crates/quench-dynarmic-fuzz`** — Separate differential fuzzer crate *excluded* from the root workspace so `crates/quench` remains pure Rust.
+- **`crates/quench`** — Core compiler library (`binary`, `ir`, `arch::arm32`, `arch::ppc32`, `backend`, `runtime`). Pure Rust with **zero C/C++/LLVM/GCC and zero git dependencies** (runtime deps: `log`, `rayon`, and `libc` on non-Horizon Unix; `iced-x86` is an `x86_64`-only dev-dependency).
+- **`crates/quench-cli`** — Standalone `quench` CLI for compiling raw ARM32 binaries, inspecting `QUENCH01` headers, and running ARM32/PPC32 compile and execution benchmarks.
+- **`crates/quench-dynarmic-fuzz`** — Separate ARM32 differential fuzzer crate *excluded* from the root workspace so `crates/quench` remains pure Rust.
+- **`crates/quench-ppc-fuzz`** — Separate PPC32 differential fuzzer crate (Unicorn + pure-Rust Gekko Paired Singles/`psq_*` reference checker), also *excluded* from the root workspace.
 
 ```bash
 # Synthetic ARM32 + Thumb-1 + VFPv2 discovery & compile throughput benchmark
 cargo run --release -p quench-cli -- bench --size-mb 4 --target both
+
+# Synthetic PPC32 (Gekko/Broadway + Paired Singles) compile, lazy, and kernel benchmark
+cargo run --release -p quench-cli -- bench --arch ppc32 --size-mb 1 --target both --lazy
 
 # Compare compile speed and kernel speed against GCC/Clang
 cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-cc --cc-funcs 500
@@ -230,26 +234,54 @@ Shared GitHub-hosted ARM64 VMs (`macos-latest` Apple Silicon and `ubuntu-24.04-a
 | macOS Apple Silicon (CI) | 6.12 | **9.83** | 21.12 | 48.92 | 76.9 |
 | Linux ARM64 (CI) | 12.18 | **16.04** | 23.39 | 32.63 | 76.9 |
 
+### PPC32 (Gekko/Broadway + Paired Singles) Benchmarks
+
+**1.00 MiB synthetic PPC32 + Paired Singles corpus** (20,694 functions, 44,837 entries) and 200 distinct functions for lazy latency; all checksums match identically across Default and Turbo (and AOT vs Lazy):
+
+| Platform | Target | Discovery (ms) | Total Compile (ms) | Guest (MB/s) | Output (MiB) | Lazy p50 (µs) |
+|----------|--------|---------------:|-------------------:|-------------:|-------------:|--------------:|
+| Ryzen 5 5600X | `x86_64` | 6.78 | 75.43 | 13.90 | 19.79 | **14.90** (min 10.97, p95 21.76, p99 29.75) |
+| Ryzen 5 5600X | `aarch64` (cross) | 6.78 | 63.70 | 16.46 | 20.22 | — |
+| macOS Apple Silicon (CI) | `aarch64` | 6.86 | 74.73 | 14.03 | 20.22 | **7.54** (min 5.29, p95 12.58, p99 20.71) |
+| Linux ARM64 (CI) | `aarch64` | 4.85 | 79.73 | 13.15 | 20.22 | **12.19** (min 9.91, p95 15.32, p99 22.02) |
+
+**Warm steady-state PPC32 kernels** (AOT Default / AOT Turbo; median of 7 runs after 1 warmup):
+
+| Kernel | Ryzen 5 5600X (`x86_64`) | macOS Apple Silicon (CI) | Linux ARM64 (CI) | Checksum |
+|--------|-------------------------:|-------------------------:|-----------------:|----------|
+| ALU mix (100k) | 0.410 / 0.409 ms | 1.628 / 1.608 ms | 1.864 / 1.861 ms | `0xA2E40CD5` |
+| Recursive `fib(28)` | 6.143 / 4.071 ms | 10.860 / 9.906 ms | 12.368 / 11.598 ms | `0x0004D973` |
+| BE mem stride sum (64K × 200) | 2.830 / 2.181 ms | 12.906 / 13.609 ms | 17.537 / 17.155 ms | `0x61090000` |
+| Paired-Singles 4×4 matvec (25k) | 0.735 / 0.726 ms | 2.804 / 3.070 ms | 2.694 / 2.688 ms | `0x81000548` |
+
+*Note: exact Gekko single-precision semantics (`Force25Bit` on `frC` and single-rounding `FmaS`/`FmsS` 2Sum tie-break checks) are enabled by default; on `x86_64` hosts without FMA3, Quench falls back automatically to a clean-room pure-Rust 256-bit exact FMA helper (`CACHE_FLAG_X64_FMA3` tracks hardware FMA3 caches).*
+
 ## Verification & CI
 
-- **Workspace tests (`cargo test --workspace`):** ARMv6K / Thumb-1 / VFPv2 semantics and edge cases (flags, carry/overflow, NaN propagation, rounding modes, page crossings, exclusives, lazy slabs, cache corruption fuzzing), plus AOT-vs-Lazy differential tests and synthetic 32-GPR IR execution.
+- **Workspace tests (`cargo test --workspace`):** ARMv6K / Thumb-1 / VFPv2 and PPC32 Gekko/Broadway semantics and edge cases (flags, carry/overflow, NaN propagation, rounding modes, page crossings, exclusives, lazy slabs, cache corruption fuzzing), including Gekko single-precision quirks (exact single-rounding FMA including the Mario Strikers Charged tie-break case, `Force25Bit`, `frsp` `ps0 → ps1` duplication under `HID2.PSE`, `ps_sum0`/`ps_sum1` pass-through rounding, `FPSCR.NI` FTZ, `fnmadd`/`fnmsub` NaN non-negation, `fres`/`ps_rsqrte`/`fctiw` edge cases, and `CACHE_FLAG_X64_FMA3` cache roundtripping), plus AOT-vs-Lazy differential tests and synthetic 32-GPR IR execution.
 - **Machine-code audits:** `iced-x86` (`tests/audit_x64.rs`) and `aarch64-linux-gnu-objdump` (`tests/audit_a64.rs`) validate instruction boundaries, encodings, ABI invariants, and zero `x18`/`w18` usage.
 - **Dynarmic differential fuzzing (`crates/quench-dynarmic-fuzz`):** Standalone crate comparing **Dynarmic (`A32`/`v6K`) == Quench** (`Default`, `Lazy Default`, and `Turbo` fastmem) across GPRs, `NZCV`, `Q`, `GE`, `Thumb`, `FPSCR`, `VFP`, RAM, MMIO traces, page groups, cold paths, partial flags, and exclusive-monitor ops (`CLREX`, `LDREX*`, `STREX*`):
   ```bash
   QUENCH_DYNARMIC_CASES=2000 cargo test --release --manifest-path crates/quench-dynarmic-fuzz/Cargo.toml -- --nocapture
   ```
-  Verified across **100,000** random-seed cases on `x86_64` and **250,000** random-seed cases on native Linux `aarch64` with 0 mismatches.
-- **GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/aarch64-fuzz.yml`](.github/workflows/aarch64-fuzz.yml)): runs tests, `clippy -D warnings`, benchmarks, and Dynarmic differential fuzzing across Linux `x86_64`, Linux `aarch64`, macOS Apple Silicon (`MAP_JIT`), and Windows `x86_64` (`VirtualAlloc`).
+  Verified across **100,000** random-seed cases on `x86_64`, **250,000** random-seed cases on native Linux `aarch64`, and **25,000** random-seed cases after the Stage 3 PPC32/FMA changes with 0 mismatches.
+- **PPC32 differential fuzzing (`crates/quench-ppc-fuzz`):** Standalone crate comparing **Unicorn (`PPC32 | BIG_ENDIAN`) == Quench** (`Default`, `Lazy Default`, and `Turbo` fastmem) at **strict 0-ULP** including scalar FMAs (`fmadd[s]`, `fmsub[s]`, `fnmadd[s]`, `fnmsub[s]`), plus a pure-Rust Gekko Paired Singles + `psq_*` reference checker across all 4 rounding modes and `GQR` formats:
+  ```bash
+  QUENCH_PPC_FUZZ_CASES=5000 cargo test --release --manifest-path crates/quench-ppc-fuzz/Cargo.toml -- --nocapture
+  ```
+  Verified across **5,000** Unicorn + **5,000** Gekko Paired Singles/`psq_*` cases locally (`x86_64`), **1,000** cases each across Linux `x86_64`, Linux `aarch64`, and macOS Apple Silicon in CI, and **2,000** cases in the extended CI job with 0 mismatches.
+- **GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/aarch64-fuzz.yml`](.github/workflows/aarch64-fuzz.yml)): runs tests, `clippy -D warnings`, ARM32/PPC32 benchmarks, Dynarmic differential fuzzing, and PPC32 Unicorn differential fuzzing across Linux `x86_64`, Linux `aarch64`, macOS Apple Silicon (`MAP_JIT`), and Windows `x86_64` (`VirtualAlloc`).
 
 ## Supported Targets & Roadmap
 
 - **Supported today:**
-  - **Guest ISA:** ARMv6K + Thumb-1 + VFPv2
+  - **Guest ISAs:**
+    - ARMv6K + Thumb-1 + VFPv2
+    - PowerPC 32-bit (GameCube / Wii Gekko & Broadway, big-endian, Paired Singles, `GQR0`–`GQR7` quantized loads/stores, single-rounding FMA via `x86_64` FMA3 + software fallback / `aarch64` `fmadd`/`fnmsub`)
   - **Host backends:** `x86_64` and `aarch64` (via the unified micro-IR pipeline)
   - **Runtime platforms:** Linux, macOS (`MAP_JIT`), Windows (`VirtualAlloc`), Android, and Horizon/Nintendo Switch (untested on hardware)
 - **Planned (reusing the shared micro-IR & backends):**
   - MIPS I/III frontend (PS1 / N64 class targets)
-  - PowerPC 32-bit frontend (GameCube class targets)
 
 ## Related Projects
 
