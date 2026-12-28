@@ -21,6 +21,28 @@ pub const XER_OV: u32 = 1 << 30;
 /// `XER.CA` — Carry flag (IBM bit 2).
 pub const XER_CA: u32 = 1 << 29;
 
+/// `MSR.POW` — Power Management Enable bit (IBM bit 13).
+pub const MSR_POW: u32 = 1 << 18;
+/// `MSR.EE` — External Interrupt Enable bit (IBM bit 16).
+pub const MSR_EE: u32 = 1 << 15;
+/// `MSR.PR` — Problem State (user mode) bit (IBM bit 17).
+pub const MSR_PR: u32 = 1 << 14;
+/// `MSR.FP` — Floating-Point Available bit (IBM bit 18).
+pub const MSR_FP: u32 = 1 << 13;
+/// `MSR.ME` — Machine Check Enable bit (IBM bit 19).
+pub const MSR_ME: u32 = 1 << 12;
+/// `MSR.IR` — Instruction Address Translation bit (IBM bit 26).
+pub const MSR_IR: u32 = 1 << 5;
+/// `MSR.DR` — Data Address Translation bit (IBM bit 27).
+pub const MSR_DR: u32 = 1 << 4;
+/// `MSR.RI` — Recoverable Interrupt bit (IBM bit 30).
+pub const MSR_RI: u32 = 1 << 1;
+
+/// `MSR` bits safe to toggle inline in `mtmsr` / `rfi` without trapping to the host.
+pub(crate) const MSR_SAFE_INLINE_MASK: u32 = MSR_EE | MSR_FP | MSR_ME | MSR_RI;
+/// `MSR` bits copied from `SRR1` on Gekko / Broadway `rfi`.
+pub(crate) const MSR_RFI_MASK: u32 = 0x87C0_FFFF;
+
 /// Generic guest function entry signature for PPC32 ABI compatibility.
 pub type Ppc32Code = unsafe extern "C" fn(*mut Ppc32Context);
 
@@ -172,28 +194,36 @@ pub struct Ppc32Context {
     pub cr: [u32; 8],                // 144..176
     pub gqr: [u32; 8],               // 176..208
     pub hid2: u32,                   // 208..212
-    pub fpscr: u32,                  // 212..216
-    pub n: u8,                       // 216
-    pub z: u8,                       // 217
-    pub c: u8,                       // 218
-    pub v: u8,                       // 219
-    pub thumb: u8,                   // 220
-    pub exclusive: u8,               // 221
-    pub _pad0: [u8; 2],              // 222..224
-    pub budget: i32,                 // 224..228
-    pub exit: u32,                   // 228..232
-    pub svc: u32,                    // 232..236
-    pub depth: u32,                  // 236..240
-    pub exclusive_address: u32,      // 240..244
-    pub _pad1: u32,                  // 244..248
-    pub read_pages: *const *mut u8,  // 248..256
-    pub write_pages: *const *mut u8, // 256..264
-    pub fpr_ptr: *mut f64,           // 264..272
-    pub fpscr_ptr: *mut u32,         // 272..280
-    pub host: *const Ppc32Host,      // 280..288
-    pub user: *mut c_void,           // 288..296
-    pub _pad2: u64,                  // 296..304
-    pub fpr: [[f64; 2]; 32],         // 304..816
+    pub fpscr: u32,                                                   // 212..216
+    pub msr: u32,                                                     // 216..220
+    pub tb_lo: u32,                                                   // 220..224
+    pub tb_hi: u32,                                                   // 224..228
+    pub srr0: u32,                                                    // 228..232
+    pub srr1: u32,                                                    // 232..236
+    pub n: u8,                                                        // 236
+    pub z: u8,                                                        // 237
+    pub c: u8,                                                        // 238
+    pub v: u8,                                                        // 239
+    pub thumb: u8,                                                    // 240
+    pub exclusive: u8,                                                // 241
+    pub _pad0: [u8; 2],                                               // 242..244
+    pub budget: i32,                                                  // 244..248
+    pub exit: u32,                                                    // 248..252
+    pub svc: u32,                                                     // 252..256
+    pub depth: u32,                                                   // 256..260
+    pub exclusive_address: u32,                                       // 260..264
+    pub read_pages: *const *mut u8,                                   // 264..272
+    pub write_pages: *const *mut u8,                                  // 272..280
+    pub fpr_ptr: *mut f64,                                            // 280..288
+    pub fpscr_ptr: *mut u32,                                          // 288..296
+    pub host: *const Ppc32Host,                                       // 296..304
+    pub user: *mut c_void,                                            // 304..312
+    pub gather_pipe_ptr: *mut *mut u8,                                // 312..320
+    pub gather_pipe_base: *const *mut u8,                             // 320..328
+    pub gather_pipe_flush: Option<unsafe extern "C" fn(*mut c_void)>, // 328..336
+    pub gather_pipe_user: *mut c_void,                                // 336..344
+    pub _pad_fpr: u64,                                                // 344..352
+    pub fpr: [[f64; 2]; 32],                                          // 352..864
 }
 
 impl Default for Ppc32Context {
@@ -208,6 +238,11 @@ impl Default for Ppc32Context {
             gqr: [0; 8],
             hid2: 0,
             fpscr: 0,
+            msr: 0,
+            tb_lo: 0,
+            tb_hi: 0,
+            srr0: 0,
+            srr1: 0,
             n: 0,
             z: 0,
             c: 0,
@@ -220,14 +255,17 @@ impl Default for Ppc32Context {
             svc: 0,
             depth: 0,
             exclusive_address: 0,
-            _pad1: 0,
             read_pages: std::ptr::null(),
             write_pages: std::ptr::null(),
             fpr_ptr: std::ptr::null_mut(),
             fpscr_ptr: std::ptr::null_mut(),
             host: std::ptr::null(),
             user: std::ptr::null_mut(),
-            _pad2: 0,
+            gather_pipe_ptr: std::ptr::null_mut(),
+            gather_pipe_base: std::ptr::null(),
+            gather_pipe_flush: None,
+            gather_pipe_user: std::ptr::null_mut(),
+            _pad_fpr: 0,
             fpr: [[0.0; 2]; 32],
         }
     }
@@ -235,10 +273,12 @@ impl Default for Ppc32Context {
 
 impl Ppc32Context {
     /// Returns a zeroed context configured for GameCube Gekko / Wii Broadway
-    /// with paired-single (`HID2_PSE`) and quantized load/store (`HID2_LSQE`) enabled.
+    /// with paired-single (`HID2_PSE`), quantized load/store (`HID2_LSQE`),
+    /// floating-point (`MSR_FP`), and address translation (`MSR_IR | MSR_DR`) enabled.
     pub fn gekko_default() -> Self {
         Self {
             hid2: HID2_PSE | HID2_LSQE,
+            msr: MSR_FP | MSR_IR | MSR_DR,
             ..Self::default()
         }
     }
@@ -268,26 +308,28 @@ impl Ppc32Context {
 /// when executing compiled PPC32 code. Field 0 (`offset 0`) is [`Ppc32Context`].
 #[repr(C, align(16))]
 pub struct Ppc32ExecContext {
-    pub ctx: Ppc32Context,                 // 0..816
-    pub scratch_fp: [u32; 4],              // 816..832
-    pub icache_ptr: *mut ICacheSlot,       // 832..840
-    pub aot_enter_ptr: usize,              // 840..848
-    pub rx_base: *const u8,                // 848..856
-    pub loaded_ptr: *const LoadedModule,   // 856..864
-    pub fn_slow_read8: usize,              // 864..872
-    pub fn_slow_read16: usize,             // 872..880
-    pub fn_slow_read32: usize,             // 880..888
-    pub fn_slow_write8: usize,             // 888..896
-    pub fn_slow_write16: usize,            // 896..904
-    pub fn_slow_write32: usize,            // 904..912
-    pub fn_lookup_body: usize,             // 912..920
-    pub fn_interpret: usize,               // 920..928
-    pub fn_ppc_helper: usize,              // 928..936
-    pub overrides: [usize; MAX_OVERRIDES], // 936..1448
-    pub plugin_state: PluginState,         // 1448..1480
-    pub stale_ptr: *const u8,              // 1480..1488
-    pub ir_spill: [u64; 8],                // 1488..1552
-    pub soft_fma_args: [u64; 6],           // 1552..1600
+    pub ctx: Ppc32Context,                 // 0..864
+    pub scratch_fp: [u32; 4],              // 864..880
+    pub icache_ptr: *mut ICacheSlot,       // 880..888
+    pub aot_enter_ptr: usize,              // 888..896
+    pub rx_base: *const u8,                // 896..904
+    pub loaded_ptr: *const LoadedModule,   // 904..912
+    pub fn_slow_read8: usize,              // 912..920
+    pub fn_slow_read16: usize,             // 920..928
+    pub fn_slow_read32: usize,             // 928..936
+    pub fn_slow_write8: usize,             // 936..944
+    pub fn_slow_write16: usize,            // 944..952
+    pub fn_slow_write32: usize,            // 952..960
+    pub fn_lookup_body: usize,             // 960..968
+    pub fn_interpret: usize,               // 968..976
+    pub fn_ppc_helper: usize,              // 976..984
+    pub fn_gather_pipe_flush: usize,       // 984..992
+    pub overrides: [usize; MAX_OVERRIDES], // 992..1504
+    pub plugin_state: PluginState,         // 1504..1536
+    pub stale_ptr: *const u8,              // 1536..1544
+    pub ir_spill: [u64; 8],                // 1544..1608
+    pub soft_fma_args: [u64; 6],           // 1608..1656
+    pub _pad_exec: u64,                    // 1656..1664 (align(16))
 }
 
 /// Fixed byte offsets inside [`Ppc32ExecContext`] and [`Ppc32Context`] used
@@ -302,45 +344,55 @@ pub mod offsets {
     pub const CTX_GQR0: u16 = 176;
     pub const CTX_HID2: u16 = 208;
     pub const CTX_FPSCR: u16 = 212;
-    pub const CTX_N: u16 = 216;
-    pub const CTX_Z: u16 = 217;
-    pub const CTX_C: u16 = 218;
-    pub const CTX_V: u16 = 219;
-    pub const CTX_THUMB: u16 = 220;
-    pub const CTX_EXCLUSIVE: u16 = 221;
-    pub const CTX_BUDGET: u16 = 224;
-    pub const CTX_EXIT: u16 = 228;
-    pub const CTX_SVC: u16 = 232;
-    pub const CTX_DEPTH: u16 = 236;
-    pub const CTX_EXCL_ADDR: u16 = 240;
-    pub const CTX_READ_PAGES: u16 = 248;
-    pub const CTX_WRITE_PAGES: u16 = 256;
-    pub const CTX_FPR_PTR: u16 = 264;
-    pub const CTX_FPSCR_PTR: u16 = 272;
-    pub const CTX_HOST: u16 = 280;
-    pub const CTX_USER: u16 = 288;
-    pub const CTX_FPR_INLINE: u16 = 304;
-    pub const SCRATCH_FP: i16 = 816;
-    pub const HOST_MXCSR: i16 = 820;
-    pub const HOST_FPCR: u16 = 824;
-    pub const ICACHE_PTR: u16 = 832;
-    pub const AOT_ENTER_PTR: u16 = 840;
-    pub const RX_BASE: u16 = 848;
-    pub const LOADED_PTR: u16 = 856;
-    pub const FN_SLOW_READ8: u16 = 864;
-    pub const FN_SLOW_READ16: u16 = 872;
-    pub const FN_SLOW_READ32: u16 = 880;
-    pub const FN_SLOW_WRITE8: u16 = 888;
-    pub const FN_SLOW_WRITE16: u16 = 896;
-    pub const FN_SLOW_WRITE32: u16 = 904;
-    pub const FN_LOOKUP_BODY: u16 = 912;
-    pub const FN_INTERPRET: u16 = 920;
-    pub const FN_PPC_HELPER: u16 = 928;
-    pub const OVERRIDES_BASE: u16 = 936;
-    pub const PLUGIN_STATE: u16 = 1448;
-    pub const STALE_PTR: u16 = 1480;
-    pub const IR_SPILL: u16 = 1488;
-    pub const SOFT_FMA_ARGS: u16 = 1552;
+    pub const CTX_MSR: u16 = 216;
+    pub const CTX_TB_LO: u16 = 220;
+    pub const CTX_TB_HI: u16 = 224;
+    pub const CTX_SRR0: u16 = 228;
+    pub const CTX_SRR1: u16 = 232;
+    pub const CTX_N: u16 = 236;
+    pub const CTX_Z: u16 = 237;
+    pub const CTX_C: u16 = 238;
+    pub const CTX_V: u16 = 239;
+    pub const CTX_THUMB: u16 = 240;
+    pub const CTX_EXCLUSIVE: u16 = 241;
+    pub const CTX_BUDGET: u16 = 244;
+    pub const CTX_EXIT: u16 = 248;
+    pub const CTX_SVC: u16 = 252;
+    pub const CTX_DEPTH: u16 = 256;
+    pub const CTX_EXCL_ADDR: u16 = 260;
+    pub const CTX_READ_PAGES: u16 = 264;
+    pub const CTX_WRITE_PAGES: u16 = 272;
+    pub const CTX_FPR_PTR: u16 = 280;
+    pub const CTX_FPSCR_PTR: u16 = 288;
+    pub const CTX_HOST: u16 = 296;
+    pub const CTX_USER: u16 = 304;
+    pub const CTX_GATHER_PIPE_PTR: u16 = 312;
+    pub const CTX_GATHER_PIPE_BASE: u16 = 320;
+    pub const CTX_GATHER_PIPE_FLUSH: u16 = 328;
+    pub const CTX_GATHER_PIPE_USER: u16 = 336;
+    pub const CTX_FPR_INLINE: u16 = 352;
+    pub const SCRATCH_FP: i16 = 864;
+    pub const HOST_MXCSR: i16 = 868;
+    pub const HOST_FPCR: u16 = 872;
+    pub const ICACHE_PTR: u16 = 880;
+    pub const AOT_ENTER_PTR: u16 = 888;
+    pub const RX_BASE: u16 = 896;
+    pub const LOADED_PTR: u16 = 904;
+    pub const FN_SLOW_READ8: u16 = 912;
+    pub const FN_SLOW_READ16: u16 = 920;
+    pub const FN_SLOW_READ32: u16 = 928;
+    pub const FN_SLOW_WRITE8: u16 = 936;
+    pub const FN_SLOW_WRITE16: u16 = 944;
+    pub const FN_SLOW_WRITE32: u16 = 952;
+    pub const FN_LOOKUP_BODY: u16 = 960;
+    pub const FN_INTERPRET: u16 = 968;
+    pub const FN_PPC_HELPER: u16 = 976;
+    pub const FN_GATHER_PIPE_FLUSH: u16 = 984;
+    pub const OVERRIDES_BASE: u16 = 992;
+    pub const PLUGIN_STATE: u16 = 1504;
+    pub const STALE_PTR: u16 = 1536;
+    pub const IR_SPILL: u16 = 1544;
+    pub const SOFT_FMA_ARGS: u16 = 1608;
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -354,28 +406,36 @@ const _: () = {
     assert!(offset_of!(Ppc32Context, gqr) == offsets::CTX_GQR0 as usize);
     assert!(offset_of!(Ppc32Context, hid2) == offsets::CTX_HID2 as usize);
     assert!(offset_of!(Ppc32Context, fpscr) == offsets::CTX_FPSCR as usize);
+    assert!(offset_of!(Ppc32Context, msr) == offsets::CTX_MSR as usize);
+    assert!(offset_of!(Ppc32Context, tb_lo) == offsets::CTX_TB_LO as usize);
+    assert!(offset_of!(Ppc32Context, tb_hi) == offsets::CTX_TB_HI as usize);
+    assert!(offset_of!(Ppc32Context, srr0) == offsets::CTX_SRR0 as usize);
+    assert!(offset_of!(Ppc32Context, srr1) == offsets::CTX_SRR1 as usize);
     assert!(offset_of!(Ppc32Context, n) == offsets::CTX_N as usize);
     assert!(offset_of!(Ppc32Context, z) == offsets::CTX_Z as usize);
     assert!(offset_of!(Ppc32Context, c) == offsets::CTX_C as usize);
     assert!(offset_of!(Ppc32Context, v) == offsets::CTX_V as usize);
     assert!(offset_of!(Ppc32Context, thumb) == offsets::CTX_THUMB as usize);
     assert!(offset_of!(Ppc32Context, exclusive) == offsets::CTX_EXCLUSIVE as usize);
-    assert!(offset_of!(Ppc32Context, _pad0) == 222);
+    assert!(offset_of!(Ppc32Context, _pad0) == 242);
     assert!(offset_of!(Ppc32Context, budget) == offsets::CTX_BUDGET as usize);
     assert!(offset_of!(Ppc32Context, exit) == offsets::CTX_EXIT as usize);
     assert!(offset_of!(Ppc32Context, svc) == offsets::CTX_SVC as usize);
     assert!(offset_of!(Ppc32Context, depth) == offsets::CTX_DEPTH as usize);
     assert!(offset_of!(Ppc32Context, exclusive_address) == offsets::CTX_EXCL_ADDR as usize);
-    assert!(offset_of!(Ppc32Context, _pad1) == 244);
     assert!(offset_of!(Ppc32Context, read_pages) == offsets::CTX_READ_PAGES as usize);
     assert!(offset_of!(Ppc32Context, write_pages) == offsets::CTX_WRITE_PAGES as usize);
     assert!(offset_of!(Ppc32Context, fpr_ptr) == offsets::CTX_FPR_PTR as usize);
     assert!(offset_of!(Ppc32Context, fpscr_ptr) == offsets::CTX_FPSCR_PTR as usize);
     assert!(offset_of!(Ppc32Context, host) == offsets::CTX_HOST as usize);
     assert!(offset_of!(Ppc32Context, user) == offsets::CTX_USER as usize);
-    assert!(offset_of!(Ppc32Context, _pad2) == 296);
+    assert!(offset_of!(Ppc32Context, gather_pipe_ptr) == offsets::CTX_GATHER_PIPE_PTR as usize);
+    assert!(offset_of!(Ppc32Context, gather_pipe_base) == offsets::CTX_GATHER_PIPE_BASE as usize);
+    assert!(offset_of!(Ppc32Context, gather_pipe_flush) == offsets::CTX_GATHER_PIPE_FLUSH as usize);
+    assert!(offset_of!(Ppc32Context, gather_pipe_user) == offsets::CTX_GATHER_PIPE_USER as usize);
+    assert!(offset_of!(Ppc32Context, _pad_fpr) == 344);
     assert!(offset_of!(Ppc32Context, fpr) == offsets::CTX_FPR_INLINE as usize);
-    assert!(std::mem::size_of::<Ppc32Context>() == 816);
+    assert!(std::mem::size_of::<Ppc32Context>() == 864);
 
     assert!(offset_of!(Ppc32ExecContext, ctx) == 0);
     assert!(offset_of!(Ppc32ExecContext, scratch_fp) == offsets::SCRATCH_FP as usize);
@@ -394,12 +454,16 @@ const _: () = {
     assert!(offset_of!(Ppc32ExecContext, fn_lookup_body) == offsets::FN_LOOKUP_BODY as usize);
     assert!(offset_of!(Ppc32ExecContext, fn_interpret) == offsets::FN_INTERPRET as usize);
     assert!(offset_of!(Ppc32ExecContext, fn_ppc_helper) == offsets::FN_PPC_HELPER as usize);
+    assert!(
+        offset_of!(Ppc32ExecContext, fn_gather_pipe_flush)
+            == offsets::FN_GATHER_PIPE_FLUSH as usize
+    );
     assert!(offset_of!(Ppc32ExecContext, overrides) == offsets::OVERRIDES_BASE as usize);
     assert!(offset_of!(Ppc32ExecContext, plugin_state) == offsets::PLUGIN_STATE as usize);
     assert!(offset_of!(Ppc32ExecContext, stale_ptr) == offsets::STALE_PTR as usize);
     assert!(offset_of!(Ppc32ExecContext, ir_spill) == offsets::IR_SPILL as usize);
     assert!(offset_of!(Ppc32ExecContext, soft_fma_args) == offsets::SOFT_FMA_ARGS as usize);
-    assert!(std::mem::size_of::<Ppc32ExecContext>() == 1600);
+    assert!(std::mem::size_of::<Ppc32ExecContext>() == 1664);
 };
 
 // ---------------------------------------------------------------------------
@@ -447,46 +511,92 @@ pub unsafe fn mem_read32_be(ctx: &mut Ppc32Context, addr: u32) -> u32 {
     unsafe { ((*ctx.host).read32)(ctx, addr) }
 }
 
-/// Writes a guest `u8` through the page table, falling back to `Ppc32Host::write8`.
+/// GX write-gather pipe virtual page (`0xCC00_8000..0xCC00_9000`).
+pub(crate) const GATHER_PIPE_PAGE: u32 = 0xCC00_8000;
+/// Number of buffered bytes triggering a gather-pipe flush callback.
+pub(crate) const GATHER_PIPE_FILL: usize = 32;
+
+/// Attempts to service a big-endian write to the optional GX write-gather pipe
+/// (`0xCC00_8000` page). Returns `true` if handled.
+#[inline(always)]
+unsafe fn try_gather_pipe_write(
+    ctx: &mut Ppc32Context,
+    addr: u32,
+    size: usize,
+    write_val: impl FnOnce(*mut u8),
+) -> bool {
+    if (addr & 0xFFFF_F000) != GATHER_PIPE_PAGE
+        || ctx.gather_pipe_ptr.is_null()
+        || ctx.gather_pipe_base.is_null()
+    {
+        return false;
+    }
+    let base = unsafe { *ctx.gather_pipe_base };
+    let p = unsafe { *ctx.gather_pipe_ptr };
+    if base.is_null() || p.is_null() {
+        return false;
+    }
+    write_val(p);
+    let next = unsafe { p.add(size) };
+    unsafe { *ctx.gather_pipe_ptr = next };
+    if (next as usize).wrapping_sub(base as usize) >= GATHER_PIPE_FILL {
+        if let Some(flush) = ctx.gather_pipe_flush {
+            unsafe { flush(ctx.gather_pipe_user) };
+        }
+    }
+    true
+}
+
+/// Writes a guest `u8` through the page table, falling back to the optional
+/// gather-pipe fast path and then `Ppc32Host::write8`.
 ///
 /// # Safety
-/// `ctx.write_pages` (when dereferenced for `addr >> 12`) and `ctx.host` must be valid.
+/// `ctx.write_pages` (when dereferenced for `addr >> 12`), optional gather-pipe
+/// pointers (when non-null), and `ctx.host` must be valid.
 #[inline(always)]
 pub unsafe fn mem_write8(ctx: &mut Ppc32Context, addr: u32, val: u8) {
     let page = unsafe { *ctx.write_pages.add((addr >> 12) as usize) };
     if !page.is_null() {
         unsafe { *page.add((addr & 0xFFF) as usize) = val };
-    } else {
+    } else if !unsafe { try_gather_pipe_write(ctx, addr, 1, |p| *p = val) } {
         unsafe { ((*ctx.host).write8)(ctx, addr, val) };
     }
 }
 
-/// Writes a big-endian guest `u16` through the page table, falling back to `Ppc32Host::write16`.
+/// Writes a big-endian guest `u16` through the page table, falling back to the
+/// optional gather-pipe fast path and then `Ppc32Host::write16`.
 ///
 /// # Safety
-/// `ctx.write_pages` (when dereferenced for `addr >> 12`) and `ctx.host` must be valid.
+/// `ctx.write_pages` (when dereferenced for `addr >> 12`), optional gather-pipe
+/// pointers (when non-null), and `ctx.host` must be valid.
 #[inline(always)]
 pub unsafe fn mem_write16_be(ctx: &mut Ppc32Context, addr: u32, val: u16) {
     let page = unsafe { *ctx.write_pages.add((addr >> 12) as usize) };
     let off = (addr & 0xFFF) as usize;
     if !page.is_null() && off <= 0xFFE {
         unsafe { (page.add(off) as *mut u16).write_unaligned(val.to_be()) };
-    } else {
+    } else if !unsafe {
+        try_gather_pipe_write(ctx, addr, 2, |p| (p as *mut u16).write_unaligned(val.to_be()))
+    } {
         unsafe { ((*ctx.host).write16)(ctx, addr, val) };
     }
 }
 
-/// Writes a big-endian guest `u32` through the page table, falling back to `Ppc32Host::write32`.
+/// Writes a big-endian guest `u32` through the page table, falling back to the
+/// optional gather-pipe fast path and then `Ppc32Host::write32`.
 ///
 /// # Safety
-/// `ctx.write_pages` (when dereferenced for `addr >> 12`) and `ctx.host` must be valid.
+/// `ctx.write_pages` (when dereferenced for `addr >> 12`), optional gather-pipe
+/// pointers (when non-null), and `ctx.host` must be valid.
 #[inline(always)]
 pub unsafe fn mem_write32_be(ctx: &mut Ppc32Context, addr: u32, val: u32) {
     let page = unsafe { *ctx.write_pages.add((addr >> 12) as usize) };
     let off = (addr & 0xFFF) as usize;
     if !page.is_null() && off <= 0xFFC {
         unsafe { (page.add(off) as *mut u32).write_unaligned(val.to_be()) };
-    } else {
+    } else if !unsafe {
+        try_gather_pipe_write(ctx, addr, 4, |p| (p as *mut u32).write_unaligned(val.to_be()))
+    } {
         unsafe { ((*ctx.host).write32)(ctx, addr, val) };
     }
 }

@@ -18,7 +18,7 @@ use crate::backend::{ir_a64, ir_x64, rt_a64, rt_x64, HostArch};
 use crate::ir::IrArena;
 use crate::runtime::cache::{
     CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET,
-    CACHE_FLAG_X64_FMA3,
+    CACHE_FLAG_PPC_MSR_FP, CACHE_FLAG_X64_FMA3,
 };
 use crate::runtime::jit_slab::{DEFAULT_SLAB_BYTES, MAX_SLAB_BYTES};
 #[cfg(not(target_os = "horizon"))]
@@ -606,6 +606,7 @@ impl LazyRuntime {
             verify_return_pc: (flags & CACHE_FLAG_NO_VERIFY_RET) == 0,
             emit_stale_checks: false,
             use_x64_fma3: (flags & CACHE_FLAG_X64_FMA3) != 0,
+            check_ppc_msr_fp: (flags & CACHE_FLAG_PPC_MSR_FP) != 0,
         })
     }
 

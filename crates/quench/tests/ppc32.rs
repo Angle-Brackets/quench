@@ -14,7 +14,10 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use quench::arch::ppc32::abi::{HID2_LSQE, HID2_PSE, XER_CA, XER_OV, XER_SO};
+use quench::arch::ppc32::abi::{
+    HID2_LSQE, HID2_PSE, MSR_DR, MSR_EE, MSR_FP, MSR_IR, MSR_ME, MSR_POW, MSR_PR, MSR_RI, XER_CA,
+    XER_OV, XER_SO,
+};
 use quench::arch::ppc32::fp::{
     force_25_bit, ppc_neg_f64, round_f64_to_f32_rn, soft_fma_f32_single, soft_fma_f64,
 };
@@ -22,8 +25,8 @@ use quench::binary::{Program, SeedSource, Segment};
 use quench::{
     call_original_ppc32, compile_ppc32_program, compile_program, CodeReader, CompileOptions,
     CompiledImage, GuestArch, HostArch, LazyConfig, LoadedModule, MemoryMode, Ppc32Code,
-    Ppc32Context, Ppc32ExecContext, Ppc32Host, CACHE_FLAG_X64_FMA3, EXIT_BUDGET, EXIT_NONE,
-    EXIT_SVC, EXIT_UNWIND,
+    Ppc32Context, Ppc32ExecContext, Ppc32Host, CACHE_FLAG_PPC_MSR_FP, CACHE_FLAG_X64_FMA3,
+    EXIT_BUDGET, EXIT_NONE, EXIT_SVC, EXIT_UNWIND,
 };
 #[cfg(target_pointer_width = "64")]
 use quench::FastmemArena;
@@ -3323,4 +3326,585 @@ fn quench01_x64_fma3_flag_roundtrip() {
     let hdr = CompiledImage::read_header(Cursor::new(&buf)).unwrap();
     assert_eq!(hdr.flags, ppc_img.flags);
     let _loaded = LoadedModule::read_exec(Cursor::new(&buf)).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor MSR/Timebase, Lazy-FPU Guard, GX Gather Pipe & Switch Regression
+// ---------------------------------------------------------------------------
+
+struct SysTestState {
+    interpret_calls: Vec<(u32, u32, u32)>, // (pc, opcode, msr_at_trap)
+    slow_writes: Vec<(u32, u32, u8)>,      // (addr, val, width)
+    gp_buf: Vec<u8>,
+    gp_base: *mut u8,
+    gp_cursor: *mut u8,
+    gp_flushes: Vec<usize>, // buffered bytes at each flush
+}
+
+unsafe extern "C" fn sys_read8(_ctx: *mut Ppc32Context, _addr: u32) -> u8 {
+    0
+}
+unsafe extern "C" fn sys_read16(_ctx: *mut Ppc32Context, _addr: u32) -> u16 {
+    0
+}
+unsafe extern "C" fn sys_read32(_ctx: *mut Ppc32Context, _addr: u32) -> u32 {
+    0
+}
+unsafe extern "C" fn sys_write8(ctx: *mut Ppc32Context, addr: u32, val: u8) {
+    let st = unsafe { &mut *((*ctx).user as *mut SysTestState) };
+    st.slow_writes.push((addr, val as u32, 1));
+}
+unsafe extern "C" fn sys_write16(ctx: *mut Ppc32Context, addr: u32, val: u16) {
+    let st = unsafe { &mut *((*ctx).user as *mut SysTestState) };
+    st.slow_writes.push((addr, val as u32, 2));
+}
+unsafe extern "C" fn sys_write32(ctx: *mut Ppc32Context, addr: u32, val: u32) {
+    let st = unsafe { &mut *((*ctx).user as *mut SysTestState) };
+    st.slow_writes.push((addr, val, 4));
+}
+unsafe extern "C" fn sys_interpret_unwind(ctx: *mut Ppc32Context, addr: u32, opcode: u32) {
+    let st = unsafe { &mut *((*ctx).user as *mut SysTestState) };
+    st.interpret_calls.push((addr, opcode, unsafe { (*ctx).msr }));
+    unsafe {
+        (*ctx).pc = addr;
+        (*ctx).exit = EXIT_UNWIND;
+    }
+}
+unsafe extern "C" fn sys_gp_flush(user: *mut c_void) {
+    let st = unsafe { &mut *(user as *mut SysTestState) };
+    let used = (st.gp_cursor as usize).wrapping_sub(st.gp_base as usize);
+    st.gp_flushes.push(used);
+    // Mimic GPFifo::FlushGatherPipe resetting cursor back to base.
+    st.gp_cursor = st.gp_base;
+}
+
+static SYS_HOST: Ppc32Host = Ppc32Host {
+    read8: sys_read8,
+    read16: sys_read16,
+    read32: sys_read32,
+    write8: sys_write8,
+    write16: sys_write16,
+    write32: sys_write32,
+    interpret: sys_interpret_unwind,
+    lookup: quench::default_ppc32_lookup,
+};
+
+const fn mfmsr(rd: u32) -> u32 {
+    x_form(31, rd, 0, 0, 83, false)
+}
+const fn mtmsr(rs: u32) -> u32 {
+    x_form(31, rs, 0, 0, 146, false)
+}
+const fn mftb(rd: u32, tbr: u32) -> u32 {
+    x_form(31, rd, tbr & 31, (tbr >> 5) & 31, 371, false)
+}
+
+#[test]
+fn mfmsr_mftb_and_mtmsr_fast_path_and_trap() {
+    let mut b = PpcBuilder::new(BASE);
+    let entry = b.addr();
+    b.emit(mfmsr(4)); // r4 = initial msr
+    b.emit(mftb(5, 268)); // r5 = tb_lo
+    b.emit(mftb(6, 269)); // r6 = tb_hi
+    b.emit(mtmsr(3)); // update MSR from r3 (inline iff only MSR.EE differs)
+    b.emit(mfmsr(7)); // r7 = updated msr
+    b.emit(blr());
+
+    let bad_tbr_entry = b.addr();
+    b.emit(mftb(3, 270)); // invalid TBR -> must trap via interpret
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![(entry, SeedSource::Entry), (bad_tbr_entry, SeedSource::Entry)],
+    );
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    let pages = vec![null_mut::<u8>(); 1 << 20];
+    let run = |pc: u32, init_msr: u32, r3: u32| -> (Ppc32Context, Vec<(u32, u32, u32)>) {
+        let mut st = SysTestState {
+            interpret_calls: Vec::new(),
+            slow_writes: Vec::new(),
+            gp_buf: Vec::new(),
+            gp_base: null_mut(),
+            gp_cursor: null_mut(),
+            gp_flushes: Vec::new(),
+        };
+        let mut ctx = Ppc32Context::gekko_default();
+        ctx.msr = init_msr;
+        ctx.tb_lo = 0xDEAD_BEEF;
+        ctx.tb_hi = 0x0123_4567;
+        ctx.r[3] = r3;
+        ctx.lr = RETURN;
+        ctx.budget = 1000;
+        ctx.read_pages = pages.as_ptr();
+        ctx.write_pages = pages.as_ptr();
+        ctx.host = &SYS_HOST;
+        ctx.user = (&mut st as *mut SysTestState).cast();
+        assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, pc) });
+        (ctx, st.interpret_calls)
+    };
+
+    // 1. Toggle MSR.EE|FP|ME|RI (matches Dolphin 0x2032 -> OSInitContext 0x9032) -> inline, zero traps.
+    let base_msr = MSR_FP | MSR_IR | MSR_DR | MSR_RI; // 0x2032
+    let safe_new = MSR_IR | MSR_DR | MSR_EE | MSR_ME | MSR_RI; // 0x9032: clears FP, sets EE & ME
+    let (ctx, traps) = run(entry, base_msr, safe_new);
+    assert!(traps.is_empty(), "EE/FP/ME/RI mtmsr must not trap: {traps:?}");
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[4], base_msr);
+    assert_eq!(ctx.r[5], 0xDEAD_BEEF);
+    assert_eq!(ctx.r[6], 0x0123_4567);
+    assert_eq!(ctx.r[7], safe_new);
+    assert_eq!(ctx.msr, safe_new);
+
+    // 2. Toggle MSR.DR -> must trap with ctx.msr untouched before callback.
+    let (ctx_dr, traps_dr) = run(entry, base_msr, base_msr & !MSR_DR);
+    assert_eq!(ctx_dr.exit, EXIT_UNWIND);
+    assert_eq!(traps_dr, vec![(entry + 12, mtmsr(3), base_msr)]);
+    assert_eq!(ctx_dr.msr, base_msr);
+
+    // 3. mtmsr with MSR.PR == 1 -> must trap even if only MSR.EE differs.
+    let pr_msr = base_msr | MSR_PR;
+    let (ctx_pr, traps_pr) = run(entry, pr_msr, pr_msr | MSR_EE);
+    assert_eq!(ctx_pr.exit, EXIT_UNWIND);
+    assert_eq!(traps_pr, vec![(entry + 12, mtmsr(3), pr_msr)]);
+    assert_eq!(ctx_pr.msr, pr_msr);
+
+    // 4. Unknown TBR -> must trap via interpret.
+    let (ctx_tb, traps_tb) = run(bad_tbr_entry, base_msr, 0);
+    assert_eq!(ctx_tb.exit, EXIT_UNWIND);
+    assert_eq!(traps_tb, vec![(bad_tbr_entry, mftb(3, 270), base_msr)]);
+}
+
+#[test]
+fn srr0_srr1_rfi_and_mtmsr_clears_fp_guard() {
+    const SPR_SRR0: u32 = 26;
+    const SPR_SRR1: u32 = 27;
+    const fn rfi() -> u32 {
+        xl_form(0, 0, 0, 50, false)
+    }
+
+    let mut b = PpcBuilder::new(BASE);
+    let rfi_entry = b.addr();
+    b.emit(mtspr(SPR_SRR0, 3));
+    b.emit(mtspr(SPR_SRR1, 4));
+    b.emit(mfspr(5, SPR_SRR0));
+    b.emit(mfspr(6, SPR_SRR1));
+    let rfi_pc = b.addr();
+    b.emit(rfi());
+
+    let target_fn = b.addr();
+    b.emit(d_form(14, 7, 0, 42)); // addi r7, r0, 42
+    b.emit(blr());
+
+    // Function that clears MSR.FP inline then executes an FP op (must trap under check_ppc_msr_fp).
+    let mtmsr_fp_entry = b.addr();
+    b.emit(mtmsr(3));
+    let fp_after_pc = b.addr();
+    let fp_after_insn = a_form(63, 3, 1, 2, 0, 21, false); // fadd f3, f1, f2
+    b.emit(fp_after_insn);
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![
+            (rfi_entry, SeedSource::Entry),
+            (target_fn, SeedSource::Entry),
+            (mtmsr_fp_entry, SeedSource::Entry),
+        ],
+    );
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        check_ppc_msr_fp: true,
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    let pages = vec![null_mut::<u8>(); 1 << 20];
+    let run = |pc: u32, init_msr: u32, r3: u32, r4: u32| -> (Ppc32Context, Vec<(u32, u32, u32)>) {
+        let mut st = SysTestState {
+            interpret_calls: Vec::new(),
+            slow_writes: Vec::new(),
+            gp_buf: Vec::new(),
+            gp_base: null_mut(),
+            gp_cursor: null_mut(),
+            gp_flushes: Vec::new(),
+        };
+        let mut ctx = Ppc32Context::gekko_default();
+        ctx.msr = init_msr;
+        ctx.r[3] = r3;
+        ctx.r[4] = r4;
+        ctx.lr = RETURN;
+        ctx.budget = 1000;
+        ctx.read_pages = pages.as_ptr();
+        ctx.write_pages = pages.as_ptr();
+        ctx.host = &SYS_HOST;
+        ctx.user = (&mut st as *mut SysTestState).cast();
+        assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, pc) });
+        (ctx, st.interpret_calls)
+    };
+
+    // 1. Safe inline rfi: toggles EE|FP|ME|RI (0x2032 -> 0x9032), preserves upper bits outside MSR_RFI_MASK, jumps to srr0 & !3.
+    let upper_kept = 0x1000_0000u32; // bit 3 outside 0x87C0_FFFF
+    let start_msr = upper_kept | MSR_FP | MSR_IR | MSR_DR | MSR_RI;
+    let next_srr1 = MSR_IR | MSR_DR | MSR_EE | MSR_ME | MSR_RI; // clears FP, sets EE & ME
+    let (ctx, traps) = run(rfi_entry, start_msr, target_fn | 3, next_srr1);
+    assert!(traps.is_empty(), "safe rfi must not trap: {traps:?}");
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[5], target_fn | 3);
+    assert_eq!(ctx.r[6], next_srr1);
+    assert_eq!(ctx.r[7], 42, "rfi must jump to srr0 & !3");
+    assert_eq!(ctx.msr, upper_kept | next_srr1);
+
+    // 2. rfi changing MSR.DR traps cleanly with ctx.msr untouched.
+    let (ctx_dr, traps_dr) = run(rfi_entry, start_msr, target_fn, MSR_IR);
+    assert_eq!(ctx_dr.exit, EXIT_UNWIND);
+    assert_eq!(traps_dr, vec![(rfi_pc, rfi(), start_msr)]);
+    assert_eq!(ctx_dr.msr, start_msr);
+
+    // 3. rfi with MSR.PR == 1 traps cleanly.
+    let pr_msr = start_msr | MSR_PR;
+    let (ctx_pr, traps_pr) = run(rfi_entry, pr_msr, target_fn, pr_msr);
+    assert_eq!(ctx_pr.exit, EXIT_UNWIND);
+    assert_eq!(traps_pr, vec![(rfi_pc, rfi(), pr_msr)]);
+    assert_eq!(ctx_pr.msr, pr_msr);
+
+    // 4. rfi when MSR.POW == 1 traps cleanly (POW clear is outside MSR_SAFE_INLINE_MASK).
+    let pow_msr = start_msr | MSR_POW;
+    let (ctx_pow, traps_pow) = run(rfi_entry, pow_msr, target_fn, start_msr);
+    assert_eq!(ctx_pow.exit, EXIT_UNWIND);
+    assert_eq!(traps_pow, vec![(rfi_pc, rfi(), pow_msr)]);
+    assert_eq!(ctx_pow.msr, pow_msr);
+
+    // 5. Clearing MSR.FP inline via mtmsr resets fp_checked so following FP op traps.
+    let (ctx_fp, traps_fp) = run(mtmsr_fp_entry, MSR_FP | MSR_IR | MSR_DR, MSR_IR | MSR_DR, 0);
+    assert_eq!(ctx_fp.exit, EXIT_UNWIND);
+    assert_eq!(ctx_fp.msr, MSR_IR | MSR_DR);
+    assert_eq!(traps_fp, vec![(fp_after_pc, fp_after_insn, MSR_IR | MSR_DR)]);
+}
+
+#[test]
+fn check_ppc_msr_fp_aot_cache_and_lazy() {
+    let mut b = PpcBuilder::new(BASE);
+    let int_fn = b.addr();
+    b.emit(d_form(14, 3, 3, 7)); // addi r3, r3, 7
+    b.emit(blr());
+
+    let fp_fn = b.addr();
+    let fp_insn_1 = a_form(63, 3, 1, 2, 0, 21, false); // fadd f3, f1, f2
+    b.emit(d_form(14, 3, 3, 1)); // addi r3, r3, 1 (runs before FP guard)
+    let fp_pc = b.addr();
+    b.emit(fp_insn_1);
+    b.emit(a_form(63, 4, 3, 2, 0, 21, false)); // fadd f4, f3, f2 (same block, 2nd FP op)
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![(int_fn, SeedSource::Entry), (fp_fn, SeedSource::Entry)],
+    );
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        check_ppc_msr_fp: true,
+        ..CompileOptions::default()
+    };
+    let img = compile_ppc32_program(0xCAFE_BEEF, seg.hash(), &prog, &[], opts, |_, _| {});
+    assert_ne!(img.flags & CACHE_FLAG_PPC_MSR_FP, 0);
+
+    // QUENCH01 roundtrip preserves CACHE_FLAG_PPC_MSR_FP.
+    let mut raw_cache = Vec::new();
+    img.write_to(&mut raw_cache).unwrap();
+    let hdr = CompiledImage::read_header(Cursor::new(&raw_cache)).unwrap();
+    assert_ne!(hdr.flags & CACHE_FLAG_PPC_MSR_FP, 0);
+    let aot_loaded = LoadedModule::read_exec(Cursor::new(&raw_cache)).unwrap();
+    assert_ne!(aot_loaded.flags() & CACHE_FLAG_PPC_MSR_FP, 0);
+
+    // Pure-lazy module initialized with CACHE_FLAG_PPC_MSR_FP enforces MSR.FP too.
+    let lazy_loaded = LoadedModule::empty_lazy_for(
+        GuestArch::Ppc32,
+        opts,
+        LazyConfig::default().with_reader(CodeReader::StaticSlice {
+            base: BASE,
+            bytes: Arc::from(seg.bytes.clone()),
+        }),
+    )
+    .unwrap();
+
+    let pages = vec![null_mut::<u8>(); 1 << 20];
+    for (name, module) in [("aot", &aot_loaded), ("lazy", &lazy_loaded)] {
+        let exec = |pc: u32, msr: u32| -> (Ppc32Context, Vec<(u32, u32, u32)>) {
+            let mut st = SysTestState {
+                interpret_calls: Vec::new(),
+                slow_writes: Vec::new(),
+                gp_buf: Vec::new(),
+                gp_base: null_mut(),
+                gp_cursor: null_mut(),
+                gp_flushes: Vec::new(),
+            };
+            let mut ctx = Ppc32Context::gekko_default();
+            ctx.msr = msr;
+            ctx.r[3] = 10;
+            ctx.fpr[1] = [1.5f64, 0.0];
+            ctx.fpr[2] = [2.25f64, 0.0];
+            ctx.lr = RETURN;
+            ctx.budget = 1000;
+            ctx.read_pages = pages.as_ptr();
+            ctx.write_pages = pages.as_ptr();
+            ctx.host = &SYS_HOST;
+            ctx.user = (&mut st as *mut SysTestState).cast();
+            assert!(unsafe { module.enter_pc_ppc32(&mut ctx, pc) }, "{name}: enter failed");
+            (ctx, st.interpret_calls)
+        };
+
+        // Integer-only runs natively even with MSR.FP == 0.
+        let (ci, ti) = exec(int_fn, MSR_IR | MSR_DR);
+        assert!(ti.is_empty(), "{name}: int_fn unexpectedly trapped: {ti:?}");
+        assert_eq!(ci.exit, EXIT_NONE);
+        assert_eq!(ci.r[3], 17);
+
+        // FP function traps at the exact FP instruction PC/opcode when MSR.FP == 0.
+        let (cf0, tf0) = exec(fp_fn, MSR_IR | MSR_DR);
+        assert_eq!(cf0.exit, EXIT_UNWIND, "{name}: fp_fn should trap");
+        assert_eq!(tf0, vec![(fp_pc, fp_insn_1, MSR_IR | MSR_DR)], "{name}");
+        assert_eq!(cf0.r[3], 11, "{name}: integer op before FP guard must run");
+
+        // FP function executes natively when MSR.FP == 1.
+        let (cf1, tf1) = exec(fp_fn, MSR_FP | MSR_IR | MSR_DR);
+        assert!(tf1.is_empty(), "{name}: fp_fn with MSR.FP=1 trapped: {tf1:?}");
+        assert_eq!(cf1.exit, EXIT_NONE);
+        assert_eq!(cf1.r[3], 11);
+        assert_eq!(cf1.fpr[3][0], 3.75);
+        assert_eq!(cf1.fpr[4][0], 6.0);
+    }
+}
+
+#[test]
+fn gx_gather_pipe_fast_path_and_fallbacks() {
+    let mut b = PpcBuilder::new(BASE);
+    let gp_entry = b.addr();
+    // Write 1 + 2 + 4 + 4 + 8 + 8 + 8 = 35 bytes into 0xCC00_8000 (triggers 1 flush at byte 35).
+    b.emit(d_form(38, 4, 3, 0)); // stb r4, 0(r3)      -> 1 byte  (0xAB)
+    b.emit(d_form(44, 5, 3, 0)); // sth r5, 0(r3)      -> 2 bytes (0x1234)
+    b.emit(d_form(36, 6, 3, 0)); // stw r6, 0(r3)      -> 4 bytes (0xDEADBEEF)
+    b.emit(d_form(52, 1, 3, 0)); // stfs f1, 0(r3)     -> 4 bytes (1.5f32)
+    b.emit(d_form(54, 2, 3, 0)); // stfd f2, 0(r3)     -> 8 bytes (2.25f64)
+    // Quantized psq_st via GQR1 (non-zero type triggers PpcHelper -> mem_write* fast path).
+    b.emit(psq_d(60, 3, 3, 0, 1, 0)); // psq_st f3, 0(r3), 0, 1 -> 8 bytes (2x f32)
+    b.emit(d_form(36, 7, 3, 4)); // stw r7, 4(r3)      -> 4 bytes (0xCAFEBABE), total 31 bytes (no flush yet)
+    b.emit(d_form(36, 8, 3, 0)); // stw r8, 0(r3)      -> 4 bytes (0x01020304), total 35 bytes -> flush!
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(seg.clone(), vec![(gp_entry, SeedSource::Entry)]);
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    let pages = vec![null_mut::<u8>(); 1 << 20];
+
+    // 1. Active gather pipe: zero slow_writes, exact BE byte stream, 1 flush at 35 bytes.
+    let mut gp_buf = vec![0u8; 64];
+    let gp_base = gp_buf.as_mut_ptr();
+    let mut st = SysTestState {
+        interpret_calls: Vec::new(),
+        slow_writes: Vec::new(),
+        gp_buf,
+        gp_base,
+        gp_cursor: gp_base,
+        gp_flushes: Vec::new(),
+    };
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[3] = 0xCC00_8000;
+    ctx.r[4] = 0x0000_00AB;
+    ctx.r[5] = 0xFFFF_1234;
+    ctx.r[6] = 0xDEAD_BEEF;
+    ctx.r[7] = 0xCAFE_BABE;
+    ctx.r[8] = 0x0102_0304;
+    ctx.fpr[1] = [1.5f64, 0.0];
+    ctx.fpr[2] = [2.25f64, 0.0];
+    ctx.fpr[3] = [3.5f64, -4.0f64];
+    // GQR1: store type = 4 (u8? no, type 6 = s16, type 0 = float). Use scale=1 with type=0 so GQR != 0 -> helper path!
+    ctx.gqr[1] = 1 << 8;
+    ctx.lr = RETURN;
+    ctx.budget = 1000;
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &SYS_HOST;
+    ctx.user = (&mut st as *mut SysTestState).cast();
+    ctx.gather_pipe_ptr = &mut st.gp_cursor;
+    ctx.gather_pipe_base = &st.gp_base;
+    ctx.gather_pipe_flush = Some(sys_gp_flush);
+    ctx.gather_pipe_user = (&mut st as *mut SysTestState).cast();
+
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, gp_entry) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert!(st.slow_writes.is_empty(), "GP writes must bypass host.write*: {:?}", st.slow_writes);
+    assert_eq!(st.gp_flushes, vec![35], "expected single flush at 35 bytes");
+    assert_eq!(st.gp_cursor, st.gp_base, "flush reset cursor to base");
+
+    let mut expected = Vec::new();
+    expected.push(0xABu8);
+    expected.extend_from_slice(&0x1234u16.to_be_bytes());
+    expected.extend_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+    expected.extend_from_slice(&1.5f32.to_be_bytes());
+    expected.extend_from_slice(&2.25f64.to_be_bytes());
+    expected.extend_from_slice(&3.5f32.to_be_bytes());
+    expected.extend_from_slice(&(-4.0f32).to_be_bytes());
+    expected.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+    expected.extend_from_slice(&0x0102_0304u32.to_be_bytes());
+    assert_eq!(expected.len(), 35);
+    assert_eq!(&st.gp_buf[..35], expected.as_slice());
+
+    // 2. Non-gather-pipe unmapped address falls through to host.write*.
+    st.gp_flushes.clear();
+    ctx.r[3] = 0xCC00_0000;
+    ctx.lr = RETURN;
+    ctx.budget = 1000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, gp_entry) });
+    assert!(st.gp_flushes.is_empty());
+    assert!(!st.slow_writes.is_empty());
+
+    // 3. Null gather_pipe_ptr falls through to host.write*.
+    st.slow_writes.clear();
+    ctx.r[3] = 0xCC00_8000;
+    ctx.gather_pipe_ptr = null_mut();
+    ctx.lr = RETURN;
+    ctx.budget = 1000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, gp_entry) });
+    assert!(!st.slow_writes.is_empty());
+
+    // 4. Null *gather_pipe_base falls through to host.write*.
+    st.slow_writes.clear();
+    let null_base: *mut u8 = null_mut();
+    ctx.gather_pipe_ptr = &mut st.gp_cursor;
+    ctx.gather_pipe_base = &null_base;
+    ctx.lr = RETURN;
+    ctx.budget = 1000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, gp_entry) });
+    assert!(!st.slow_writes.is_empty());
+}
+
+#[test]
+fn discover_switch_table_stops_at_clobbered_index_reg() {
+    let mut b = PpcBuilder::new(BASE);
+    let entry = b.addr();
+    // Unrelated cmplwi r4, 0 BEFORE r4 is overwritten with r3 must NOT cap the jump table to 1 entry.
+    b.emit(cmpl_imm(0, 4, 0));
+    b.emit(d_form(14, 4, 3, 0)); // addi r4, r3, 0 (clobbers r4)
+    b.emit(m_imm(21, 4, 5, 2, 0, 29, false)); // rlwinm r5, r4, 2, 0, 29
+    let lis_idx = b.bytes.len();
+    b.emit(0); // lis r6, hi(table)
+    let ori_idx = b.bytes.len();
+    b.emit(0); // ori r6, r6, lo(table)
+    b.emit(x_form(31, 7, 6, 5, 23, false)); // lwzx r7, r6, r5
+    b.emit(mtspr(SPR_CTR, 7));
+    b.emit(bctr());
+
+    let table_addr = b.addr();
+    let tbl_pos = b.bytes.len();
+    b.emit(0);
+    b.emit(0);
+    b.emit(0);
+
+    let case0 = b.addr();
+    b.emit(d_form(14, 3, 0, 10));
+    b.emit(blr());
+    let case1 = b.addr();
+    b.emit(d_form(14, 3, 0, 20));
+    b.emit(blr());
+    let case2 = b.addr();
+    b.emit(d_form(14, 3, 0, 30));
+    b.emit(blr());
+
+    // Patch lis/ori for table_addr (unsigned ori).
+    let hi = ((table_addr >> 16) & 0xFFFF) as u16;
+    let lo = (table_addr & 0xFFFF) as u16;
+    b.bytes[lis_idx..lis_idx + 4].copy_from_slice(&d_form(15, 6, 0, hi as i16).to_be_bytes());
+    b.bytes[ori_idx..ori_idx + 4].copy_from_slice(&d_uform(24, 6, 6, lo).to_be_bytes());
+    for (i, tgt) in [case0, case1, case2].into_iter().enumerate() {
+        b.bytes[tbl_pos + i * 4..tbl_pos + i * 4 + 4].copy_from_slice(&tgt.to_be_bytes());
+    }
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(seg, vec![(entry, SeedSource::Entry)]);
+    let funcs = quench::arch::ppc32::discover::analyze(&prog);
+    let f = funcs.iter().find(|f| f.entry == entry).expect("entry func");
+    assert!(f.labels.contains(&case0), "missing case0");
+    assert!(f.labels.contains(&case1), "missing case1 (clobbered cmplwi capped switch table!)");
+    assert!(f.labels.contains(&case2), "missing case2 (clobbered cmplwi capped switch table!)");
+}
+
+#[test]
+fn icbi_traps_to_host_while_dcbf_and_sync_nop() {
+    let mut b = PpcBuilder::new(BASE);
+    let entry = b.addr();
+    let dcbf_insn = x_form(31, 0, 3, 4, 86, false);
+    let sync_insn = x_form(31, 0, 0, 0, 598, false);
+    let icbi_insn = x_form(31, 0, 3, 4, 982, false);
+    b.emit(dcbf_insn);
+    b.emit(sync_insn);
+    b.emit(d_form(14, 3, 0, 42)); // addi r3, 0, 42 (runs only if dcbf and sync did not trap)
+    let icbi_pc = b.addr();
+    b.emit(icbi_insn);
+    b.emit(d_form(14, 3, 0, 99)); // not reached when sys_interpret_unwind unwinds
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(seg.clone(), vec![(entry, SeedSource::Entry)]);
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    let pages = vec![null_mut::<u8>(); 1 << 20];
+    let mut st = SysTestState {
+        interpret_calls: Vec::new(),
+        slow_writes: Vec::new(),
+        gp_buf: Vec::new(),
+        gp_base: null_mut(),
+        gp_cursor: null_mut(),
+        gp_flushes: Vec::new(),
+    };
+    let mut ctx = Ppc32Context::gekko_default();
+    let expected_msr = ctx.msr;
+    ctx.r[3] = 0x805B_0000;
+    ctx.r[4] = 0x20;
+    ctx.lr = RETURN;
+    ctx.budget = 1000;
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &SYS_HOST;
+    ctx.user = (&mut st as *mut SysTestState).cast();
+
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, entry) });
+    assert_eq!(ctx.exit, EXIT_UNWIND);
+    assert_eq!(ctx.pc, icbi_pc);
+    assert_eq!(
+        st.interpret_calls,
+        vec![(icbi_pc, icbi_insn, expected_msr)],
+        "expected only icbi to trap to host.interpret (dcbf and sync stay no-ops)"
+    );
+    assert_eq!(ctx.r[3], 42);
 }

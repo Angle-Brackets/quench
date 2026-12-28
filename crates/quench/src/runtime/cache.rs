@@ -27,8 +27,10 @@ pub const CACHE_FLAG_NO_VERIFY_RET: u16 = 1 << 3;
 pub const CACHE_FLAG_NO_STALE: u16 = 1 << 4;
 /// Cache flag indicating PPC32 `x86_64` code uses hardware FMA3 instructions.
 pub const CACHE_FLAG_X64_FMA3: u16 = 1 << 5;
+/// Cache flag indicating PPC32 code checks `MSR.FP` before executing FP instructions.
+pub const CACHE_FLAG_PPC_MSR_FP: u16 = 1 << 6;
 /// Bitmask of all recognized `QUENCH01` cache header flags.
-pub const CACHE_FLAG_KNOWN_MASK: u16 = 0x003F;
+pub const CACHE_FLAG_KNOWN_MASK: u16 = 0x007F;
 
 fn check_host_cpu_features(flags: u16) -> Result<(), String> {
     if (flags & CACHE_FLAG_X64_FMA3) != 0 {

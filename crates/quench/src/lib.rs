@@ -20,7 +20,7 @@ pub use arch::arm32::abi::{
 pub use arch::arm32::{compile_layout, compile_program};
 pub use arch::ppc32::abi::{
     default_ppc32_interpret, default_ppc32_lookup, Ppc32Code, Ppc32Context, Ppc32ExecContext,
-    Ppc32Host, Ppc32OverrideFn,
+    Ppc32Host, Ppc32OverrideFn, MSR_DR, MSR_EE, MSR_FP, MSR_IR, MSR_ME, MSR_POW, MSR_PR, MSR_RI,
 };
 pub use arch::ppc32::{compile_ppc32_layout, compile_ppc32_program};
 pub use arch::GuestArch;
@@ -35,8 +35,8 @@ pub use runtime::{
     call_original, call_original_ppc32, CacheHeader, CodeReader, CompileOptions, CompiledImage,
     ExecBuffer, ExecContext, ICacheSlot, JitSlab, LazyConfig, LazyStats, LoadedModule, MemoryMode,
     OverrideFn, PluginState, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK,
-    CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET, CACHE_FLAG_X64_FMA3,
-    CACHE_MAGIC,
+    CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET, CACHE_FLAG_PPC_MSR_FP,
+    CACHE_FLAG_X64_FMA3, CACHE_MAGIC,
     DEFAULT_MAX_INSNS_PER_FN, DEFAULT_MAX_SLABS, DEFAULT_MAX_SPAN_BYTES, DEFAULT_SLAB_BYTES,
     FORMAT_VERSION, ICACHE_SLOTS, MAX_OVERRIDES, MAX_SLAB_BYTES,
 };

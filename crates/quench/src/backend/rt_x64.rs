@@ -712,40 +712,117 @@ pub(crate) fn emit_runtime_stubs_for(
 
     // 5. Slow write / interpret / VFP helper stubs (input: r10d = arg1, r11d = arg2;
     //    preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15)
-    let emit_slow_write = |buf: &mut X64Buf, fn_off: u16, use_host_mxcsr: bool| -> usize {
-        let start = buf.pos();
-        buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
-        buf.alu_r64_imm32(AluOp::Sub, RSP, 128);
-        buf.str_r64_mem(R10, RSP, 0);
-        buf.str_r64_mem(R11, RSP, 8);
-        for i in 0..VFP_SLOTS as u8 {
-            buf.movsd_store(RSP, 16 + (i as i32) * 8, VFP_BASE_XMM + i);
-        }
-        buf.call_to(sync_out);
-        buf.mov_r64_r64(RDI, RBX);
-        buf.mov_r32_r32(RSI, R10);
-        buf.mov_r32_r32(RDX, R11);
-        if use_host_mxcsr {
-            emit_restore_host_mxcsr_for(buf, abi);
-        }
-        buf.call_mem64(RBX, fn_off as i32);
-        buf.call_to(sync_in);
-        if use_host_mxcsr {
-            emit_sync_mxcsr_from_fpscr_for(buf, abi);
-        }
-        for i in 0..VFP_SLOTS as u8 {
-            buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
-        }
-        buf.ldr_r64_mem(R10, RSP, 0);
-        buf.ldr_r64_mem(R11, RSP, 8);
-        buf.alu_r64_imm32(AluOp::Add, RSP, 128);
-        buf.alu_r64_imm32(AluOp::Add, RSP, 8);
-        buf.ret();
-        start
-    };
-    let slow_write8 = emit_slow_write(buf, abi.fn_slow_write8, true);
-    let slow_write16 = emit_slow_write(buf, abi.fn_slow_write16, true);
-    let slow_write32 = emit_slow_write(buf, abi.fn_slow_write32, true);
+    let emit_slow_write =
+        |buf: &mut X64Buf, fn_off: u16, use_host_mxcsr: bool, gp_width: Option<u8>| -> usize {
+            let start = buf.pos();
+            if abi.guest_arch == GuestArch::Ppc32 {
+                if let Some(width) = gp_width {
+                    // Fast path for GC/Wii GX write-gather pipe (0xCC00_8000 page).
+                    // Preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15.
+                    let mut slow_jumps = Vec::with_capacity(5);
+                    buf.mov_r32_r32(RAX, R10);
+                    and_eax_imm32(buf, 0xFFFF_F000);
+                    cmp_eax_imm32(buf, 0xCC00_8000);
+                    slow_jumps.push(buf.jcc_rel32(cc::NE));
+                    buf.ldr_r64_mem(RCX, RBX, abi.ctx_gather_pipe_ptr as i32);
+                    buf.test_r64_r64(RCX, RCX);
+                    slow_jumps.push(buf.jcc_rel32(cc::Z));
+                    buf.ldr_r64_mem(RDX, RBX, abi.ctx_gather_pipe_base as i32);
+                    buf.test_r64_r64(RDX, RDX);
+                    slow_jumps.push(buf.jcc_rel32(cc::Z));
+                    buf.ldr_r64_mem(RDX, RDX, 0);
+                    buf.test_r64_r64(RDX, RDX);
+                    slow_jumps.push(buf.jcc_rel32(cc::Z));
+                    buf.ldr_r64_mem(RAX, RCX, 0);
+                    buf.test_r64_r64(RAX, RAX);
+                    slow_jumps.push(buf.jcc_rel32(cc::Z));
+
+                    // Write big-endian bytes to *gather_pipe_ptr without mutating R11.
+                    buf.mov_r32_r32(RDX, R11);
+                    match width {
+                        1 => buf.str_r8_mem(RDX, RAX, 0),
+                        2 => {
+                            buf.bswap_r32(RDX);
+                            buf.shift_r32_imm(ShiftOp::Shr, RDX, 16);
+                            buf.str_r16_mem(RDX, RAX, 0);
+                        }
+                        4 => {
+                            buf.bswap_r32(RDX);
+                            buf.str_r32_mem(RDX, RAX, 0);
+                        }
+                        _ => unreachable!(),
+                    }
+                    buf.alu_r64_imm32(AluOp::Add, RAX, width as i32);
+                    buf.str_r64_mem(RAX, RCX, 0);
+                    buf.ldr_r64_mem(RDX, RBX, abi.ctx_gather_pipe_base as i32);
+                    buf.alu_r64_mem(AluOp::Sub, RAX, RDX, 0);
+                    buf.alu_r64_imm32(AluOp::Cmp, RAX, 32);
+                    let j_done = buf.jcc_rel32(cc::B);
+
+                    // Cold flush path (cursor - base >= 32): sync context out/in so a
+                    // flush callback inspecting `ctx` sees fresh state and preserves `R10, R11, XMM3..XMM15`.
+                    // Entry RSP % 16 == 8, so sub 136 aligns RSP % 16 == 0.
+                    buf.alu_r64_imm32(AluOp::Sub, RSP, 136);
+                    buf.str_r64_mem(R10, RSP, 0);
+                    buf.str_r64_mem(R11, RSP, 8);
+                    for i in 0..VFP_SLOTS as u8 {
+                        buf.movsd_store(RSP, 16 + (i as i32) * 8, VFP_BASE_XMM + i);
+                    }
+                    buf.call_to(sync_out);
+                    buf.mov_r64_r64(RDI, RBX);
+                    emit_restore_host_mxcsr_for(buf, abi);
+                    buf.call_mem64(RBX, abi.fn_gather_pipe_flush as i32);
+                    buf.call_to(sync_in);
+                    emit_sync_mxcsr_from_fpscr_for(buf, abi);
+                    for i in 0..VFP_SLOTS as u8 {
+                        buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
+                    }
+                    buf.ldr_r64_mem(R10, RSP, 0);
+                    buf.ldr_r64_mem(R11, RSP, 8);
+                    buf.alu_r64_imm32(AluOp::Add, RSP, 136);
+
+                    let done_pos = buf.pos();
+                    buf.patch_rel32(j_done, done_pos);
+                    buf.ret();
+
+                    let slow_pos = buf.pos();
+                    for j in slow_jumps {
+                        buf.patch_rel32(j, slow_pos);
+                    }
+                }
+            }
+            buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+            buf.alu_r64_imm32(AluOp::Sub, RSP, 128);
+            buf.str_r64_mem(R10, RSP, 0);
+            buf.str_r64_mem(R11, RSP, 8);
+            for i in 0..VFP_SLOTS as u8 {
+                buf.movsd_store(RSP, 16 + (i as i32) * 8, VFP_BASE_XMM + i);
+            }
+            buf.call_to(sync_out);
+            buf.mov_r64_r64(RDI, RBX);
+            buf.mov_r32_r32(RSI, R10);
+            buf.mov_r32_r32(RDX, R11);
+            if use_host_mxcsr {
+                emit_restore_host_mxcsr_for(buf, abi);
+            }
+            buf.call_mem64(RBX, fn_off as i32);
+            buf.call_to(sync_in);
+            if use_host_mxcsr {
+                emit_sync_mxcsr_from_fpscr_for(buf, abi);
+            }
+            for i in 0..VFP_SLOTS as u8 {
+                buf.movsd_load(VFP_BASE_XMM + i, RSP, 16 + (i as i32) * 8);
+            }
+            buf.ldr_r64_mem(R10, RSP, 0);
+            buf.ldr_r64_mem(R11, RSP, 8);
+            buf.alu_r64_imm32(AluOp::Add, RSP, 128);
+            buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+            buf.ret();
+            start
+        };
+    let slow_write8 = emit_slow_write(buf, abi.fn_slow_write8, true, Some(1));
+    let slow_write16 = emit_slow_write(buf, abi.fn_slow_write16, true, Some(2));
+    let slow_write32 = emit_slow_write(buf, abi.fn_slow_write32, true, Some(4));
 
     // 6. Indirect call & indirect jump (uses 8192-slot direct-mapped icache; preserves RDI/RSI/RBP/R13/R8/R9)
     let indirect_call = buf.pos();
@@ -798,7 +875,7 @@ pub(crate) fn emit_runtime_stubs_for(
     buf.ret();
 
     // 7. Interpret stub (input: r10d = addr, r11d = op)
-    let interpret = emit_slow_write(buf, abi.fn_interpret, true);
+    let interpret = emit_slow_write(buf, abi.fn_interpret, true, None);
 
     // 8. Media parallel helper stub (input: eax = packed, r10d = a, r11d = b -> eax = res;
     //    preserves RDI, RSI, RBP, R13, R8, R9, XMM3..XMM15 via sync_out/sync_in + stack spill)
@@ -834,12 +911,12 @@ pub(crate) fn emit_runtime_stubs_for(
 
     // 9. VFP vector & float-to-int helper stubs (input: r10d = packed)
     let vfp_vector = if abi.fn_vfp_vector != 0 {
-        emit_slow_write(buf, abi.fn_vfp_vector, false)
+        emit_slow_write(buf, abi.fn_vfp_vector, false, None)
     } else {
         0
     };
     let vfp_to_int = if abi.fn_vfp_to_int != 0 {
-        emit_slow_write(buf, abi.fn_vfp_to_int, true)
+        emit_slow_write(buf, abi.fn_vfp_to_int, true, None)
     } else {
         0
     };

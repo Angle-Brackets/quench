@@ -32,6 +32,8 @@ pub(crate) struct ContextOffsets {
     pub ctx_write_pages: u16,
     pub ctx_vfp: u16,
     pub ctx_fpscr: u16,
+    pub ctx_gather_pipe_ptr: u16,
+    pub ctx_gather_pipe_base: u16,
 
     pub scratch_fp: i16,
     pub host_mxcsr: i16,
@@ -55,6 +57,7 @@ pub(crate) struct ContextOffsets {
     pub fn_vfp_vector: u16,
     pub fn_vfp_to_int: u16,
     pub fn_ppc_helper: u16,
+    pub fn_gather_pipe_flush: u16,
 }
 
 impl ContextOffsets {
@@ -82,6 +85,8 @@ impl ContextOffsets {
         ctx_write_pages: arm32_offsets::CTX_WRITE_PAGES,
         ctx_vfp: arm32_offsets::CTX_VFP,
         ctx_fpscr: arm32_offsets::CTX_FPSCR,
+        ctx_gather_pipe_ptr: 0,
+        ctx_gather_pipe_base: 0,
 
         scratch_fp: arm32_offsets::SCRATCH_FP,
         host_mxcsr: arm32_offsets::HOST_MXCSR,
@@ -105,11 +110,12 @@ impl ContextOffsets {
         fn_vfp_vector: arm32_offsets::FN_VFP_VECTOR,
         fn_vfp_to_int: arm32_offsets::FN_VFP_TO_INT,
         fn_ppc_helper: 0,
+        fn_gather_pipe_flush: 0,
     };
 
     pub(crate) const PPC32: ContextOffsets = ContextOffsets {
         guest_arch: GuestArch::Ppc32,
-        num_inline_gprs: 54,
+        num_inline_gprs: 59,
         has_thumb: false,
         sync_arm32_pins: false,
         ppc_fpscr_mode: true,
@@ -131,6 +137,8 @@ impl ContextOffsets {
         ctx_write_pages: ppc32_offsets::CTX_WRITE_PAGES,
         ctx_vfp: ppc32_offsets::CTX_FPR_PTR,
         ctx_fpscr: ppc32_offsets::CTX_FPSCR_PTR,
+        ctx_gather_pipe_ptr: ppc32_offsets::CTX_GATHER_PIPE_PTR,
+        ctx_gather_pipe_base: ppc32_offsets::CTX_GATHER_PIPE_BASE,
 
         scratch_fp: ppc32_offsets::SCRATCH_FP,
         host_mxcsr: ppc32_offsets::HOST_MXCSR,
@@ -154,5 +162,6 @@ impl ContextOffsets {
         fn_vfp_vector: 0,
         fn_vfp_to_int: 0,
         fn_ppc_helper: ppc32_offsets::FN_PPC_HELPER,
+        fn_gather_pipe_flush: ppc32_offsets::FN_GATHER_PIPE_FLUSH,
     };
 }

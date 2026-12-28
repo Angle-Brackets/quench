@@ -12,8 +12,8 @@ use crate::arch::arm32::helpers::{
 };
 use crate::arch::ppc32::abi::{Ppc32Context, Ppc32ExecContext, Ppc32OverrideFn};
 use crate::arch::ppc32::helpers::{
-    ppc_do_interpret, ppc_helper, ppc_lookup_body, ppc_slow_read16, ppc_slow_read32,
-    ppc_slow_read8, ppc_slow_write16, ppc_slow_write32, ppc_slow_write8,
+    ppc_do_interpret, ppc_gather_pipe_flush, ppc_helper, ppc_lookup_body, ppc_slow_read16,
+    ppc_slow_read32, ppc_slow_read8, ppc_slow_write16, ppc_slow_write32, ppc_slow_write8,
 };
 #[cfg(not(target_os = "horizon"))]
 use crate::backend::abi::ContextOffsets;
@@ -33,7 +33,7 @@ pub mod lazy;
 pub use cache::{
     CacheHeader, CompiledImage, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED,
     CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET,
-    CACHE_FLAG_X64_FMA3, CACHE_MAGIC, FORMAT_VERSION,
+    CACHE_FLAG_PPC_MSR_FP, CACHE_FLAG_X64_FMA3, CACHE_MAGIC, FORMAT_VERSION,
 };
 pub use exec_buf::ExecBuffer;
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
@@ -99,6 +99,9 @@ pub struct CompileOptions {
     /// Emit hardware VEX FMA3 instructions for PPC32 fused multiply-add on `x86_64`
     /// (falls back to the pure-Rust exact software FMA helper when `false`).
     pub use_x64_fma3: bool,
+    /// Emit per-block `MSR.FP` (`0x2000`) availability checks on PPC32 FP/PS/FPSCR ops
+    /// (traps to `Ppc32Host::interpret` when `MSR.FP == 0`).
+    pub check_ppc_msr_fp: bool,
 }
 
 fn default_use_x64_fma3(target: HostArch) -> bool {
@@ -128,6 +131,7 @@ impl Default for CompileOptions {
             verify_return_pc: true,
             emit_stale_checks: true,
             use_x64_fma3: default_use_x64_fma3(target),
+            check_ppc_msr_fp: false,
         }
     }
 }
@@ -158,11 +162,17 @@ impl CompileOptions {
     }
 
     /// Computes guest-specific `QUENCH01` header flags (adds [`CACHE_FLAG_X64_FMA3`]
-    /// only for PPC32 targeting `x86_64` with `use_x64_fma3 == true`).
+    /// only for PPC32 targeting `x86_64` with `use_x64_fma3 == true`, and
+    /// [`CACHE_FLAG_PPC_MSR_FP`] when `check_ppc_msr_fp == true` on PPC32).
     pub(crate) fn cache_flags_for(&self, guest: GuestArch) -> u16 {
         let mut flags = self.cache_flags();
-        if guest == GuestArch::Ppc32 && self.target == HostArch::X86_64 && self.use_x64_fma3 {
-            flags |= CACHE_FLAG_X64_FMA3;
+        if guest == GuestArch::Ppc32 {
+            if self.target == HostArch::X86_64 && self.use_x64_fma3 {
+                flags |= CACHE_FLAG_X64_FMA3;
+            }
+            if self.check_ppc_msr_fp {
+                flags |= CACHE_FLAG_PPC_MSR_FP;
+            }
         }
         flags
     }
@@ -187,6 +197,7 @@ impl CompileOptions {
             verify_return_pc: false,
             emit_stale_checks: false,
             use_x64_fma3: default_use_x64_fma3(target),
+            check_ppc_msr_fp: false,
         }
     }
 }
@@ -1276,6 +1287,7 @@ impl LoadedModule {
             fn_lookup_body: ppc_lookup_body as *const () as usize,
             fn_interpret: ppc_do_interpret as *const () as usize,
             fn_ppc_helper: ppc_helper as *const () as usize,
+            fn_gather_pipe_flush: ppc_gather_pipe_flush as *const () as usize,
             overrides: self.overrides,
             plugin_state,
             stale_ptr: if self.any_stale {
@@ -1285,6 +1297,7 @@ impl LoadedModule {
             },
             ir_spill: [0; 8],
             soft_fma_args: [0; 6],
+            _pad_exec: 0,
         };
         ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
         ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;

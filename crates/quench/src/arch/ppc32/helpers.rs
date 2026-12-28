@@ -56,6 +56,12 @@ aot_helper_fn!(pub(crate) unsafe fn ppc_do_interpret(ec: *mut Ppc32ExecContext, 
     unsafe { ((*(*ec).ctx.host).interpret)(&mut (*ec).ctx, addr, opcode) };
 });
 
+aot_helper_fn!(pub(crate) unsafe fn ppc_gather_pipe_flush(ec: *mut Ppc32ExecContext) {
+    if let Some(flush) = unsafe { (*ec).ctx.gather_pipe_flush } {
+        unsafe { flush((*ec).ctx.gather_pipe_user) };
+    }
+});
+
 /// PowerPC 32-bit helper operation tags stored in `imm[31:29]`.
 const HELPER_PSQ_LOAD: u32 = 0;
 const HELPER_PSQ_STORE: u32 = 1;

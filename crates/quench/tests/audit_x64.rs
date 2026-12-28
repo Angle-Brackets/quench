@@ -123,7 +123,7 @@ fn locate_stubs_for(
         } else if instr.flow_control() == FlowControl::Return {
             post_enter_rets += 1;
             // ARM32: 11 frame stubs + 9 shift rets + 2 stale_check rets = 22.
-            // PPC32:  9 frame stubs + 9 shift rets + 2 stale_check rets = 20.
+            // PPC32:  9 frame stubs (+ 3 gather-pipe fast-path rets) + 9 shift rets + 2 stale_check rets = 23.
             if post_enter_rets == expected_post_enter_rets {
                 stub_bytes = Some(next_ip as usize);
                 break;
@@ -365,7 +365,7 @@ fn audit_ppc32_x64_image(image: &CompiledImage) -> AuditStats {
         image,
         GuestArch::Ppc32,
         ppc32_offsets::HOST_MXCSR as u64,
-        9,
+        12,
         ppc32_offsets::CTX_PC as u64,
         None,
     )

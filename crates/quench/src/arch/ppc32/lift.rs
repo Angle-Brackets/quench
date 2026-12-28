@@ -14,12 +14,19 @@
 //! - `44..52`: `GQR0..GQR7`
 //! - `52`: `HID2` (`HID2_PSE = 1 << 29`, `HID2_LSQE = 1 << 28`)
 //! - `53`: `FPSCR` (accessed via `IrOp::ReadGuestFpscr` / `IrOp::WriteGuestFpscr` so host MXCSR/FPCR stay synced)
+//! - `54`: `MSR` (`MSR_POW = 1 << 18`, `MSR_EE = 1 << 15`, `MSR_PR = 1 << 14`, `MSR_FP = 1 << 13`, `MSR_ME = 1 << 12`, `MSR_IR = 1 << 5`, `MSR_DR = 1 << 4`, `MSR_RI = 1 << 1`)
+//! - `55`: `TB_LO` (lower 32 bits of timebase, `mftb` TBR 268)
+//! - `56`: `TB_HI` (upper 32 bits of timebase, `mftb` TBR 269)
+//! - `57`: `SRR0` (SPR 26)
+//! - `58`: `SRR1` (SPR 27)
 //!
 //! ## FP register mapping (`f0..f31`, always `double: true`)
 //! - `ps0(fr) = (fr * 2) as u8` (offset `fr * 16` inside `fpr: [[f64; 2]; 32]`)
 //! - `ps1(fr) = (fr * 2 + 1) as u8` (offset `fr * 16 + 8`)
 
-use crate::arch::ppc32::abi::{HID2_PSE, XER_CA, XER_OV};
+use crate::arch::ppc32::abi::{
+    HID2_PSE, MSR_FP, MSR_POW, MSR_PR, MSR_RFI_MASK, MSR_SAFE_INLINE_MASK, XER_CA, XER_OV,
+};
 use crate::arch::ppc32::discover;
 use crate::binary::Segment;
 use crate::ir::{
@@ -34,6 +41,25 @@ const REG_XER: GuestReg = GuestReg(35);
 const REG_CR0: u8 = 36;
 const REG_GQR0: u8 = 44;
 const REG_HID2: GuestReg = GuestReg(52);
+const REG_MSR: GuestReg = GuestReg(54);
+const REG_TB_LO: GuestReg = GuestReg(55);
+const REG_TB_HI: GuestReg = GuestReg(56);
+const REG_SRR0: GuestReg = GuestReg(57);
+const REG_SRR1: GuestReg = GuestReg(58);
+
+#[inline]
+fn is_ppc_fp_insn(insn: u32) -> bool {
+    let op = insn >> 26;
+    match op {
+        4 => ((insn >> 1) & 0x3FF) != 1014,
+        48..=57 | 59..=61 | 63 => true,
+        31 => matches!(
+            (insn >> 1) & 0x3FF,
+            535 | 567 | 599 | 631 | 663 | 695 | 727 | 759 | 983
+        ),
+        _ => false,
+    }
+}
 
 const F64_ONE_HI: u32 = 0x3FF0_0000;
 const F64_HALF_HI: u32 = 0x3FE0_0000;
@@ -101,6 +127,7 @@ pub struct LiftScratch {
     labels: Vec<u32>,
     label_to_block: Vec<(u32, u32)>,
     patches: Vec<PendingPatch>,
+    deferred_traps: Vec<(usize, u32, u32)>,
 }
 
 impl LiftScratch {
@@ -114,6 +141,7 @@ impl LiftScratch {
         self.labels.clear();
         self.label_to_block.clear();
         self.patches.clear();
+        self.deferred_traps.clear();
     }
 }
 
@@ -216,6 +244,9 @@ pub fn lift_function_with_scratch(
         labels: &mut scratch.labels,
         label_to_block: &mut scratch.label_to_block,
         patches: &mut scratch.patches,
+        deferred_traps: &mut scratch.deferred_traps,
+        check_msr_fp: options.check_ppc_msr_fp,
+        fp_checked: false,
         cur_block: 0,
         block_open: false,
         cur_budget_op: None,
@@ -260,6 +291,7 @@ pub fn lift_function_with_scratch(
             lifter.last_cmp = None;
             lifter.last_cr0_res = None;
             lifter.known_single_fp = 0;
+            lifter.fp_checked = false;
             if addr == entry && !stale_emitted && options.emit_stale_checks {
                 arena.push_op(IrOp::StaleCheck { guest_pc: entry });
                 stale_emitted = true;
@@ -304,6 +336,17 @@ pub fn lift_function_with_scratch(
     }
     lifter.finalize_budget(arena);
 
+    for (br_idx, trap_pc, trap_insn) in lifter.deferred_traps.drain(..) {
+        let trap_bb = arena.begin_block(trap_pc, false);
+        arena.guest_to_block.pop();
+        arena.push_op(IrOp::Interpret { guest_pc: trap_pc, opcode: trap_insn });
+        arena.end_block(trap_bb);
+        match &mut arena.ops[br_idx] {
+            IrOp::BranchZero { target_block, .. } => *target_block = trap_bb,
+            other => panic!("PPC32 lifter internal error: bad deferred trap op {other:?}"),
+        }
+    }
+
     lifter.label_to_block.sort_unstable_by_key(|&(pc, _)| pc);
     for patch in lifter.patches.iter() {
         let Ok(pos) = lifter
@@ -338,6 +381,9 @@ struct Lifter<'a> {
     labels: &'a [u32],
     label_to_block: &'a mut Vec<(u32, u32)>,
     patches: &'a mut Vec<PendingPatch>,
+    deferred_traps: &'a mut Vec<(usize, u32, u32)>,
+    check_msr_fp: bool,
+    fp_checked: bool,
     cur_block: u32,
     block_open: bool,
     cur_budget_op: Option<usize>,
@@ -612,6 +658,7 @@ impl<'a> Lifter<'a> {
         self.last_cmp = None;
         self.last_cr0_res = None;
         self.known_single_fp = 0;
+        self.fp_checked = false;
     }
 
     #[inline]
@@ -631,6 +678,27 @@ impl<'a> Lifter<'a> {
         self.last_cmp = None;
         self.last_cr0_res = None;
         self.known_single_fp = 0;
+        self.fp_checked = false;
+    }
+
+    fn emit_msr_fp_guard(&mut self, arena: &mut IrArena, pc: u32, insn: u32) {
+        let msr = self.emit_read_reg(arena, REG_MSR);
+        let fp_bit = self.emit_alu_imm(arena, AluOp::And, msr, MSR_FP as i32, FlagMask::NONE);
+        let br_idx = arena.ops.len();
+        arena.push_op(IrOp::BranchZero {
+            src: fp_bit,
+            invert: false,
+            width: IrWidth::W32,
+            target_block: 0,
+            fallthrough_block: 0,
+        });
+        self.close_block(arena);
+        let cont_bb = self.begin_synthetic_block(arena, pc);
+        if let IrOp::BranchZero { fallthrough_block, .. } = &mut arena.ops[br_idx] {
+            *fallthrough_block = cont_bb;
+        }
+        self.deferred_traps.push((br_idx, pc, insn));
+        self.fp_checked = true;
     }
 
     #[inline]
@@ -1482,6 +1550,9 @@ impl<'a> Lifter<'a> {
     /// Lowers a single 32-bit big-endian PPC32 instruction. Returns `true` if control
     /// may fall through inside the currently open basic block.
     fn lower_insn(&mut self, arena: &mut IrArena, pc: u32, insn: u32, next_is_label: bool) -> bool {
+        if self.check_msr_fp && !self.fp_checked && is_ppc_fp_insn(insn) {
+            self.emit_msr_fp_guard(arena, pc, insn);
+        }
         let op = insn >> 26;
         let rd = ((insn >> 21) & 0x1F) as u8;
         let ra = ((insn >> 16) & 0x1F) as u8;
@@ -1696,6 +1767,7 @@ impl<'a> Lifter<'a> {
                         false
                     } else {
                         let cont_bb = self.begin_synthetic_block(arena, next_pc);
+                        self.fp_checked = false;
                         if let IrOp::BranchZero { fallthrough_block, .. } = &mut arena.ops[br_idx] {
                             *fallthrough_block = cont_bb;
                         }
@@ -1744,6 +1816,7 @@ impl<'a> Lifter<'a> {
                 arena.push_op(IrOp::Svc { next_pc, imm: 0 });
                 self.last_cmp = None;
                 self.last_cr0_res = None;
+                self.fp_checked = false;
                 false
             }
             18 => {
@@ -2140,6 +2213,8 @@ impl<'a> Lifter<'a> {
                         });
                         self.last_cmp = None;
                         self.last_cr0_res = None;
+                        self.known_single_fp = 0;
+                        self.fp_checked = false;
                         return true;
                     } else if is_ctr {
                         arena.push_op(IrOp::JumpIndirect { target: masked });
@@ -2253,6 +2328,7 @@ impl<'a> Lifter<'a> {
                         false
                     } else {
                         let cont_bb = self.begin_synthetic_block(arena, next_pc);
+                        self.fp_checked = false;
                         if let IrOp::Branch { target_block } = &mut arena.ops[j_after] {
                             *target_block = cont_bb;
                         }
@@ -2286,6 +2362,72 @@ impl<'a> Lifter<'a> {
                         true
                     }
                 }
+            }
+            50 => {
+                // rfi — inline when MSR.PR == 0 and only MSR.EE|FP|ME|RI change; trap otherwise.
+                let old_msr = self.emit_read_reg(arena, REG_MSR);
+                let srr1 = self.emit_read_reg(arena, REG_SRR1);
+                let kept = self.emit_alu_imm(
+                    arena,
+                    AluOp::And,
+                    old_msr,
+                    (!(MSR_RFI_MASK | MSR_POW)) as i32,
+                    FlagMask::NONE,
+                );
+                let from_srr1 =
+                    self.emit_alu_imm(arena, AluOp::And, srr1, MSR_RFI_MASK as i32, FlagMask::NONE);
+                let new_msr = self.emit_alu(arena, AluOp::Or, kept, from_srr1, FlagMask::NONE);
+                let diff = self.emit_alu(arena, AluOp::Xor, old_msr, new_msr, FlagMask::NONE);
+                let bad = self.emit_alu_imm(
+                    arena,
+                    AluOp::And,
+                    diff,
+                    (!MSR_SAFE_INLINE_MASK) as i32,
+                    FlagMask::NONE,
+                );
+                let priv_bit =
+                    self.emit_alu_imm(arena, AluOp::And, old_msr, MSR_PR as i32, FlagMask::NONE);
+                let trap_cond = self.emit_alu(arena, AluOp::Or, bad, priv_bit, FlagMask::NONE);
+                let br_idx = arena.ops.len();
+                arena.push_op(IrOp::BranchZero {
+                    src: trap_cond,
+                    invert: true,
+                    width: IrWidth::W32,
+                    target_block: 0,
+                    fallthrough_block: 0,
+                });
+                self.close_block(arena);
+
+                let cont_bb = self.begin_synthetic_block(arena, pc);
+                if let IrOp::BranchZero { fallthrough_block, .. } = &mut arena.ops[br_idx] {
+                    *fallthrough_block = cont_bb;
+                }
+                self.deferred_traps.push((br_idx, pc, insn));
+                let old_msr_h = self.emit_read_reg(arena, REG_MSR);
+                let srr1_h = self.emit_read_reg(arena, REG_SRR1);
+                let kept_h = self.emit_alu_imm(
+                    arena,
+                    AluOp::And,
+                    old_msr_h,
+                    (!(MSR_RFI_MASK | MSR_POW)) as i32,
+                    FlagMask::NONE,
+                );
+                let from_srr1_h = self.emit_alu_imm(
+                    arena,
+                    AluOp::And,
+                    srr1_h,
+                    MSR_RFI_MASK as i32,
+                    FlagMask::NONE,
+                );
+                let new_msr_h = self.emit_alu(arena, AluOp::Or, kept_h, from_srr1_h, FlagMask::NONE);
+                self.emit_write_reg(arena, REG_MSR, new_msr_h);
+                let srr0 = self.emit_read_reg(arena, REG_SRR0);
+                let target = self.emit_alu_imm(arena, AluOp::And, srr0, !3, FlagMask::NONE);
+                arena.push_op(IrOp::JumpIndirect { target });
+                self.last_cmp = None;
+                self.last_cr0_res = None;
+                self.fp_checked = false;
+                false
             }
             150 => {
                 // isync
@@ -2803,9 +2945,15 @@ impl<'a> Lifter<'a> {
                 self.last_cr0_res = None;
                 return true;
             }
-            54 | 86 | 246 | 278 | 470 | 598 | 854 | 982 => {
+            54 | 86 | 246 | 278 | 470 | 598 | 854 => {
                 arena.push_op(IrOp::Nop);
                 return true;
+            }
+            982 => {
+                // icbi: trap to host so emulators / overlay loaders can invalidate icache & SMC state.
+                self.emit_interpret(arena, pc, insn);
+                self.last_was_interpret = true;
+                return false;
             }
             // --- SPRs (split halves: low 5 bits at 20..16, high 5 bits at 15..11) ---
             339 | 467 => {
@@ -2814,6 +2962,8 @@ impl<'a> Lifter<'a> {
                     1 => REG_XER,
                     8 => REG_LR,
                     9 => REG_CTR,
+                    26 => REG_SRR0,
+                    27 => REG_SRR1,
                     912..=919 => gqr_reg((spr - 912) as u8),
                     920 => REG_HID2,
                     _ => {
@@ -2831,11 +2981,62 @@ impl<'a> Lifter<'a> {
                 }
                 return true;
             }
+            83 => {
+                // mfmsr rD
+                let v = self.emit_read_reg(arena, REG_MSR);
+                self.emit_write_gpr(arena, rd, v);
+                return true;
+            }
+            146 => {
+                // mtmsr rS — update inline when MSR.PR == 0 and only MSR.EE|FP|ME|RI change; trap otherwise.
+                let old_msr = self.emit_read_reg(arena, REG_MSR);
+                let new_msr = self.emit_read_gpr(arena, rd);
+                let diff = self.emit_alu(arena, AluOp::Xor, old_msr, new_msr, FlagMask::NONE);
+                let bad = self.emit_alu_imm(
+                    arena,
+                    AluOp::And,
+                    diff,
+                    (!MSR_SAFE_INLINE_MASK) as i32,
+                    FlagMask::NONE,
+                );
+                let priv_bit =
+                    self.emit_alu_imm(arena, AluOp::And, old_msr, MSR_PR as i32, FlagMask::NONE);
+                let trap_cond = self.emit_alu(arena, AluOp::Or, bad, priv_bit, FlagMask::NONE);
+                let br_idx = arena.ops.len();
+                arena.push_op(IrOp::BranchZero {
+                    src: trap_cond,
+                    invert: true,
+                    width: IrWidth::W32,
+                    target_block: 0,
+                    fallthrough_block: 0,
+                });
+                self.close_block(arena);
+
+                let cont_bb = self.begin_synthetic_block(arena, pc.wrapping_add(4));
+                if let IrOp::BranchZero { fallthrough_block, .. } = &mut arena.ops[br_idx] {
+                    *fallthrough_block = cont_bb;
+                }
+                self.deferred_traps.push((br_idx, pc, insn));
+                let new_msr_hot = self.emit_read_gpr(arena, rd);
+                self.emit_write_reg(arena, REG_MSR, new_msr_hot);
+                self.fp_checked = false;
+                return true;
+            }
             371 => {
-                // mftb
-                self.emit_interpret(arena, pc, insn);
-                self.last_was_interpret = true;
-                return false;
+                // mftb rD, TBR
+                let tbr = ((insn >> 16) & 0x1F) | (((insn >> 11) & 0x1F) << 5);
+                let reg = match tbr {
+                    268 => REG_TB_LO,
+                    269 => REG_TB_HI,
+                    _ => {
+                        self.emit_interpret(arena, pc, insn);
+                        self.last_was_interpret = true;
+                        return false;
+                    }
+                };
+                let v = self.emit_read_reg(arena, reg);
+                self.emit_write_gpr(arena, rd, v);
+                return true;
             }
             _ => {}
         }

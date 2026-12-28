@@ -309,13 +309,13 @@ fn insn_clobbers_gpr(insn: u32, reg: u32) -> bool {
             let xo10 = (insn >> 1) & 0x3FF;
             let xo9 = (insn >> 1) & 0x1FF;
             match xo10 {
-                0 | 32 | 4 | 144 | 150 | 151 | 215 | 407 | 662 | 918 | 535 | 599 | 663 | 727
-                | 983 | 1014 | 54 | 86 | 246 | 278 | 470 | 598 | 854 | 982 | 467 => false,
+                0 | 32 | 4 | 144 | 146 | 150 | 151 | 215 | 407 | 662 | 918 | 535 | 599 | 663
+                | 727 | 983 | 1014 | 54 | 86 | 246 | 278 | 470 | 598 | 854 | 982 | 467 => false,
                 183 | 247 | 439 | 567 | 631 | 695 | 759 => ra != 0 && ra == reg,
                 55 | 119 | 311 | 375 => rd == reg || (ra != 0 && ra == reg),
                 28 | 444 | 316 | 476 | 124 | 284 | 60 | 412 | 954 | 922 | 26 | 24 | 536 | 792
                 | 824 => ra == reg,
-                19 | 339 | 371 | 75 | 11 | 23 | 87 | 279 | 343 | 534 | 790 | 20 => rd == reg,
+                19 | 83 | 339 | 371 | 75 | 11 | 23 | 87 | 279 | 343 | 534 | 790 | 20 => rd == reg,
                 _ if matches!(
                     xo9,
                     266 | 10 | 138 | 202 | 234 | 40 | 8 | 136 | 200 | 232 | 104 | 235 | 491 | 459
@@ -449,6 +449,8 @@ fn find_switch_table(
                 bound = Some((limit as usize).saturating_add(1));
                 break;
             }
+        } else if insn_clobbers_gpr(insn, tracked_idx) {
+            break;
         }
     }
 
@@ -705,7 +707,10 @@ impl<'a> Analyzer<'a> {
                             };
                             let is_code = |addr: u32| -> bool {
                                 word_idx_of(addr).is_some_and(|i| {
-                                    self.code_bits.contains(i) || self.seen_bits.contains(i)
+                                    self.code_bits.contains(i)
+                                        || self.seen_bits.contains(i)
+                                        || self.entry_bits.contains(i)
+                                        || self.seed_bits.contains(i)
                                 })
                             };
                             let mut is_valid_target = |addr: u32| -> bool {

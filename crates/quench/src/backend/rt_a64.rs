@@ -555,8 +555,81 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
     let slow_read32 = emit_slow_read(buf, abi.fn_slow_read32);
 
     // 5. Slow memory write stubs (input: w16 = addr, w26 = val; preserves x27 & NZCV)
-    let emit_slow_write = |buf: &mut CodeBuf, fn_off: u16| -> usize {
+    let emit_slow_write = |buf: &mut CodeBuf, fn_off: u16, gp_width: Option<u8>| -> usize {
         let start = buf.pos();
+        if abi.guest_arch == GuestArch::Ppc32 {
+            if let Some(width) = gp_width {
+                // Fast path for GC/Wii GX write-gather pipe (0xCC00_8000 page).
+                // Preserves x19..x29 (except x23 NZCV scratch), x30, d8..d15, and NZCV.
+                buf.emit(a64::mrs_nzcv(23));
+                buf.emit(a64::and32_imm(0, 16, 0xFFFF_F000).unwrap());
+                buf.mov_imm32(1, 0xCC00_8000);
+                buf.emit(a64::cmp32_reg(0, 1));
+                let j_slow_page = buf.emit(a64::nop());
+                buf.emit(a64::ldr64_uoff(0, 19, abi.ctx_gather_pipe_ptr));
+                let j_slow_ptr = buf.emit(a64::nop());
+                buf.emit(a64::ldr64_uoff(1, 19, abi.ctx_gather_pipe_base));
+                let j_slow_base = buf.emit(a64::nop());
+                buf.emit(a64::ldr64_uoff(2, 1, 0));
+                let j_slow_base_val = buf.emit(a64::nop());
+                buf.emit(a64::ldr64_uoff(17, 0, 0));
+                let j_slow_cur_val = buf.emit(a64::nop());
+
+                match width {
+                    1 => {
+                        buf.emit(a64::strb_uoff(26, 17, 0));
+                    }
+                    2 => {
+                        buf.emit(a64::rev16_32(3, 26));
+                        buf.emit(a64::strh_uoff(3, 17, 0));
+                    }
+                    4 => {
+                        buf.emit(a64::rev32(3, 26));
+                        buf.emit(a64::str32_uoff(3, 17, 0));
+                    }
+                    _ => unreachable!(),
+                }
+                buf.emit(a64::add64_imm(17, 17, width as u16, false));
+                buf.emit(a64::str64_uoff(17, 0, 0));
+                buf.emit(a64::sub64_reg(17, 17, 2, Shift::Lsl, 0));
+                buf.emit(a64::subs64_imm(ZR, 17, 32, false));
+                let j_done = buf.emit(a64::nop());
+
+                // Cold flush path (cursor - base >= 32): restore NZCV so sync_out saves it.
+                buf.emit(a64::msr_nzcv(23));
+                buf.emit(a64::stp64_pre(29, 30, SP, -16));
+                buf.emit(a64::mov_sp(29, SP));
+                bl_to(buf, sync_out);
+                buf.emit(a64::mov64(0, 19));
+                buf.emit(a64::ldr64_uoff(16, 19, abi.fn_gather_pipe_flush));
+                buf.emit(a64::blr(16));
+                bl_to(buf, sync_in);
+                buf.emit(a64::ldp64_post(29, 30, SP, 16));
+                buf.emit(a64::ret());
+
+                let done_pos = buf.pos();
+                buf.patch(j_done, a64::b_cond(cond::LO, done_pos as i32 - j_done as i32));
+                buf.emit(a64::msr_nzcv(23));
+                buf.emit(a64::ret());
+
+                let slow_pos = buf.pos();
+                buf.patch(
+                    j_slow_page,
+                    a64::b_cond(cond::NE, slow_pos as i32 - j_slow_page as i32),
+                );
+                buf.patch(j_slow_ptr, a64::cbz64(0, slow_pos as i32 - j_slow_ptr as i32));
+                buf.patch(j_slow_base, a64::cbz64(1, slow_pos as i32 - j_slow_base as i32));
+                buf.patch(
+                    j_slow_base_val,
+                    a64::cbz64(2, slow_pos as i32 - j_slow_base_val as i32),
+                );
+                buf.patch(
+                    j_slow_cur_val,
+                    a64::cbz64(17, slow_pos as i32 - j_slow_cur_val as i32),
+                );
+                buf.emit(a64::msr_nzcv(23));
+            }
+        }
         buf.emit(a64::stp64_pre(29, 30, SP, -32));
         buf.emit(a64::mov_sp(29, SP));
         buf.emit(a64::stp32_off(16, 26, SP, 16));
@@ -570,9 +643,9 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
         buf.emit(a64::ret());
         start
     };
-    let slow_write8 = emit_slow_write(buf, abi.fn_slow_write8);
-    let slow_write16 = emit_slow_write(buf, abi.fn_slow_write16);
-    let slow_write32 = emit_slow_write(buf, abi.fn_slow_write32);
+    let slow_write8 = emit_slow_write(buf, abi.fn_slow_write8, Some(1));
+    let slow_write16 = emit_slow_write(buf, abi.fn_slow_write16, Some(2));
+    let slow_write32 = emit_slow_write(buf, abi.fn_slow_write32, Some(4));
 
     // 6. Indirect call & indirect jump (uses 8192-slot direct-mapped icache!)
     let indirect_call = buf.pos();
@@ -624,7 +697,7 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
     buf.emit(a64::ret());
 
     // 7. Interpret stub (input: w16 = addr, w26 = op)
-    let interpret = emit_slow_write(buf, abi.fn_interpret);
+    let interpret = emit_slow_write(buf, abi.fn_interpret, None);
 
     // 8. Media parallel helper stub (input: w16 = packed, w17 = a, w26 = b; output: w26 = res)
     let media_parallel = if abi.fn_media_parallel != 0 {
@@ -651,7 +724,7 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
 
     // 9. VFP short-vector helper stub (input: w16 = packed_vfp)
     let vfp_vector = if abi.fn_vfp_vector != 0 {
-        emit_slow_write(buf, abi.fn_vfp_vector)
+        emit_slow_write(buf, abi.fn_vfp_vector, None)
     } else {
         0
     };
