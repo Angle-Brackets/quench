@@ -1972,8 +1972,8 @@ fn analyze_self_loop(
             }
             IrOp::Alu { op: aop, width, set_flags, .. } => {
                 if matches!(aop, AluOp::Cmp) && matches!(width, IrWidth::W8 | IrWidth::W16) {
-                    extra_pool_needed = extra_pool_needed.max(2);
-                } else if matches!(aop, AluOp::Bic) {
+                    extra_pool_needed = extra_pool_needed.max(3);
+                } else {
                     extra_pool_needed = extra_pool_needed.max(1);
                 }
                 if !set_flags.is_empty() && fused_flag_op_rel != Some(rel) {
@@ -2062,12 +2062,11 @@ fn analyze_self_loop(
     if unique_unpinned > avail_pool {
         extra_pool_needed = extra_pool_needed.max(1);
     }
-    let max_regs = if is_pure_alu && extra_pool_needed == 0 {
-        4.min(avail_pool)
-    } else if unique_unpinned > avail_pool && !is_pure_alu {
-        avail_pool.saturating_sub(extra_pool_needed.max(2)).min(2)
+    let min_spare = extra_pool_needed.max(1);
+    let max_regs = if unique_unpinned > avail_pool && !is_pure_alu {
+        avail_pool.saturating_sub(min_spare.max(2)).min(2)
     } else {
-        avail_pool.saturating_sub(extra_pool_needed).min(3)
+        avail_pool.saturating_sub(min_spare).min(3)
     };
 
     if has_vfp_vec_guard {
@@ -2147,7 +2146,7 @@ fn analyze_self_loop(
     let vfp_ptr_reg = if !seen_fp_scratch.is_empty()
         && !has_write_fpscr
         && !has_page_table_mem
-        && avail_pool > hot_gprs_out.len() + extra_pool_needed
+        && avail_pool > hot_gprs_out.len() + min_spare
     {
         [R11, R10, RDX, RCX]
             .into_iter()
@@ -10331,6 +10330,84 @@ mod tests {
             &func,
             CompileOptions::default(),
             RegCacheConfig::x86_64_arm32(),
+        );
+        assert_eq!(img.host_arch, HostArch::X86_64);
+        assert!(!img.code.is_empty());
+    }
+
+    #[test]
+    fn ppc32_pure_alu_self_loop_reserves_scratch_gpr() {
+        // Regression test for TTYD `main.dol` compile panic: a pure-ALU self-loop touching
+        // 4 unpinned GPRs previously locked all 4 dynamic pool GPRs (R10/R11/RDX/RCX),
+        // exhausting unlocked scratch regs on a depth-2 `Alu` expression.
+        let mut func = IrFunction::new();
+        func.entry_guest_pc = 0x8000_3100;
+        let b0 = func.begin_block(0x8000_3100, false);
+        let r7 = func.alloc_vreg();
+        let r8 = func.alloc_vreg();
+        let r9 = func.alloc_vreg();
+        let r10 = func.alloc_vreg();
+        let s0 = func.alloc_vreg();
+        let s1 = func.alloc_vreg();
+        let x = func.alloc_vreg();
+        let dec = func.alloc_vreg();
+
+        func.push_op(IrOp::ReadGuestGpr { dst: r7, reg: GuestReg(7) });
+        func.push_op(IrOp::ReadGuestGpr { dst: r8, reg: GuestReg(8) });
+        func.push_op(IrOp::ReadGuestGpr { dst: r9, reg: GuestReg(9) });
+        func.push_op(IrOp::ReadGuestGpr { dst: r10, reg: GuestReg(10) });
+        func.push_op(IrOp::Alu {
+            dst: s0,
+            op: AluOp::Add,
+            lhs: r7,
+            rhs: r8,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        func.push_op(IrOp::Alu {
+            dst: s1,
+            op: AluOp::Add,
+            lhs: r9,
+            rhs: r10,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        func.push_op(IrOp::Alu {
+            dst: x,
+            op: AluOp::Xor,
+            lhs: s0,
+            rhs: s1,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NONE,
+        });
+        func.push_op(IrOp::WriteGuestGpr { reg: GuestReg(7), src: x });
+        func.push_op(IrOp::AluImm {
+            dst: dec,
+            op: AluOp::Sub,
+            lhs: r10,
+            imm: 1,
+            width: IrWidth::W32,
+            set_flags: FlagMask::NZ,
+        });
+        func.push_op(IrOp::WriteGuestGpr { reg: GuestReg(10), src: dec });
+        func.push_op(IrOp::BranchCond {
+            cond: IrCond::Ne,
+            target_block: b0,
+            fallthrough_block: b0 + 1,
+        });
+        func.end_block(b0);
+
+        let b1 = func.begin_block(0x8000_3120, false);
+        let lr = func.alloc_vreg();
+        func.push_op(IrOp::ReadGuestGpr { dst: lr, reg: GuestReg(33) });
+        func.push_op(IrOp::Return { target: lr });
+        func.end_block(b1);
+
+        func.compute_preds_and_loops();
+        let img = compile_ir_function_x64(
+            &func,
+            CompileOptions::default(),
+            RegCacheConfig::x86_64_ppc32(),
         );
         assert_eq!(img.host_arch, HostArch::X86_64);
         assert!(!img.code.is_empty());
