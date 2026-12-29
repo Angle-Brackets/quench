@@ -267,6 +267,7 @@ impl BinaryImage {
             text: self.text,
             seeds,
             slots: None,
+            yield_pcs: Vec::new(),
         }
     }
 }
@@ -288,10 +289,20 @@ pub struct Program {
     pub text: Segment,
     pub seeds: Vec<(u32, SeedSource)>,
     pub slots: Option<BTreeSet<u32>>,
+    /// Optional aligned guest PCs where explicit branches (`b`/`bc`) exit with
+    /// [`crate::EXIT_BUDGET`] so the host can fast-forward idle/wait loops.
+    pub yield_pcs: Vec<u32>,
 }
 
 impl Program {
     pub fn new(text: Segment, seeds: Vec<(u32, SeedSource)>) -> Self {
-        Self { text, seeds, slots: None }
+        Self { text, seeds, slots: None, yield_pcs: Vec::new() }
+    }
+
+    /// Configures guest PCs where explicit branches yield back to the host
+    /// with `EXIT_BUDGET` and `ctx.pc == target`.
+    pub fn with_yield_pcs(mut self, pcs: impl Into<Vec<u32>>) -> Self {
+        self.yield_pcs = pcs.into();
+        self
     }
 }

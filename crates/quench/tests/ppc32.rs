@@ -3908,3 +3908,460 @@ fn icbi_traps_to_host_while_dcbf_and_sync_nop() {
     );
     assert_eq!(ctx.r[3], 42);
 }
+
+struct StraddleState {
+    slow_reads: Vec<(u32, u8)>,
+    slow_writes: Vec<(u32, u32, u8)>,
+}
+unsafe extern "C" fn straddle_r8(ctx: *mut Ppc32Context, addr: u32) -> u8 {
+    let st = unsafe { &mut *((*ctx).user as *mut StraddleState) };
+    st.slow_reads.push((addr, 1));
+    0x5A
+}
+unsafe extern "C" fn straddle_r16(ctx: *mut Ppc32Context, addr: u32) -> u16 {
+    let st = unsafe { &mut *((*ctx).user as *mut StraddleState) };
+    st.slow_reads.push((addr, 2));
+    0x1234
+}
+unsafe extern "C" fn straddle_r32(ctx: *mut Ppc32Context, addr: u32) -> u32 {
+    let st = unsafe { &mut *((*ctx).user as *mut StraddleState) };
+    st.slow_reads.push((addr, 4));
+    0x89AB_CDEF
+}
+unsafe extern "C" fn straddle_w8(ctx: *mut Ppc32Context, addr: u32, val: u8) {
+    let st = unsafe { &mut *((*ctx).user as *mut StraddleState) };
+    st.slow_writes.push((addr, val as u32, 1));
+}
+unsafe extern "C" fn straddle_w16(ctx: *mut Ppc32Context, addr: u32, val: u16) {
+    let st = unsafe { &mut *((*ctx).user as *mut StraddleState) };
+    st.slow_writes.push((addr, val as u32, 2));
+}
+unsafe extern "C" fn straddle_w32(ctx: *mut Ppc32Context, addr: u32, val: u32) {
+    let st = unsafe { &mut *((*ctx).user as *mut StraddleState) };
+    st.slow_writes.push((addr, val, 4));
+}
+static STRADDLE_HOST: Ppc32Host = Ppc32Host {
+    read8: straddle_r8,
+    read16: straddle_r16,
+    read32: straddle_r32,
+    write8: straddle_w8,
+    write16: straddle_w16,
+    write32: straddle_w32,
+    interpret: sys_interpret_unwind,
+    lookup: quench::default_ppc32_lookup,
+};
+
+#[test]
+fn pagetable_slow_stubs_inline_straddling_page_group() {
+    let mut b = PpcBuilder::new(BASE);
+    let grp_fn = b.addr();
+    // Straddles 4 KiB boundary when r3 = HEAP + 0x0FF8: each individual member fits in its page.
+    b.emit(d_form(32, 4, 3, 0)); // lwz r4, 0(r3)   @ 0x0FF8 (page 0)
+    b.emit(d_form(40, 5, 3, 4)); // lhz r5, 4(r3)   @ 0x0FFC (page 0)
+    b.emit(d_form(34, 6, 3, 7)); // lbz r6, 7(r3)   @ 0x0FFF (page 0)
+    b.emit(d_form(32, 7, 3, 8)); // lwz r7, 8(r3)   @ 0x1000 (page 1)
+    b.emit(d_form(40, 8, 3, 12)); // lhz r8, 12(r3) @ 0x1004 (page 1)
+    b.emit(d_form(34, 9, 3, 15)); // lbz r9, 15(r3) @ 0x1007 (page 1)
+    b.emit(d_form(36, 4, 3, 16)); // stw r4, 16(r3) @ 0x1008 (page 1)
+    b.emit(d_form(44, 5, 3, 2)); // sth r5, 2(r3)   @ 0x0FFA (page 0) -> overwrites half
+    b.emit(d_form(38, 6, 3, 14)); // stb r6, 14(r3) @ 0x1006 (page 1)
+    b.emit(d_form(36, 7, 3, 20)); // stw r7, 20(r3) @ 0x100C (page 1)
+    b.emit(d_form(44, 8, 3, 24)); // sth r8, 24(r3) @ 0x1010 (page 1)
+    b.emit(d_form(38, 9, 3, 6)); // stb r9, 6(r3)   @ 0x0FFE (page 0)
+    b.emit(blr());
+
+    // Single-word cross-page access & unmapped access must still invoke host callbacks.
+    let miss_fn = b.addr();
+    b.emit(d_form(32, 4, 3, 0)); // lwz r4, 0(r3)
+    b.emit(d_form(36, 4, 3, 0)); // stw r4, 0(r3)
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![(grp_fn, SeedSource::Entry), (miss_fn, SeedSource::Entry)],
+    );
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        memory_mode: MemoryMode::PageTable,
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    let mut ram = vec![0u8; 0x2000];
+    ram[0x0FF8..0x0FFC].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+    ram[0x0FFC..0x0FFE].copy_from_slice(&0x5566u16.to_be_bytes());
+    ram[0x0FFF] = 0x77;
+    ram[0x1000..0x1004].copy_from_slice(&0x8899_AABBu32.to_be_bytes());
+    ram[0x1004..0x1006].copy_from_slice(&0xCCDDu16.to_be_bytes());
+    ram[0x1007] = 0xEE;
+    let mut pages = vec![null_mut::<u8>(); 1 << 20];
+    pages[(HEAP >> 12) as usize] = ram.as_mut_ptr();
+    pages[((HEAP + 0x1000) >> 12) as usize] = unsafe { ram.as_mut_ptr().add(0x1000) };
+
+    let mut st = StraddleState {
+        slow_reads: Vec::new(),
+        slow_writes: Vec::new(),
+    };
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[3] = HEAP + 0x0FF8;
+    ctx.lr = RETURN;
+    ctx.budget = 1000;
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &STRADDLE_HOST;
+    ctx.user = (&mut st as *mut StraddleState).cast();
+
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, grp_fn) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert!(st.slow_reads.is_empty(), "unexpected slow reads: {:?}", st.slow_reads);
+    assert!(st.slow_writes.is_empty(), "unexpected slow writes: {:?}", st.slow_writes);
+    assert_eq!(ctx.r[4], 0x1122_3344);
+    assert_eq!(ctx.r[5], 0x5566);
+    assert_eq!(ctx.r[6], 0x77);
+    assert_eq!(ctx.r[7], 0x8899_AABB);
+    assert_eq!(ctx.r[8], 0xCCDD);
+    assert_eq!(ctx.r[9], 0xEE);
+    assert_eq!(&ram[0x1008..0x100C], &0x1122_3344u32.to_be_bytes());
+    assert_eq!(&ram[0x0FFA..0x0FFC], &0x5566u16.to_be_bytes());
+    assert_eq!(ram[0x1006], 0x77);
+    assert_eq!(&ram[0x100C..0x1010], &0x8899_AABBu32.to_be_bytes());
+    assert_eq!(&ram[0x1010..0x1012], &0xCCDDu16.to_be_bytes());
+    assert_eq!(ram[0x0FFE], 0xEE);
+
+    // Verify single-word cross-page access still invokes host callbacks.
+    ctx.r[3] = HEAP + 0x0FFE;
+    ctx.lr = RETURN;
+    ctx.budget = 1000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, miss_fn) });
+    assert_eq!(st.slow_reads, vec![(HEAP + 0x0FFE, 4)]);
+    assert_eq!(st.slow_writes, vec![(HEAP + 0x0FFE, 0x89AB_CDEF, 4)]);
+
+    // Verify unmapped page still invokes host callbacks.
+    st.slow_reads.clear();
+    st.slow_writes.clear();
+    ctx.r[3] = SLOW_BASE;
+    ctx.lr = RETURN;
+    ctx.budget = 1000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, miss_fn) });
+    assert_eq!(st.slow_reads, vec![(SLOW_BASE, 4)]);
+    assert_eq!(st.slow_writes, vec![(SLOW_BASE, 0x89AB_CDEF, 4)]);
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "sysv64" fn hook_call_orig_rfi(ec: *mut Ppc32ExecContext, orig: *const u8) {
+    let entry_pc = unsafe { (*ec).ctx.pc };
+    let ok = unsafe { call_original_ppc32(ec, orig, entry_pc) };
+    assert!(ok, "nested call_original_ppc32 with rfi should return cleanly");
+    unsafe { (*ec).ctx.r[10] = (*ec).ctx.r[10].wrapping_add(1) };
+}
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "C" fn hook_call_orig_rfi(ec: *mut Ppc32ExecContext, orig: *const u8) {
+    let entry_pc = unsafe { (*ec).ctx.pc };
+    let ok = unsafe { call_original_ppc32(ec, orig, entry_pc) };
+    assert!(ok, "nested call_original_ppc32 with rfi should return cleanly");
+    unsafe { (*ec).ctx.r[10] = (*ec).ctx.r[10].wrapping_add(1) };
+}
+
+#[test]
+fn rfi_resets_host_stack_and_preserves_outer_enter_rsp() {
+    const SPR_SRR0: u32 = 26;
+    const SPR_SRR1: u32 = 27;
+    const fn rfi() -> u32 {
+        xl_form(0, 0, 0, 50, false)
+    }
+
+    let mut b = PpcBuilder::new(BASE);
+    let inner_done = b.addr();
+    b.emit(d_form(14, 9, 9, 1)); // addi r9, r9, 1
+    b.emit(blr());
+
+    // Override-wrapped helper that switches via rfi to inner_done (using nested enter_rsp).
+    let inner_rfi_fn = b.addr();
+    b.emit(mtspr(SPR_SRR0, 7));
+    b.emit(mtspr(SPR_SRR1, 8));
+    b.emit(rfi());
+
+    // Coroutine A / B ping-pong via `bl switch_helper -> rfi` 200 times (> RECOMP_DEPTH_LIMIT = 64).
+    let switch_helper = b.addr();
+    b.emit(mtspr(SPR_SRR0, 5));
+    b.emit(mtspr(SPR_SRR1, 8));
+    b.emit(rfi());
+
+    let coro_a = b.addr();
+    b.emit(d_form(11, 0, 3, 0)); // cmpwi cr0, r3, 0
+    let j_done = b.emit(0);
+    b.emit(d_form(14, 3, 3, -1)); // addi r3, r3, -1
+    b.emit(d_form(14, 5, 4, 0)); // mr r5, r4 (target = coro_b)
+    let j_bl_a = b.emit(0);
+    let coro_a_after_done = b.addr();
+    // After coroutine finishes, call override-wrapped inner_rfi_fn and then do an outer rfi!
+    b.emit(d_form(15, 7, 0, (inner_done >> 16) as i16));
+    b.emit(d_uform(24, 7, 7, inner_done as u16));
+    let j_bl_inner = b.emit(0);
+    b.emit(mtspr(SPR_SRR0, 6)); // outer rfi target (outer_end)
+    b.emit(mtspr(SPR_SRR1, 8));
+    b.emit(rfi());
+
+    let coro_b = b.addr();
+    b.emit(d_form(14, 5, 11, 0)); // mr r5, r11 (target = coro_a)
+    let j_bl_b = b.emit(0);
+
+    let outer_end = b.addr();
+    b.emit(d_form(14, 12, 0, 77)); // li r12, 77
+    b.emit(blr());
+
+    b.patch(j_done, b_form(12, 2, j_done, coro_a_after_done, false, false)); // beq coro_a_after_done
+    b.patch(j_bl_a, i_form(j_bl_a, switch_helper, false, true));
+    b.patch(j_bl_b, i_form(j_bl_b, switch_helper, false, true));
+    b.patch(j_bl_inner, i_form(j_bl_inner, inner_rfi_fn, false, true));
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![
+            (coro_a, SeedSource::Entry),
+            (coro_b, SeedSource::Entry),
+            (outer_end, SeedSource::Entry),
+            (inner_done, SeedSource::Entry),
+            (inner_rfi_fn, SeedSource::Override),
+            (switch_helper, SeedSource::Entry),
+        ],
+    );
+    let pages = vec![null_mut::<u8>(); 1 << 20];
+
+    // Bounded-depth rfi reset with verify_return_pc = true (6,000 rfi switches > RECOMP_DEPTH_LIMIT = 2048).
+    let opts_verified = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        verify_return_pc: true,
+        ..CompileOptions::default()
+    };
+    let loaded_verified =
+        compile_ppc32_program(1, seg.hash(), &prog, &[inner_rfi_fn], opts_verified, |_, _| {})
+            .into_loaded_exec()
+            .unwrap()
+            .with_ppc32_overrides(&[(inner_rfi_fn, hook_call_orig_rfi)]);
+
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[3] = 3000; // 3,000 round-trips (6,000 rfi switches)
+    ctx.r[4] = coro_b;
+    ctx.r[6] = outer_end;
+    ctx.r[8] = MSR_FP | MSR_IR | MSR_DR | MSR_RI;
+    ctx.r[11] = coro_a;
+    ctx.lr = RETURN;
+    ctx.budget = 250_000;
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &SYS_HOST;
+
+    assert!(unsafe { loaded_verified.enter_pc_ppc32(&mut ctx, coro_a) });
+    assert!(
+        matches!(ctx.exit, EXIT_NONE | EXIT_UNWIND),
+        "unexpected exit {} with verify_return_pc = true",
+        ctx.exit
+    );
+    // `bl inner_rfi_fn` overwrites LR to `j_bl_inner + 4`, so `outer_end`'s `blr` targets that PC.
+    assert_eq!(ctx.pc, j_bl_inner + 4);
+    assert!(ctx.depth < 256, "expected bounded depth < 256, got {}", ctx.depth);
+    assert_eq!(ctx.r[3], 0);
+    assert_eq!(ctx.r[9], 1);
+    assert_eq!(ctx.r[10], 1);
+    assert_eq!(ctx.r[12], 77);
+
+    // Unconditional rfi reset with verify_return_pc = false.
+    let opts_unverified = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        verify_return_pc: false,
+        ..CompileOptions::default()
+    };
+    let loaded_unverified =
+        compile_ppc32_program(1, seg.hash(), &prog, &[inner_rfi_fn], opts_unverified, |_, _| {})
+            .into_loaded_exec()
+            .unwrap()
+            .with_ppc32_overrides(&[(inner_rfi_fn, hook_call_orig_rfi)]);
+
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[3] = 200; // 200 round-trips (400 rfi switches)
+    ctx.r[4] = coro_b;
+    ctx.r[6] = outer_end;
+    ctx.r[8] = MSR_FP | MSR_IR | MSR_DR | MSR_RI;
+    ctx.r[11] = coro_a;
+    ctx.lr = RETURN;
+    ctx.budget = 20_000;
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &SYS_HOST;
+
+    assert!(unsafe { loaded_unverified.enter_pc_ppc32(&mut ctx, coro_a) });
+    assert_eq!(ctx.exit, EXIT_NONE, "expected clean exit without depth overflow");
+    assert_eq!(ctx.depth, 0);
+    assert_eq!(ctx.r[3], 0);
+    assert_eq!(ctx.r[9], 1);
+    assert_eq!(ctx.r[10], 1);
+    assert_eq!(ctx.r[12], 77);
+}
+
+#[test]
+fn init_and_enter_exec_ppc32_reuse() {
+    let mut b = PpcBuilder::new(BASE);
+    let add_fn = b.addr();
+    b.emit(d_form(14, 3, 3, 5)); // addi r3, r3, 5
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(seg.clone(), vec![(add_fn, SeedSource::Entry)]);
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    let pages = vec![null_mut::<u8>(); 1 << 20];
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[3] = 10;
+    ctx.lr = RETURN;
+    ctx.budget = 1000;
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &SYS_HOST;
+
+    let mut ec = loaded.init_ppc32_exec(ctx);
+    for expected in [15, 20, 25] {
+        ec.ctx.exit = EXIT_NONE;
+        ec.ctx.lr = RETURN;
+        ec.ctx.budget = 1000;
+        assert!(unsafe { loaded.enter_exec_ppc32(&mut ec, add_fn) });
+        assert_eq!(ec.ctx.exit, EXIT_NONE);
+        assert_eq!(ec.ctx.r[3], expected);
+    }
+    assert!(!unsafe { loaded.enter_exec_ppc32(&mut ec, BASE + 0x100) });
+}
+
+#[test]
+fn yield_pcs_conditional_and_unconditional_loops() {
+    let mut b = PpcBuilder::new(BASE);
+    let cond_loop = b.addr();
+    b.emit(d_form(14, 4, 4, 1)); // addi r4, r4, 1
+    b.emit(d_form(11, 0, 3, 0)); // cmpwi cr0, r3, 0
+    let j_beq = b.emit(0);
+    b.emit(blr());
+    b.patch(j_beq, b_form(12, 2, j_beq, cond_loop, false, false)); // beq cond_loop
+
+    let uncond_loop = b.addr();
+    b.emit(d_form(14, 5, 5, 1)); // addi r5, r5, 1
+    let j_b = b.emit(0);
+    b.patch(j_b, i_form(j_b, uncond_loop, false, false)); // b uncond_loop
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![(cond_loop, SeedSource::Entry), (uncond_loop, SeedSource::Entry)],
+    )
+    .with_yield_pcs([cond_loop, uncond_loop]);
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    let pages = vec![null_mut::<u8>(); 1 << 20];
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[3] = 0; // keep conditional loop yielding
+    ctx.lr = RETURN;
+    ctx.budget = 10_000;
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &SYS_HOST;
+
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, cond_loop) });
+    assert_eq!(ctx.exit, EXIT_BUDGET);
+    assert_eq!(ctx.pc, cond_loop);
+    assert_eq!(ctx.r[4], 1, "conditional yield loop must run 1 iteration before yielding");
+
+    // Once condition clears, loop exits cleanly without yielding.
+    ctx.r[3] = 1;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, cond_loop) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[4], 2);
+
+    // Unconditional idle loop yields after 1 iteration with EXIT_BUDGET.
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, uncond_loop) });
+    assert_eq!(ctx.exit, EXIT_BUDGET);
+    assert_eq!(ctx.pc, uncond_loop);
+    assert_eq!(ctx.r[5], 1, "unconditional yield loop must run 1 iteration before yielding");
+}
+
+#[test]
+fn diff_pagetable_unpinned_loads_and_self_loops() {
+    // Regression test for `ir_x64::emit_load_into` (`probe_busy` must protect `direct_addr`
+    // host register `h` when vacating `R10` for PageTable non-W64 loads) and
+    // `ir_x64::analyze_self_loop` (`LoadFusedAlu` PageTable scratch clobbers).
+    let mut b = PpcBuilder::new(BASE);
+    let entry = b.addr();
+
+    // Straight-line sequence keeping unpinned base registers r28..r31 live across
+    // disp == 0 and disp != 0 PageTable loads and intermediate ALU values.
+    b.emit(d_form(32, 20, 29, 0)); // lwz r20, 0(r29)
+    b.emit(d_form(32, 21, 28, 0)); // lwz r21, 0(r28)
+    b.emit(d_form(14, 22, 20, 17)); // addi r22, r20, 17
+    b.emit(d_form(32, 23, 29, 0)); // lwz r23, 0(r29) (disp == 0 with live GuestAlias)
+    b.emit(d_form(40, 24, 30, 0)); // lhz r24, 0(r30)
+    b.emit(d_form(34, 25, 31, 0)); // lbz r25, 0(r31)
+    b.emit(d_form(32, 26, 29, 4)); // lwz r26, 4(r29) (disp != 0)
+    b.emit(d_form(32, 27, 30, 8)); // lwz r27, 8(r30) (disp != 0)
+    b.emit(d_form(36, 22, 28, 12)); // stw r22, 12(r28)
+    b.emit(d_form(36, 23, 28, 16)); // stw r23, 16(r28)
+    b.emit(d_form(36, 26, 28, 20)); // stw r26, 20(r28)
+    b.emit(d_form(36, 27, 28, 24)); // stw r27, 24(r28)
+
+    // Self-loop mixing disp == 0 / disp != 0 loads on unpinned bases r28..r31,
+    // accumulator r19, and counter r18 (exercises loop-locking + PageTable loads).
+    let loop_hdr = b.addr();
+    b.emit(d_form(32, 14, 29, 0)); // lwz r14, 0(r29)
+    b.emit(d_form(32, 15, 30, 0)); // lwz r15, 0(r30)
+    b.emit(d_form(32, 16, 31, 4)); // lwz r16, 4(r31)
+    b.emit(d_form(14, 14, 14, 11)); // addi r14, r14, 11 (fusable with load)
+    b.emit(d_form(14, 19, 19, 0)); // keep r19 active
+    b.emit(d_form(14, 19, 19, 3)); // addi r19, r19, 3
+    b.emit(d_form(14, 29, 29, 4)); // addi r29, r29, 4
+    b.emit(d_form(14, 30, 30, 4)); // addi r30, r30, 4
+    b.emit(d_form(14, 31, 31, 4)); // addi r31, r31, 4
+    b.emit(d_form(36, 14, 28, 0)); // stw r14, 0(r28)
+    b.emit(d_form(36, 15, 28, 4)); // stw r15, 4(r28)
+    b.emit(d_form(36, 16, 28, 8)); // stw r16, 8(r28)
+    b.emit(d_form(14, 28, 28, 12)); // addi r28, r28, 12
+    b.emit(d_form(14, 18, 18, -1)); // addi r18, r18, -1
+    b.emit(d_form(11, 0, 18, 0)); // cmpwi cr0, r18, 0
+    let j_loop = b.emit(0);
+    b.emit(blr());
+    b.patch(j_loop, b_form(4, 2, j_loop, loop_hdr, false, false)); // bne loop_hdr
+
+    let seg = Segment::new(BASE, b.bytes);
+    let mut ram = RamInit::default();
+    for i in 0..32u32 {
+        ram.write_heap_u32_be(HEAP + i * 4, 0x1000_0000u32.wrapping_add(i.wrapping_mul(0x0101_0003)));
+    }
+    let mut init = InitState::default();
+    init.r[18] = 6;
+    init.r[19] = 5;
+    init.r[28] = HEAP + 0x40;
+    init.r[29] = HEAP;
+    init.r[30] = HEAP + 0x10;
+    init.r[31] = HEAP + 0x20;
+    check_all_modes("pt_unpinned_loads_loops", seg, entry, &init, &ram, true, true);
+}

@@ -772,7 +772,13 @@ pub(crate) fn compile_ppc32_ir_x64(
     let total_entries: usize = compiled_chunks.iter().map(|c| c.entries.len()).sum();
     let total_relocs: usize = compiled_chunks.iter().map(|c| c.relocs.len()).sum();
     let mut final_buf = X64Buf::with_capacity(4096 + total_code + override_keys.len() * 96);
-    let stubs = emit_runtime_stubs_for(&mut final_buf, options.emit_budget_checks, false, abi);
+    let stubs = emit_runtime_stubs_for(
+        &mut final_buf,
+        options.emit_budget_checks,
+        false,
+        abi,
+        options.memory_mode,
+    );
 
     let mut prologue_bytes = FxU32Map::with_capacity(total_funcs);
     let mut body_bytes = FxU32Map::with_capacity(total_funcs);
@@ -1838,6 +1844,8 @@ fn analyze_self_loop(
             | IrOp::CallIndirect { .. }
             | IrOp::TailJumpDirect { .. }
             | IrOp::JumpIndirect { .. }
+            | IrOp::ResetJumpIndirect { .. }
+            | IrOp::Yield { .. }
             | IrOp::Return { .. }
             | IrOp::Svc { .. }
             | IrOp::Interpret { .. }
@@ -1941,7 +1949,7 @@ fn analyze_self_loop(
                 if options.memory_mode == MemoryMode::PageTable || page_group != NO_PAGE_GROUP {
                     has_page_table_mem = true;
                     clobbered |= (1u32 << RCX) | (1u32 << RDX);
-                    if !sync_arm32_pins || width == IrWidth::W64 || page_group != NO_PAGE_GROUP {
+                    if !has_pinned_regs || width == IrWidth::W64 || page_group != NO_PAGE_GROUP {
                         clobbered |= (1u32 << R10) | (1u32 << R11);
                     }
                 }
@@ -1997,9 +2005,16 @@ fn analyze_self_loop(
                     }
                 }
             }
-            IrOp::LoadFusedAlu { set_flags, .. } => {
+            IrOp::LoadFusedAlu { width, set_flags, .. } => {
                 is_pure_alu = false;
                 extra_pool_needed = extra_pool_needed.max(2);
+                if options.memory_mode == MemoryMode::PageTable {
+                    has_page_table_mem = true;
+                    clobbered |= (1u32 << RCX) | (1u32 << RDX);
+                    if !has_pinned_regs || width == IrWidth::W64 {
+                        clobbered |= (1u32 << R10) | (1u32 << R11);
+                    }
+                }
                 if !set_flags.is_empty() && fused_flag_op_rel != Some(rel) {
                     clobbered |= flag_pack_clobber_mask(set_flags, false) & !(1 << RAX);
                 }
@@ -5668,6 +5683,8 @@ impl<'a> FnEmitter<'a> {
                 | IrOp::CallIndirect { .. }
                 | IrOp::TailJumpDirect { .. }
                 | IrOp::JumpIndirect { .. }
+                | IrOp::ResetJumpIndirect { .. }
+                | IrOp::Yield { .. }
                 | IrOp::Return { .. }
                 | IrOp::Branch { .. }
                 | IrOp::BranchCond { .. }
@@ -6622,7 +6639,7 @@ impl<'a> FnEmitter<'a> {
             }
             IrOp::StaleCheck { guest_pc } => {
                 if self.emit_stale && self.options.emit_stale_checks && self.ir.func_idx != u32::MAX {
-                    if !self.sync_arm32_pins {
+                    if !self.has_pinned_regs() {
                         self.flush_gpr_all();
                     }
                     self.emit_stale_check(guest_pc, self.ir.func_idx);
@@ -6965,6 +6982,55 @@ impl<'a> FnEmitter<'a> {
                     self.buf.alu_r64_imm32(X64Alu::Add, RSP, self.frame_bytes as i32);
                 }
                 self.stub_jump(StubId::IndirectJump);
+            }
+            IrOp::ResetJumpIndirect { target } => {
+                const RFI_RESET_DEPTH: i32 = 256;
+                self.flush_gpr_all();
+                self.vacate_temps(1 << RAX, cg);
+                self.flush_vfp_all();
+                self.load_vreg_into(R10, target, IrWidth::W32, cg);
+                self.write_interworking_pc(R10);
+                if self.abi.enter_rsp != 0 && self.options.verify_return_pc {
+                    if self.options.emit_budget_checks {
+                        self.buf.ldr_r32_mem(RAX, RBX, self.abi.ctx_depth as i32);
+                        self.buf.alu_r32_imm32(X64Alu::Cmp, RAX, RFI_RESET_DEPTH);
+                    } else {
+                        self.buf.alu_r32_imm32(X64Alu::Cmp, R14, RFI_RESET_DEPTH);
+                    }
+                    let j_reset = self.buf.jcc_rel8(cc::AE);
+                    if self.frame_bytes > 0 {
+                        self.buf.alu_r64_imm32(X64Alu::Add, RSP, self.frame_bytes as i32);
+                    }
+                    let j_go = self.buf.jmp_rel8();
+                    let reset_pos = self.buf.pos();
+                    self.buf.patch_rel8(j_reset, reset_pos);
+                    self.buf.str_imm32_mem(RBX, self.abi.ctx_depth as i32, 0);
+                    if !self.options.emit_budget_checks {
+                        self.buf.alu_r32_r32(X64Alu::Xor, R14, R14);
+                    }
+                    self.buf.ldr_r64_mem(RSP, RBX, self.abi.enter_rsp as i32);
+                    let go_pos = self.buf.pos();
+                    self.buf.patch_rel8(j_go, go_pos);
+                } else {
+                    self.buf.str_imm32_mem(RBX, self.abi.ctx_depth as i32, 0);
+                    if !self.options.emit_budget_checks {
+                        self.buf.alu_r32_r32(X64Alu::Xor, R14, R14);
+                    }
+                    if self.abi.enter_rsp != 0 {
+                        self.buf.ldr_r64_mem(RSP, RBX, self.abi.enter_rsp as i32);
+                    } else if self.frame_bytes > 0 {
+                        self.buf.alu_r64_imm32(X64Alu::Add, RSP, self.frame_bytes as i32);
+                    }
+                }
+                self.stub_jump(StubId::IndirectJump);
+            }
+            IrOp::Yield { guest_pc } => {
+                self.flush_gpr_all();
+                self.flush_vfp_all();
+                self.buf.str_imm32_mem(RBX, self.abi.pc_offset as i32, guest_pc);
+                self.buf.str_imm32_mem(RBX, self.abi.ctx_exit as i32, EXIT_BUDGET);
+                let p = self.buf.jmp_rel32();
+                self.epilogue_patches.push(p);
             }
             IrOp::Return { target } => {
                 self.flush_gpr_all();
@@ -7611,7 +7677,7 @@ impl<'a> FnEmitter<'a> {
         }
         // Fallback when not unmasked fastmem.
         let tmp = if self.options.memory_mode == MemoryMode::PageTable {
-            let keep_r10_r11 = self.sync_arm32_pins && width != IrWidth::W64;
+            let keep_r10_r11 = self.has_pinned_regs() && width != IrWidth::W64;
             let pt_clobber = if keep_r10_r11 {
                 (1 << RAX) | (1 << RCX) | (1 << RDX)
             } else {
@@ -8318,7 +8384,7 @@ impl<'a> FnEmitter<'a> {
         cg: &mut CodegenScratch,
     ) {
         if self.options.memory_mode == MemoryMode::PageTable {
-            let keep_r10_r11 = self.sync_arm32_pins && width != IrWidth::W64;
+            let keep_r10_r11 = self.has_pinned_regs() && width != IrWidth::W64;
             let pt_clobber = if keep_r10_r11 {
                 (1 << RAX) | (1 << RCX) | (1 << RDX)
             } else {
@@ -8406,7 +8472,7 @@ impl<'a> FnEmitter<'a> {
         if !self.has_pinned_regs() {
             self.flush_gpr_all();
         }
-        let (addr_r, save_r10_guest) = if self.sync_arm32_pins && width != IrWidth::W64 {
+        let (addr_r, save_r10_guest) = if self.has_pinned_regs() && width != IrWidth::W64 {
             let r10_locked = (self.locked_gpr_mask & (1u32 << R10)) != 0;
             self.vacate_temps((1 << RAX) | (1 << RCX) | (1 << RDX), cg);
             self.invalidate_gpr_mask((1 << RCX) | (1 << RDX));
@@ -8424,7 +8490,11 @@ impl<'a> FnEmitter<'a> {
             };
             let addr_r = if let Some(h) = direct_addr {
                 if !r10_locked && h != R10 {
-                    let probe_busy = (1u32 << RAX) | (1u32 << RCX) | (1u32 << RDX) | (1u32 << dst_r);
+                    let probe_busy = (1u32 << RAX)
+                        | (1u32 << RCX)
+                        | (1u32 << RDX)
+                        | (1u32 << dst_r)
+                        | (1u32 << h);
                     let added = probe_busy & !self.live_temp_mask;
                     self.live_temp_mask |= added;
                     self.vacate_temps(1 << R10, cg);
@@ -8460,7 +8530,7 @@ impl<'a> FnEmitter<'a> {
             };
             (addr_r, save_r10)
         } else {
-            let pt_clobber = if self.sync_arm32_pins {
+            let pt_clobber = if self.has_pinned_regs() {
                 (1 << RAX)
                     | (1 << RCX)
                     | (1 << RDX)

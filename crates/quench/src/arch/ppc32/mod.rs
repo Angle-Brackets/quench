@@ -147,6 +147,10 @@ pub fn compile_ppc32_program(
     known_entries.dedup();
     let known_targets = |addr: u32| known_entries.binary_search(&(addr & !3)).is_ok();
 
+    let mut yield_pcs: Vec<u32> = program.yield_pcs.iter().copied().map(|pc| pc & !3).collect();
+    yield_pcs.sort_unstable();
+    yield_pcs.dedup();
+
     let lift_one =
         |scratch: &mut lift::LiftScratch, idx: usize, func: &discover::Function| -> IrFunction {
             let mut arena = IrArena::new();
@@ -156,6 +160,7 @@ pub fn compile_ppc32_program(
                 idx as u32,
                 &program.text,
                 &known_targets,
+                &yield_pcs,
                 options,
                 &mut arena,
                 scratch,

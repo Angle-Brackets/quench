@@ -808,6 +808,11 @@ pub fn analyze(program: &Program) -> Vec<Function> {
     for &(addr, _) in &program.seeds {
         analyzer.enqueue_seed(addr);
     }
+    for &addr in &program.yield_pcs {
+        if (addr & 3) == 0 && program.text.read32_be(addr).is_some() {
+            analyzer.enqueue_seed(addr);
+        }
+    }
     let mut funcs = Vec::new();
     analyzer.run_queue(&mut funcs);
     while analyzer.scan_prologues() {

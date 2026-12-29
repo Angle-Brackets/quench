@@ -7,6 +7,7 @@ use crate::arch::arm32::discover::{build_origins, Segment};
 use crate::arch::GuestArch;
 use crate::backend::a64::{self, cond, CodeBuf, Shift, SP, ZR};
 use crate::backend::abi::ContextOffsets;
+use crate::runtime::{CompileOptions, MemoryMode};
 
 const RECOMP_DEPTH_LIMIT: u16 = 2048;
 const _: () = assert!(RECOMP_DEPTH_LIMIT == (1 << 11));
@@ -326,9 +327,9 @@ pub(crate) struct A64StubHeader {
 }
 
 #[allow(dead_code)]
-pub(crate) fn emit_stub_header_for(abi: ContextOffsets) -> A64StubHeader {
+pub(crate) fn emit_stub_header_for(options: CompileOptions, abi: ContextOffsets) -> A64StubHeader {
     let mut buf = CodeBuf::with_capacity(1024);
-    let stubs = emit_runtime_stubs_for(&mut buf, abi);
+    let stubs = emit_runtime_stubs_for(&mut buf, abi, options.memory_mode);
     A64StubHeader {
         enter_offset: (stubs.enter * 4) as u32,
         bytes: buf.into_bytes(),
@@ -338,7 +339,7 @@ pub(crate) fn emit_stub_header_for(abi: ContextOffsets) -> A64StubHeader {
 
 #[allow(dead_code)]
 pub(crate) fn emit_stub_header() -> A64StubHeader {
-    emit_stub_header_for(ContextOffsets::ARM32)
+    emit_stub_header_for(CompileOptions::default(), ContextOffsets::ARM32)
 }
 
 pub(crate) fn emit_call_veneer(buf: &mut CodeBuf, target_body_word: usize) -> usize {
@@ -382,10 +383,14 @@ pub(crate) fn entries_and_origins(
 }
 
 pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
-    emit_runtime_stubs_for(buf, ContextOffsets::ARM32)
+    emit_runtime_stubs_for(buf, ContextOffsets::ARM32, MemoryMode::PageTable)
 }
 
-pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> RuntimeStubs {
+pub(crate) fn emit_runtime_stubs_for(
+    buf: &mut CodeBuf,
+    abi: ContextOffsets,
+    memory_mode: MemoryMode,
+) -> RuntimeStubs {
     // 1. sync_out (uses ONLY x16, x17 so x25, x26, x27 are preserved!)
     let sync_out = buf.pos();
     if abi.sync_arm32_pins {
@@ -493,6 +498,9 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
     let invoke_x27 = buf.pos();
     buf.emit(a64::stp64_pre(29, 30, SP, -16));
     buf.emit(a64::mov_sp(29, SP));
+    if abi.enter_rsp != 0 {
+        buf.emit(a64::str64_uoff(29, 19, abi.enter_rsp));
+    }
     buf.emit(a64::br(27));
 
     // 3. enter(ec: *mut ExecContext, target_body_rx: *const u8)
@@ -510,14 +518,22 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
     buf.emit(a64::stp_d_off(14, 15, SP, 144));
     buf.emit(a64::mov64(19, 0));
     buf.emit(a64::mov64(27, 1));
-    // L1: Preserve outer `[x19, #HOST_FPCR]` across nested `enter` calls.
+    // L1: Preserve outer `[x19, #HOST_FPCR]` and `[x19, #ENTER_RSP]` across nested `enter` calls.
     buf.emit(a64::ldr64_uoff(16, 19, abi.host_fpcr));
     buf.emit(a64::str64_uoff(16, SP, 160));
+    if abi.enter_rsp != 0 {
+        buf.emit(a64::ldr64_uoff(16, 19, abi.enter_rsp));
+        buf.emit(a64::str64_uoff(16, SP, 168));
+    }
     buf.emit(a64::mrs_fpcr(16));
     buf.emit(a64::str64_uoff(16, 19, abi.host_fpcr));
     bl_to(buf, sync_in);
     bl_to(buf, invoke_x27);
     bl_to(buf, sync_out);
+    if abi.enter_rsp != 0 {
+        buf.emit(a64::ldr64_uoff(16, SP, 168));
+        buf.emit(a64::str64_uoff(16, 19, abi.enter_rsp));
+    }
     buf.emit(a64::ldr64_uoff(16, SP, 160));
     buf.emit(a64::str64_uoff(16, 19, abi.host_fpcr));
     buf.emit(a64::ldp_d_off(14, 15, SP, 144));
@@ -533,8 +549,49 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
     buf.emit(a64::ret());
 
     // 4. Slow memory read stubs (input: w16 = addr; output: w26 = val; preserves x27 & NZCV)
-    let emit_slow_read = |buf: &mut CodeBuf, fn_off: u16| -> usize {
+    let ppc_pt = abi.guest_arch == GuestArch::Ppc32 && memory_mode == MemoryMode::PageTable;
+    let emit_slow_read = |buf: &mut CodeBuf, fn_off: u16, width: Option<u8>| -> usize {
         let start = buf.pos();
+        if ppc_pt {
+            if let Some(w) = width {
+                // Inline PageTable fast-hit for ColdPageGroup reads straddling a 4 KiB boundary.
+                buf.emit(a64::mrs_nzcv(23));
+                let j_slow_tbl = buf.emit(a64::nop());
+                buf.emit(a64::and32_imm(0, 16, 0xFFF).unwrap());
+                let j_slow_cross = if w > 1 {
+                    buf.emit(a64::cmp32_imm(0, 0x1000 - (w as u16)));
+                    Some(buf.emit(a64::nop()))
+                } else {
+                    None
+                };
+                buf.emit(a64::lsr32_imm(1, 16, 12));
+                buf.emit(a64::add64_reg(1, 20, 1, Shift::Lsl, 3));
+                buf.emit(a64::ldr64_uoff(2, 1, 0));
+                let j_slow_page = buf.emit(a64::nop());
+                buf.emit(a64::add64_reg(2, 2, 0, Shift::Lsl, 0));
+                match w {
+                    1 => buf.emit(a64::ldrb_uoff(26, 2, 0)),
+                    2 => {
+                        buf.emit(a64::ldrh_uoff(26, 2, 0));
+                        buf.emit(a64::rev16_32(26, 26))
+                    }
+                    4 => {
+                        buf.emit(a64::ldr32_uoff(26, 2, 0));
+                        buf.emit(a64::rev32(26, 26))
+                    }
+                    _ => unreachable!(),
+                };
+                buf.emit(a64::msr_nzcv(23));
+                buf.emit(a64::ret());
+                let slow_pos = buf.pos();
+                buf.patch(j_slow_tbl, a64::cbz64(20, slow_pos as i32 - j_slow_tbl as i32));
+                if let Some(j) = j_slow_cross {
+                    buf.patch(j, a64::b_cond(cond::HI, slow_pos as i32 - j as i32));
+                }
+                buf.patch(j_slow_page, a64::cbz64(2, slow_pos as i32 - j_slow_page as i32));
+                buf.emit(a64::msr_nzcv(23));
+            }
+        }
         buf.emit(a64::stp64_pre(29, 30, SP, -32));
         buf.emit(a64::mov_sp(29, SP));
         buf.emit(a64::str32_uoff(16, SP, 16));
@@ -550,9 +607,9 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
         buf.emit(a64::ret());
         start
     };
-    let slow_read8 = emit_slow_read(buf, abi.fn_slow_read8);
-    let slow_read16 = emit_slow_read(buf, abi.fn_slow_read16);
-    let slow_read32 = emit_slow_read(buf, abi.fn_slow_read32);
+    let slow_read8 = emit_slow_read(buf, abi.fn_slow_read8, Some(1));
+    let slow_read16 = emit_slow_read(buf, abi.fn_slow_read16, Some(2));
+    let slow_read32 = emit_slow_read(buf, abi.fn_slow_read32, Some(4));
 
     // 5. Slow memory write stubs (input: w16 = addr, w26 = val; preserves x27 & NZCV)
     let emit_slow_write = |buf: &mut CodeBuf, fn_off: u16, gp_width: Option<u8>| -> usize {
@@ -612,21 +669,60 @@ pub(crate) fn emit_runtime_stubs_for(buf: &mut CodeBuf, abi: ContextOffsets) -> 
                 buf.emit(a64::msr_nzcv(23));
                 buf.emit(a64::ret());
 
-                let slow_pos = buf.pos();
+                let check_pt_pos = buf.pos();
                 buf.patch(
                     j_slow_page,
-                    a64::b_cond(cond::NE, slow_pos as i32 - j_slow_page as i32),
+                    a64::b_cond(cond::NE, check_pt_pos as i32 - j_slow_page as i32),
                 );
-                buf.patch(j_slow_ptr, a64::cbz64(0, slow_pos as i32 - j_slow_ptr as i32));
-                buf.patch(j_slow_base, a64::cbz64(1, slow_pos as i32 - j_slow_base as i32));
+                buf.patch(j_slow_ptr, a64::cbz64(0, check_pt_pos as i32 - j_slow_ptr as i32));
+                buf.patch(j_slow_base, a64::cbz64(1, check_pt_pos as i32 - j_slow_base as i32));
                 buf.patch(
                     j_slow_base_val,
-                    a64::cbz64(2, slow_pos as i32 - j_slow_base_val as i32),
+                    a64::cbz64(2, check_pt_pos as i32 - j_slow_base_val as i32),
                 );
                 buf.patch(
                     j_slow_cur_val,
-                    a64::cbz64(17, slow_pos as i32 - j_slow_cur_val as i32),
+                    a64::cbz64(17, check_pt_pos as i32 - j_slow_cur_val as i32),
                 );
+
+                if ppc_pt {
+                    // Inline PageTable fast-hit for ColdPageGroup stores straddling a 4 KiB boundary.
+                    let j_pt_tbl = buf.emit(a64::nop());
+                    buf.emit(a64::and32_imm(0, 16, 0xFFF).unwrap());
+                    let j_pt_cross = if width > 1 {
+                        buf.emit(a64::cmp32_imm(0, 0x1000 - (width as u16)));
+                        Some(buf.emit(a64::nop()))
+                    } else {
+                        None
+                    };
+                    buf.emit(a64::lsr32_imm(1, 16, 12));
+                    buf.emit(a64::add64_reg(1, 21, 1, Shift::Lsl, 3));
+                    buf.emit(a64::ldr64_uoff(2, 1, 0));
+                    let j_pt_page = buf.emit(a64::nop());
+                    buf.emit(a64::add64_reg(2, 2, 0, Shift::Lsl, 0));
+                    match width {
+                        1 => {
+                            buf.emit(a64::strb_uoff(26, 2, 0));
+                        }
+                        2 => {
+                            buf.emit(a64::rev16_32(3, 26));
+                            buf.emit(a64::strh_uoff(3, 2, 0));
+                        }
+                        4 => {
+                            buf.emit(a64::rev32(3, 26));
+                            buf.emit(a64::str32_uoff(3, 2, 0));
+                        }
+                        _ => unreachable!(),
+                    }
+                    let j_pt_done = buf.pos();
+                    buf.emit(a64::b_rel(done_pos as i32 - j_pt_done as i32));
+                    let slow_pos = buf.pos();
+                    buf.patch(j_pt_tbl, a64::cbz64(21, slow_pos as i32 - j_pt_tbl as i32));
+                    if let Some(j) = j_pt_cross {
+                        buf.patch(j, a64::b_cond(cond::HI, slow_pos as i32 - j as i32));
+                    }
+                    buf.patch(j_pt_page, a64::cbz64(2, slow_pos as i32 - j_pt_page as i32));
+                }
                 buf.emit(a64::msr_nzcv(23));
             }
         }

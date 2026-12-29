@@ -284,6 +284,7 @@ fn audit_synthetic_a64_images_structure_and_objdump() {
             (thumb_ovr | 1, SeedSource::Override),
         ],
         slots: None,
+        yield_pcs: Vec::new(),
     };
     let overrides = [arm_ovr, thumb_ovr | 1];
     let objdump = find_a64_objdump();
@@ -429,6 +430,7 @@ fn audit_ir_a64_default_and_turbo_and_objdump() {
             (thumb_ovr | 1, SeedSource::Override),
         ],
         slots: None,
+        yield_pcs: Vec::new(),
     };
     let overrides = [arm_ovr, thumb_ovr | 1];
     let objdump = find_a64_objdump();

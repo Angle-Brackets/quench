@@ -10,7 +10,7 @@ use crate::backend::x64::{
     cc, AluOp, ShiftOp, X64Buf, R10, R11, R12, R13, R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI,
     RDX, RSI, RSP, XMM3,
 };
-use crate::runtime::CompileOptions;
+use crate::runtime::{CompileOptions, MemoryMode};
 
 pub(crate) const VFP_BASE_XMM: u8 = XMM3;
 pub(crate) const VFP_SLOTS: usize = 13;
@@ -479,7 +479,13 @@ pub(crate) struct X64StubHeader {
 #[allow(dead_code)]
 pub(crate) fn emit_stub_header_for(options: CompileOptions, abi: ContextOffsets) -> X64StubHeader {
     let mut buf = X64Buf::with_capacity(4096);
-    let stubs = emit_runtime_stubs_for(&mut buf, options.emit_budget_checks, abi.sync_arm32_pins, abi);
+    let stubs = emit_runtime_stubs_for(
+        &mut buf,
+        options.emit_budget_checks,
+        abi.sync_arm32_pins,
+        abi,
+        options.memory_mode,
+    );
     X64StubHeader {
         enter_offset: stubs.enter as u32,
         bytes: buf.into_bytes(),
@@ -541,7 +547,13 @@ pub(crate) fn finalize_entries_and_origins(
 
 #[allow(dead_code)]
 pub(crate) fn emit_runtime_stubs(buf: &mut X64Buf, emit_budget_checks: bool) -> RuntimeStubs {
-    emit_runtime_stubs_for(buf, emit_budget_checks, true, ContextOffsets::ARM32)
+    emit_runtime_stubs_for(
+        buf,
+        emit_budget_checks,
+        true,
+        ContextOffsets::ARM32,
+        MemoryMode::PageTable,
+    )
 }
 
 pub(crate) fn emit_runtime_stubs_with_pins(
@@ -549,7 +561,13 @@ pub(crate) fn emit_runtime_stubs_with_pins(
     emit_budget_checks: bool,
     sync_arm32_pins: bool,
 ) -> RuntimeStubs {
-    emit_runtime_stubs_for(buf, emit_budget_checks, sync_arm32_pins, ContextOffsets::ARM32)
+    emit_runtime_stubs_for(
+        buf,
+        emit_budget_checks,
+        sync_arm32_pins,
+        ContextOffsets::ARM32,
+        MemoryMode::PageTable,
+    )
 }
 
 pub(crate) fn emit_runtime_stubs_for(
@@ -557,6 +575,7 @@ pub(crate) fn emit_runtime_stubs_for(
     emit_budget_checks: bool,
     sync_arm32_pins: bool,
     abi: ContextOffsets,
+    memory_mode: MemoryMode,
 ) -> RuntimeStubs {
     let r14_off = if emit_budget_checks { abi.ctx_budget } else { abi.ctx_depth };
     // 1. sync_out: flushes r15d (NZCV), r14d (budget or depth), and pinned GPRs:
@@ -639,6 +658,9 @@ pub(crate) fn emit_runtime_stubs_for(
     // invoke_r11 helper: establishes matching 8-byte frame (RSP % 16 == 0) before jumping into target body.
     let invoke_r11 = buf.pos();
     buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
+    if abi.enter_rsp != 0 {
+        buf.str_r64_mem(RSP, RBX, abi.enter_rsp as i32);
+    }
     buf.jmp_r64(R11);
 
     // 3. enter(rdi = ec, rsi = target_body_rx)
@@ -650,24 +672,32 @@ pub(crate) fn emit_runtime_stubs_for(
     buf.push_r64(R13);
     buf.push_r64(R14);
     buf.push_r64(R15);
-    buf.alu_r64_imm32(AluOp::Sub, RSP, 8); // 6 pushes (48B) + 8B -> RSP % 16 == 0
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 24); // 6 pushes (48B) + 24B -> RSP % 16 == 0
     buf.mov_r64_r64(RBX, RDI);
     buf.mov_r64_r64(R11, RSI);
-    // Preserve outer `ec.HOST_MXCSR` on the native stack so nested `enter()` calls
-    // (via `call_original`) never clobber the outer frame's saved MXCSR (L1).
+    // Preserve outer `ec.HOST_MXCSR` and `ec.ENTER_RSP` on the native stack so nested
+    // `enter()` calls (via `call_original`) never clobber the outer frame (L1).
     buf.ldr_r32_mem(RAX, RBX, abi.host_mxcsr as i32);
     buf.str_r32_mem(RAX, RSP, 0);
+    if abi.enter_rsp != 0 {
+        buf.ldr_r64_mem(RAX, RBX, abi.enter_rsp as i32);
+        buf.str_r64_mem(RAX, RSP, 8);
+    }
     // Preserve caller host MXCSR in `ec.HOST_MXCSR` and sync MXCSR from `*ctx.fpscr`.
     emit_save_host_mxcsr_for(buf, abi);
     emit_sync_mxcsr_from_fpscr_for(buf, abi);
     buf.call_to(sync_in);
     buf.call_to(invoke_r11);
     buf.call_to(sync_out);
-    // Always restore caller host MXCSR and outer `ec.HOST_MXCSR` on return.
+    // Always restore caller host MXCSR, outer `ec.HOST_MXCSR`, and outer `ec.ENTER_RSP` on return.
     emit_restore_host_mxcsr_for(buf, abi);
+    if abi.enter_rsp != 0 {
+        buf.ldr_r64_mem(RAX, RSP, 8);
+        buf.str_r64_mem(RAX, RBX, abi.enter_rsp as i32);
+    }
     buf.ldr_r32_mem(RAX, RSP, 0);
     buf.str_r32_mem(RAX, RBX, abi.host_mxcsr as i32);
-    buf.alu_r64_imm32(AluOp::Add, RSP, 8);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 24);
     buf.pop_r64(R15);
     buf.pop_r64(R14);
     buf.pop_r64(R13);
@@ -678,8 +708,46 @@ pub(crate) fn emit_runtime_stubs_for(
 
     // 4. Slow memory read stubs (input: r10d = addr; output: eax = val;
     //    preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15)
-    let emit_slow_read = |buf: &mut X64Buf, fn_off: u16| -> usize {
+    let ppc_pt = abi.guest_arch == GuestArch::Ppc32 && memory_mode == MemoryMode::PageTable;
+    let emit_slow_read = |buf: &mut X64Buf, fn_off: u16, width: Option<u8>| -> usize {
         let start = buf.pos();
+        if ppc_pt {
+            if let Some(w) = width {
+                // Inline PageTable fast-hit for ColdPageGroup members straddling a 4 KiB boundary.
+                let mut slow_jumps = Vec::with_capacity(3);
+                buf.test_r64_r64(R12, R12);
+                slow_jumps.push(buf.jcc_rel32(cc::Z));
+                buf.mov_r32_r32(RAX, R10);
+                and_eax_imm32(buf, 0xFFF);
+                if w > 1 {
+                    cmp_eax_imm32(buf, 0x1000 - (w as u32));
+                    slow_jumps.push(buf.jcc_rel32(cc::A));
+                }
+                buf.mov_r32_r32(RCX, R10);
+                buf.shift_r32_imm(ShiftOp::Shr, RCX, 12);
+                buf.ldr_r64_sib(RDX, R12, RCX, 8, 0);
+                buf.test_r64_r64(RDX, RDX);
+                slow_jumps.push(buf.jcc_rel32(cc::Z));
+                match w {
+                    1 => buf.ldr_u8_sib(RAX, RDX, RAX, 1, 0),
+                    2 => {
+                        buf.ldr_u16_sib(RAX, RDX, RAX, 1, 0);
+                        buf.bswap_r32(RAX);
+                        buf.shift_r32_imm(ShiftOp::Shr, RAX, 16);
+                    }
+                    4 => {
+                        buf.ldr_r32_sib(RAX, RDX, RAX, 1, 0);
+                        buf.bswap_r32(RAX);
+                    }
+                    _ => unreachable!(),
+                }
+                buf.ret();
+                let slow_pos = buf.pos();
+                for j in slow_jumps {
+                    buf.patch_rel32(j, slow_pos);
+                }
+            }
+        }
         buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
         buf.alu_r64_imm32(AluOp::Sub, RSP, 144);
         buf.str_r64_mem(R10, RSP, 0);
@@ -706,9 +774,9 @@ pub(crate) fn emit_runtime_stubs_for(
         buf.ret();
         start
     };
-    let slow_read8 = emit_slow_read(buf, abi.fn_slow_read8);
-    let slow_read16 = emit_slow_read(buf, abi.fn_slow_read16);
-    let slow_read32 = emit_slow_read(buf, abi.fn_slow_read32);
+    let slow_read8 = emit_slow_read(buf, abi.fn_slow_read8, Some(1));
+    let slow_read16 = emit_slow_read(buf, abi.fn_slow_read16, Some(2));
+    let slow_read32 = emit_slow_read(buf, abi.fn_slow_read32, Some(4));
 
     // 5. Slow write / interpret / VFP helper stubs (input: r10d = arg1, r11d = arg2;
     //    preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15)
@@ -719,23 +787,23 @@ pub(crate) fn emit_runtime_stubs_for(
                 if let Some(width) = gp_width {
                     // Fast path for GC/Wii GX write-gather pipe (0xCC00_8000 page).
                     // Preserves RDI, RSI, RBP, R13, R8, R9, R10, R11, XMM3..XMM15, RBX, R12, R14, R15.
-                    let mut slow_jumps = Vec::with_capacity(5);
+                    let mut gp_miss_jumps = Vec::with_capacity(5);
                     buf.mov_r32_r32(RAX, R10);
                     and_eax_imm32(buf, 0xFFFF_F000);
                     cmp_eax_imm32(buf, 0xCC00_8000);
-                    slow_jumps.push(buf.jcc_rel32(cc::NE));
+                    gp_miss_jumps.push(buf.jcc_rel32(cc::NE));
                     buf.ldr_r64_mem(RCX, RBX, abi.ctx_gather_pipe_ptr as i32);
                     buf.test_r64_r64(RCX, RCX);
-                    slow_jumps.push(buf.jcc_rel32(cc::Z));
+                    gp_miss_jumps.push(buf.jcc_rel32(cc::Z));
                     buf.ldr_r64_mem(RDX, RBX, abi.ctx_gather_pipe_base as i32);
                     buf.test_r64_r64(RDX, RDX);
-                    slow_jumps.push(buf.jcc_rel32(cc::Z));
+                    gp_miss_jumps.push(buf.jcc_rel32(cc::Z));
                     buf.ldr_r64_mem(RDX, RDX, 0);
                     buf.test_r64_r64(RDX, RDX);
-                    slow_jumps.push(buf.jcc_rel32(cc::Z));
+                    gp_miss_jumps.push(buf.jcc_rel32(cc::Z));
                     buf.ldr_r64_mem(RAX, RCX, 0);
                     buf.test_r64_r64(RAX, RAX);
-                    slow_jumps.push(buf.jcc_rel32(cc::Z));
+                    gp_miss_jumps.push(buf.jcc_rel32(cc::Z));
 
                     // Write big-endian bytes to *gather_pipe_ptr without mutating R11.
                     buf.mov_r32_r32(RDX, R11);
@@ -785,9 +853,48 @@ pub(crate) fn emit_runtime_stubs_for(
                     buf.patch_rel32(j_done, done_pos);
                     buf.ret();
 
-                    let slow_pos = buf.pos();
-                    for j in slow_jumps {
-                        buf.patch_rel32(j, slow_pos);
+                    let check_pt_pos = buf.pos();
+                    for j in gp_miss_jumps {
+                        buf.patch_rel32(j, check_pt_pos);
+                    }
+
+                    if ppc_pt {
+                        // Inline PageTable fast-hit for ColdPageGroup stores straddling a 4 KiB boundary.
+                        // Placed after gather-pipe check so GX writes pay zero extra loads; shares `done_pos`.
+                        let mut pt_slow_jumps = Vec::with_capacity(3);
+                        buf.ldr_r64_mem(RDX, RBX, abi.ctx_write_pages as i32);
+                        buf.test_r64_r64(RDX, RDX);
+                        pt_slow_jumps.push(buf.jcc_rel32(cc::Z));
+                        buf.mov_r32_r32(RAX, R10);
+                        and_eax_imm32(buf, 0xFFF);
+                        if width > 1 {
+                            cmp_eax_imm32(buf, 0x1000 - (width as u32));
+                            pt_slow_jumps.push(buf.jcc_rel32(cc::A));
+                        }
+                        buf.mov_r32_r32(RCX, R10);
+                        buf.shift_r32_imm(ShiftOp::Shr, RCX, 12);
+                        buf.ldr_r64_sib(RCX, RDX, RCX, 8, 0);
+                        buf.test_r64_r64(RCX, RCX);
+                        pt_slow_jumps.push(buf.jcc_rel32(cc::Z));
+                        buf.mov_r32_r32(RDX, R11);
+                        match width {
+                            1 => buf.str_r8_sib(RDX, RCX, RAX, 1, 0),
+                            2 => {
+                                buf.bswap_r32(RDX);
+                                buf.shift_r32_imm(ShiftOp::Shr, RDX, 16);
+                                buf.str_r16_sib(RDX, RCX, RAX, 1, 0);
+                            }
+                            4 => {
+                                buf.bswap_r32(RDX);
+                                buf.str_r32_sib(RDX, RCX, RAX, 1, 0);
+                            }
+                            _ => unreachable!(),
+                        }
+                        buf.jmp_to(done_pos);
+                        let slow_pos = buf.pos();
+                        for j in pt_slow_jumps {
+                            buf.patch_rel32(j, slow_pos);
+                        }
                     }
                 }
             }

@@ -572,6 +572,11 @@ pub enum IrOp {
     TailJumpDirect { target_key: u32, target_thumb: bool },
     CallIndirect { target: VReg, link_pc: u32, caller_thumb: bool },
     JumpIndirect { target: VReg },
+    /// Resets the host stack frame back to `enter_rsp` and `ctx.depth = 0`,
+    /// then performs an indirect jump (used for PPC32 `rfi` context switches).
+    ResetJumpIndirect { target: VReg },
+    /// Yields back to the host with `EXIT_BUDGET` and `ctx.pc = guest_pc`.
+    Yield { guest_pc: u32 },
     Return { target: VReg },
     /// Clears the local exclusive monitor (`ctx.exclusive = 0`).
     ClearExclusive,
@@ -654,12 +659,14 @@ impl IrOp {
             | IrOp::PpcHelper { .. }
             | IrOp::Interpret { .. }
             | IrOp::Svc { .. }
+            | IrOp::Yield { .. }
             | IrOp::Branch { .. }
             | IrOp::BranchCond { .. }
             | IrOp::CallDirect { .. }
             | IrOp::TailJumpDirect { .. }
             | IrOp::CallIndirect { .. }
             | IrOp::JumpIndirect { .. }
+            | IrOp::ResetJumpIndirect { .. }
             | IrOp::Return { .. }
             | IrOp::ClearExclusive
             | IrOp::SetExclusive { .. }
@@ -696,6 +703,7 @@ impl IrOp {
             }
             IrOp::CallIndirect { target, .. }
             | IrOp::JumpIndirect { target }
+            | IrOp::ResetJumpIndirect { target }
             | IrOp::Return { target } => [target, VReg::NONE, VReg::NONE, VReg::NONE],
             IrOp::SetExclusive { addr } | IrOp::CheckAndClearExclusive { addr, .. } => {
                 [addr, VReg::NONE, VReg::NONE, VReg::NONE]
@@ -739,6 +747,7 @@ impl IrOp {
             | IrOp::ArmVfpToInt { .. }
             | IrOp::Interpret { .. }
             | IrOp::Svc { .. }
+            | IrOp::Yield { .. }
             | IrOp::Branch { .. }
             | IrOp::BranchCond { .. }
             | IrOp::CallDirect { .. }
@@ -779,6 +788,7 @@ impl IrOp {
             IrOp::Load { base, .. } | IrOp::LoadFp { base, .. } => remap(base, &mut f),
             IrOp::CallIndirect { target, .. }
             | IrOp::JumpIndirect { target }
+            | IrOp::ResetJumpIndirect { target }
             | IrOp::Return { target } => remap(target, &mut f),
             IrOp::SetExclusive { addr } | IrOp::CheckAndClearExclusive { addr, .. } => {
                 remap(addr, &mut f)
@@ -849,6 +859,7 @@ impl IrOp {
             | IrOp::ArmVfpToInt { .. }
             | IrOp::Interpret { .. }
             | IrOp::Svc { .. }
+            | IrOp::Yield { .. }
             | IrOp::Branch { .. }
             | IrOp::BranchCond { .. }
             | IrOp::CallDirect { .. }
@@ -899,6 +910,8 @@ impl IrOp {
                 | IrOp::BranchZero { .. }
                 | IrOp::TailJumpDirect { .. }
                 | IrOp::JumpIndirect { .. }
+                | IrOp::ResetJumpIndirect { .. }
+                | IrOp::Yield { .. }
                 | IrOp::Return { .. }
                 | IrOp::Svc { .. }
                 | IrOp::Interpret { .. }
@@ -968,6 +981,7 @@ impl IrOp {
             | IrOp::PpcHelper { .. }
             | IrOp::Interpret { .. }
             | IrOp::Svc { .. }
+            | IrOp::Yield { .. }
             | IrOp::Branch { .. }
             | IrOp::BranchCond { .. }
             | IrOp::BranchZero { .. }
@@ -978,6 +992,7 @@ impl IrOp {
             | IrOp::TailJumpDirect { .. }
             | IrOp::CallIndirect { .. }
             | IrOp::JumpIndirect { .. }
+            | IrOp::ResetJumpIndirect { .. }
             | IrOp::Return { .. } => true,
         }
     }
@@ -1008,6 +1023,8 @@ impl IrOp {
                 | IrOp::TailJumpDirect { .. }
                 | IrOp::CallIndirect { .. }
                 | IrOp::JumpIndirect { .. }
+                | IrOp::ResetJumpIndirect { .. }
+                | IrOp::Yield { .. }
                 | IrOp::Return { .. }
         )
     }
@@ -1051,6 +1068,8 @@ impl IrOp {
             | IrOp::TailJumpDirect { .. }
             | IrOp::CallIndirect { .. }
             | IrOp::JumpIndirect { .. }
+            | IrOp::ResetJumpIndirect { .. }
+            | IrOp::Yield { .. }
             | IrOp::Return { .. } => FlagMask::NZCV,
             IrOp::CallDirect { callee_kills_flags, .. } => {
                 if callee_kills_flags {

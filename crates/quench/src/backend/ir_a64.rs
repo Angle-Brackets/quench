@@ -487,6 +487,8 @@ pub fn compile_program(
                                     | IrOp::CallIndirect { .. }
                                     | IrOp::TailJumpDirect { .. }
                                     | IrOp::JumpIndirect { .. }
+                                    | IrOp::ResetJumpIndirect { .. }
+                                    | IrOp::Yield { .. }
                                     | IrOp::Svc { .. }
                                     | IrOp::Interpret { .. }
                             ),
@@ -1163,7 +1165,7 @@ pub(crate) fn compile_ppc32_ir_a64(
     let total_entries: usize = compiled_chunks.iter().map(|c| c.entries.len()).sum();
     let total_relocs: usize = compiled_chunks.iter().map(|c| c.relocs.len()).sum();
     let mut final_buf = CodeBuf::with_capacity(4096 + total_words + override_keys.len() * 32);
-    let stubs = emit_runtime_stubs_for(&mut final_buf, abi);
+    let stubs = emit_runtime_stubs_for(&mut final_buf, abi, options.memory_mode);
 
     let mut prologue_words: FxU32Map<usize> = FxU32Map::with_capacity(total_funcs);
     let mut body_words: FxU32Map<usize> = FxU32Map::with_capacity(total_funcs);
@@ -2526,6 +2528,8 @@ fn op_observes_guest_state_for_coalesce(op: IrOp, memory_mode: MemoryMode) -> bo
         | IrOp::CallIndirect { .. }
         | IrOp::TailJumpDirect { .. }
         | IrOp::JumpIndirect { .. }
+        | IrOp::ResetJumpIndirect { .. }
+        | IrOp::Yield { .. }
         | IrOp::Return { .. }
         | IrOp::Svc { .. }
         | IrOp::Interpret { .. }
@@ -2622,6 +2626,8 @@ fn op_clobbers_temp_mask(op: IrOp, options: CompileOptions) -> u8 {
         | IrOp::CallIndirect { .. }
         | IrOp::TailJumpDirect { .. }
         | IrOp::JumpIndirect { .. }
+        | IrOp::ResetJumpIndirect { .. }
+        | IrOp::Yield { .. }
         | IrOp::Return { .. }
         | IrOp::Svc { .. }
         | IrOp::Interpret { .. } => TEMP_ALL,
@@ -2639,6 +2645,8 @@ fn op_clobbers_all_guest_gprs(op: IrOp) -> bool {
             | IrOp::CallIndirect { .. }
             | IrOp::TailJumpDirect { .. }
             | IrOp::JumpIndirect { .. }
+            | IrOp::ResetJumpIndirect { .. }
+            | IrOp::Yield { .. }
             | IrOp::Return { .. }
             | IrOp::Svc { .. }
             | IrOp::Interpret { .. }
@@ -2654,6 +2662,8 @@ fn op_clobbers_guest_gpr(op: IrOp, g: u8) -> bool {
         | IrOp::CallIndirect { .. }
         | IrOp::TailJumpDirect { .. }
         | IrOp::JumpIndirect { .. }
+        | IrOp::ResetJumpIndirect { .. }
+        | IrOp::Yield { .. }
         | IrOp::Return { .. }
         | IrOp::Svc { .. }
         | IrOp::Interpret { .. }
@@ -2692,6 +2702,8 @@ fn op_clobbers_guest_fp(op: IrOp, reg: u8, double: bool) -> bool {
         | IrOp::CallIndirect { .. }
         | IrOp::TailJumpDirect { .. }
         | IrOp::JumpIndirect { .. }
+        | IrOp::ResetJumpIndirect { .. }
+        | IrOp::Yield { .. }
         | IrOp::Return { .. }
         | IrOp::Svc { .. }
         | IrOp::Interpret { .. }
@@ -9286,6 +9298,66 @@ impl IrA64Emitter<'_> {
                     self.sc.buf.emit(a64::mov_sp(SP, 29));
                 }
                 self.stub_jump(StubId::IndirectJump);
+                false
+            }
+            IrOp::ResetJumpIndirect { target } => {
+                const RFI_RESET_DEPTH: u16 = 256;
+                let t = self.read_gpr32(target, 16);
+                if t != 16 {
+                    self.sc.buf.emit(a64::mov32(16, t));
+                }
+                self.flush_ext_cache_invalidate();
+                self.restore_vmla_scratch();
+                self.ensure_hw_flags();
+                self.sc.buf.emit(a64::and32_imm(16, 16, !3u32).unwrap());
+                self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.pc_offset));
+                if self.abi.enter_rsp != 0 && self.options.verify_return_pc {
+                    self.sc.buf.emit(a64::mrs_nzcv(23));
+                    self.sc.buf.emit(a64::cmp32_imm(24, RFI_RESET_DEPTH));
+                    let j_reset = self.sc.buf.emit(a64::nop());
+                    if self.extra_frame > 0 {
+                        self.sc.buf.emit(a64::mov_sp(SP, 29));
+                    }
+                    let j_go = self.sc.buf.emit(a64::nop());
+                    let reset_pos = self.sc.buf.pos();
+                    self.sc.buf.patch(
+                        j_reset,
+                        a64::b_cond(cond::HS, reset_pos as i32 - j_reset as i32),
+                    );
+                    self.sc.buf.emit(a64::mov32(24, ZR));
+                    self.sc.buf.emit(a64::str32_uoff(ZR, 19, self.abi.ctx_depth));
+                    self.sc.buf.emit(a64::ldr64_uoff(29, 19, self.abi.enter_rsp));
+                    self.sc.buf.emit(a64::mov_sp(SP, 29));
+                    let go_pos = self.sc.buf.pos();
+                    self.sc
+                        .buf
+                        .patch(j_go, a64::b_rel(go_pos as i32 - j_go as i32));
+                    self.sc.buf.emit(a64::msr_nzcv(23));
+                } else {
+                    self.sc.buf.emit(a64::mov32(24, ZR));
+                    self.sc.buf.emit(a64::str32_uoff(ZR, 19, self.abi.ctx_depth));
+                    if self.abi.enter_rsp != 0 {
+                        self.sc.buf.emit(a64::ldr64_uoff(29, 19, self.abi.enter_rsp));
+                        self.sc.buf.emit(a64::mov_sp(SP, 29));
+                    } else if self.extra_frame > 0 {
+                        self.sc.buf.emit(a64::mov_sp(SP, 29));
+                    }
+                }
+                self.stub_jump(StubId::IndirectJump);
+                false
+            }
+            IrOp::Yield { guest_pc } => {
+                self.flush_ext_cache_invalidate();
+                self.restore_vmla_scratch();
+                self.ensure_hw_flags();
+                if self.abi.sync_arm32_pins {
+                    self.sc.buf.mov_imm32(15, guest_pc);
+                } else {
+                    self.sc.buf.mov_imm32(16, guest_pc);
+                    self.sc.buf.emit(a64::str32_uoff(16, 19, self.abi.pc_offset));
+                }
+                self.sc.buf.mov_imm32(28, EXIT_BUDGET);
+                self.emit_epilogue_jump();
                 false
             }
             IrOp::Return { target } => {

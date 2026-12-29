@@ -579,6 +579,8 @@ pub fn analyze_loop_hot_regs(
                 | IrOp::CallIndirect { .. }
                 | IrOp::TailJumpDirect { .. }
                 | IrOp::JumpIndirect { .. }
+                | IrOp::ResetJumpIndirect { .. }
+                | IrOp::Yield { .. }
                 | IrOp::Return { .. }
                 | IrOp::Svc { .. }
                 | IrOp::Interpret { .. }

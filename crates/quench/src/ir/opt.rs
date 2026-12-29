@@ -478,6 +478,8 @@ fn pass1_forward_local(
                 | IrOp::CallIndirect { .. }
                 | IrOp::TailJumpDirect { .. }
                 | IrOp::JumpIndirect { .. }
+                | IrOp::ResetJumpIndirect { .. }
+                | IrOp::Yield { .. }
                 | IrOp::Return { .. }
                 | IrOp::Svc { .. }
                 | IrOp::Interpret { .. }
@@ -1204,6 +1206,8 @@ fn pass3_liveness_and_dce(
                 | IrOp::CallIndirect { .. }
                 | IrOp::TailJumpDirect { .. }
                 | IrOp::JumpIndirect { .. }
+                | IrOp::ResetJumpIndirect { .. }
+                | IrOp::Yield { .. }
                 | IrOp::Return { .. }
                 | IrOp::Svc { .. }
                 | IrOp::Interpret { .. }

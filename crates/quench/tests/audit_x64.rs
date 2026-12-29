@@ -361,11 +361,16 @@ fn audit_aot_image(image: &CompiledImage) -> AuditStats {
 }
 
 fn audit_ppc32_x64_image(image: &CompiledImage) -> AuditStats {
+    let frame_stubs = if (image.flags & quench::CACHE_FLAG_FASTMEM) == 0 {
+        15
+    } else {
+        12
+    };
     audit_aot_image_for(
         image,
         GuestArch::Ppc32,
         ppc32_offsets::HOST_MXCSR as u64,
-        12,
+        frame_stubs,
         ppc32_offsets::CTX_PC as u64,
         None,
     )
@@ -1021,6 +1026,7 @@ fn audit_synthetic_x64_image_with_overrides_vfp_thumb_and_slowpaths() {
             (thumb_ovr | 1, SeedSource::Override),
         ],
         slots: None,
+        yield_pcs: Vec::new(),
     };
 
     let options = CompileOptions {
@@ -1141,6 +1147,7 @@ fn audit_fastmem_and_turbo_x64_images() {
             (fib_fn, SeedSource::Entry),
         ],
         slots: None,
+        yield_pcs: Vec::new(),
     };
 
     for options in [
@@ -1276,6 +1283,7 @@ fn audit_ir_x64_default_and_turbo_and_fuzz() {
             (thumb_ovr | 1, SeedSource::Override),
         ],
         slots: None,
+        yield_pcs: Vec::new(),
     };
     let overrides = [arm_ovr, thumb_ovr | 1];
 
@@ -1347,6 +1355,7 @@ fn audit_ir_x64_default_and_turbo_and_fuzz() {
             text: Segment { base: base_addr, bytes: fb.bytes },
             seeds: vec![(base_addr, SeedSource::Entry)],
             slots: None,
+        yield_pcs: Vec::new(),
         };
         let opts = if idx & 1 == 0 {
             CompileOptions::default()

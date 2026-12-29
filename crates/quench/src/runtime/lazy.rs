@@ -315,7 +315,7 @@ impl ActiveSlab {
                 Ok(SlabStubs::X64(hdr.stubs))
             }
             HostArch::AArch64 => {
-                let hdr = rt_a64::emit_stub_header_for(abi);
+                let hdr = rt_a64::emit_stub_header_for(options, abi);
                 let (off, _) = slab.append_aligned(4, &hdr.bytes)?;
                 debug_assert_eq!(off, 0);
                 Ok(SlabStubs::A64(hdr.stubs))
@@ -849,6 +849,7 @@ impl LazyRuntime {
                 u32::MAX,
                 &explored.segment,
                 &known_fn,
+                &[],
                 options,
                 arena,
                 lift_scratch,

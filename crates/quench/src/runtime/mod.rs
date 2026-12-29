@@ -495,7 +495,7 @@ impl LoadedModule {
                 (hdr.bytes, hdr.enter_offset)
             }
             HostArch::AArch64 => {
-                let hdr = rt_a64::emit_stub_header_for(abi);
+                let hdr = rt_a64::emit_stub_header_for(options, abi);
                 (hdr.bytes, hdr.enter_offset)
             }
         };
@@ -1237,6 +1237,103 @@ impl LoadedModule {
         *ctx = ec.ctx;
     }
 
+    /// Initializes a reusable [`Ppc32ExecContext`] bound to this module for zero-copy
+    /// dispatch via [`LoadedModule::enter_exec_ppc32`].
+    ///
+    /// Re-call this method if [`Self::set_ppc32_overrides`] is called later.
+    pub fn init_ppc32_exec(&self, ctx: Ppc32Context) -> Ppc32ExecContext {
+        debug_assert_eq!(self.guest_arch, GuestArch::Ppc32);
+        let enter_ptr = unsafe { self.exec.rx_ptr().add(self.enter_offset as usize) };
+        let plugin_state = unsafe { *self.plugin_state.get() };
+        let mut ec = Ppc32ExecContext {
+            ctx,
+            scratch_fp: [0; 4],
+            icache_ptr: self.icache,
+            aot_enter_ptr: enter_ptr as usize,
+            rx_base: self.exec.rx_ptr(),
+            loaded_ptr: self as *const LoadedModule,
+            fn_slow_read8: ppc_slow_read8 as *const () as usize,
+            fn_slow_read16: ppc_slow_read16 as *const () as usize,
+            fn_slow_read32: ppc_slow_read32 as *const () as usize,
+            fn_slow_write8: ppc_slow_write8 as *const () as usize,
+            fn_slow_write16: ppc_slow_write16 as *const () as usize,
+            fn_slow_write32: ppc_slow_write32 as *const () as usize,
+            fn_lookup_body: ppc_lookup_body as *const () as usize,
+            fn_interpret: ppc_do_interpret as *const () as usize,
+            fn_ppc_helper: ppc_helper as *const () as usize,
+            fn_gather_pipe_flush: ppc_gather_pipe_flush as *const () as usize,
+            overrides: self.overrides,
+            plugin_state,
+            stale_ptr: if self.any_stale {
+                self.stale.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            ir_spill: [0; 8],
+            soft_fma_args: [0; 6],
+            enter_rsp: 0,
+        };
+        ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
+        ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;
+        ec
+    }
+
+    /// Looks up `key` (word-aligned) and executes directly against `ec` in place without
+    /// copying the 864-byte [`Ppc32Context`]. Returns `false` if `key` is not mapped.
+    ///
+    /// Re-call [`Self::init_ppc32_exec`] if [`Self::set_ppc32_overrides`] is called after
+    /// initializing `ec`.
+    ///
+    /// # Safety
+    /// `ec` must have been initialized by [`Self::init_ppc32_exec`] on this same module,
+    /// and this method must not be called re-entrantly on the same module.
+    pub unsafe fn enter_exec_ppc32(&self, ec: &mut Ppc32ExecContext, key: u32) -> bool {
+        debug_assert_eq!(self.guest_arch, GuestArch::Ppc32);
+        let key = key & !3;
+        let Some(rx) = self.lookup_with_ppc32_ctx(key, &ec.ctx) else {
+            return false;
+        };
+        ec.ctx.pc = key;
+        let prev_depth = self.enter_depth.get();
+        debug_assert_eq!(prev_depth, 0, "re-entrant LoadedModule::enter_exec_ppc32");
+        struct EnterGuard<'a>(&'a LoadedModule);
+        impl Drop for EnterGuard<'_> {
+            fn drop(&mut self) {
+                let depth = self.0.enter_depth.get().saturating_sub(1);
+                self.0.enter_depth.set(depth);
+                if depth == 0 && self.0.lazy.gc_if_pending() {
+                    self.0.clear_icache();
+                }
+            }
+        }
+        let next_depth = prev_depth
+            .checked_add(1)
+            .expect("LoadedModule::enter_exec_ppc32 depth overflow");
+        self.enter_depth.set(next_depth);
+        let _enter_guard = EnterGuard(self);
+
+        let enter_ptr = unsafe { self.exec.rx_ptr().add(self.enter_offset as usize) };
+        debug_assert_eq!(
+            ec.overrides, self.overrides,
+            "re-call init_ppc32_exec after set_ppc32_overrides"
+        );
+        ec.loaded_ptr = self as *const LoadedModule;
+        ec.plugin_state = unsafe { *self.plugin_state.get() };
+        ec.stale_ptr = if self.any_stale {
+            self.stale.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
+        ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;
+
+        let enter_fn: Ppc32OverrideFn = unsafe { std::mem::transmute(enter_ptr) };
+        unsafe { enter_fn(ec, rx) };
+
+        unsafe { *self.plugin_state.get() = ec.plugin_state };
+        true
+    }
+
     /// Enters compiled PPC32 AOT code starting at `target_body_rx`, mutating `ctx` in place.
     ///
     /// This method is **not re-entrant**: calling `LoadedModule::enter_ppc32()` recursively
@@ -1297,7 +1394,7 @@ impl LoadedModule {
             },
             ir_spill: [0; 8],
             soft_fma_args: [0; 6],
-            _pad_exec: 0,
+            enter_rsp: 0,
         };
         ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
         ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;

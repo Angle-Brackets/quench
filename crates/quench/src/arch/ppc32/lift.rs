@@ -128,6 +128,7 @@ pub struct LiftScratch {
     label_to_block: Vec<(u32, u32)>,
     patches: Vec<PendingPatch>,
     deferred_traps: Vec<(usize, u32, u32)>,
+    deferred_yields: Vec<(usize, u32)>,
 }
 
 impl LiftScratch {
@@ -142,6 +143,7 @@ impl LiftScratch {
         self.label_to_block.clear();
         self.patches.clear();
         self.deferred_traps.clear();
+        self.deferred_yields.clear();
     }
 }
 
@@ -162,6 +164,7 @@ pub fn lift_function(
         func_idx,
         text,
         known_targets,
+        &[],
         options,
         arena,
         &mut scratch,
@@ -177,6 +180,7 @@ pub fn lift_function_with_scratch(
     func_idx: u32,
     text: &Segment,
     known_targets: &dyn Fn(u32) -> bool,
+    yield_pcs: &[u32],
     options: CompileOptions,
     arena: &mut IrArena,
     scratch: &mut LiftScratch,
@@ -241,10 +245,12 @@ pub fn lift_function_with_scratch(
 
     let mut lifter = Lifter {
         known_targets,
+        yield_pcs,
         labels: &mut scratch.labels,
         label_to_block: &mut scratch.label_to_block,
         patches: &mut scratch.patches,
         deferred_traps: &mut scratch.deferred_traps,
+        deferred_yields: &mut scratch.deferred_yields,
         check_msr_fp: options.check_ppc_msr_fp,
         fp_checked: false,
         cur_block: 0,
@@ -347,6 +353,18 @@ pub fn lift_function_with_scratch(
         }
     }
 
+    for (br_idx, yield_pc) in lifter.deferred_yields.drain(..) {
+        let yield_bb = arena.begin_block(yield_pc, false);
+        arena.guest_to_block.pop();
+        arena.push_op(IrOp::Yield { guest_pc: yield_pc });
+        arena.end_block(yield_bb);
+        match &mut arena.ops[br_idx] {
+            IrOp::BranchCond { target_block, .. }
+            | IrOp::BranchZero { target_block, .. } => *target_block = yield_bb,
+            other => panic!("PPC32 lifter internal error: bad deferred yield op {other:?}"),
+        }
+    }
+
     lifter.label_to_block.sort_unstable_by_key(|&(pc, _)| pc);
     for patch in lifter.patches.iter() {
         let Ok(pos) = lifter
@@ -378,10 +396,12 @@ pub fn lift_function_with_scratch(
 
 struct Lifter<'a> {
     known_targets: &'a dyn Fn(u32) -> bool,
+    yield_pcs: &'a [u32],
     labels: &'a [u32],
     label_to_block: &'a mut Vec<(u32, u32)>,
     patches: &'a mut Vec<PendingPatch>,
     deferred_traps: &'a mut Vec<(usize, u32, u32)>,
+    deferred_yields: &'a mut Vec<(usize, u32)>,
     check_msr_fp: bool,
     fp_checked: bool,
     cur_block: u32,
@@ -399,6 +419,11 @@ impl<'a> Lifter<'a> {
     #[inline]
     fn has_label(&self, addr: u32) -> bool {
         self.labels.binary_search(&addr).is_ok()
+    }
+
+    #[inline]
+    fn is_yield_pc(&self, addr: u32) -> bool {
+        !self.yield_pcs.is_empty() && self.yield_pcs.binary_search(&(addr & !3)).is_ok()
     }
 
     #[inline]
@@ -1666,6 +1691,9 @@ impl<'a> Lifter<'a> {
                     if lk {
                         self.emit_call(arena, target, next_pc);
                         return true;
+                    } else if self.is_yield_pc(target) {
+                        arena.push_op(IrOp::Yield { guest_pc: target & !3 });
+                        return false;
                     } else {
                         self.emit_branch_or_tail(arena, target);
                         return false;
@@ -1696,7 +1724,9 @@ impl<'a> Lifter<'a> {
                         });
                         self.close_block(arena);
 
-                        if self.has_label(target) {
+                        if self.is_yield_pc(target) {
+                            self.deferred_yields.push((br_idx, target & !3));
+                        } else if self.has_label(target) {
                             self.patches.push(PendingPatch {
                                 op_idx: br_idx,
                                 target_pc: target,
@@ -1777,7 +1807,9 @@ impl<'a> Lifter<'a> {
                         true
                     }
                 } else {
-                    if self.has_label(target) {
+                    if self.is_yield_pc(target) {
+                        self.deferred_yields.push((br_idx, target & !3));
+                    } else if self.has_label(target) {
                         self.patches.push(PendingPatch {
                             op_idx: br_idx,
                             target_pc: target,
@@ -1829,6 +1861,9 @@ impl<'a> Lifter<'a> {
                     arena.push_op(IrOp::WriteGuestGpr { reg: REG_LR, src: lr_val });
                     self.emit_call(arena, target, next_pc);
                     true
+                } else if self.is_yield_pc(target) {
+                    arena.push_op(IrOp::Yield { guest_pc: target & !3 });
+                    false
                 } else {
                     self.emit_branch_or_tail(arena, target);
                     false
@@ -2423,7 +2458,7 @@ impl<'a> Lifter<'a> {
                 self.emit_write_reg(arena, REG_MSR, new_msr_h);
                 let srr0 = self.emit_read_reg(arena, REG_SRR0);
                 let target = self.emit_alu_imm(arena, AluOp::And, srr0, !3, FlagMask::NONE);
-                arena.push_op(IrOp::JumpIndirect { target });
+                arena.push_op(IrOp::ResetJumpIndirect { target });
                 self.last_cmp = None;
                 self.last_cr0_res = None;
                 self.fp_checked = false;
