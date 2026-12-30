@@ -849,6 +849,34 @@ pub fn build_ppc32_origins(text: &Segment, funcs: &[Function]) -> OriginData {
     build_origins(text, &functions_spans, &[])
 }
 
+enum ExploreReader<'a> {
+    Word(&'a mut dyn FnMut(u32) -> Option<u32>),
+    Byte(&'a mut dyn FnMut(u32) -> Option<u8>),
+}
+
+impl ExploreReader<'_> {
+    #[inline]
+    fn read_word(&mut self, addr: u32) -> Option<u32> {
+        match self {
+            Self::Word(f) => f(addr),
+            Self::Byte(f) => read_be32_fn(*f, addr),
+        }
+    }
+
+    #[inline]
+    fn fills_gaps(&self) -> bool {
+        matches!(self, Self::Byte(_))
+    }
+
+    #[inline]
+    fn read_gap_byte(&mut self, addr: u32) -> Option<u8> {
+        match self {
+            Self::Word(_) => None,
+            Self::Byte(f) => f(addr),
+        }
+    }
+}
+
 /// Performs bounded intra-function CFG discovery for a single big-endian
 /// PowerPC 32-bit entry point, reading guest memory lazily via `read_byte`.
 pub fn explore_single(
@@ -858,10 +886,44 @@ pub fn explore_single(
     max_span: u32,
     code_ranges: &[(u32, u32)],
 ) -> Option<ExploredFunction> {
+    explore_single_core(
+        entry,
+        &mut ExploreReader::Byte(read_byte),
+        max_insns,
+        max_span,
+        code_ranges,
+    )
+}
+
+/// Fast word-oriented variant for Quench's lazy PPC32 compiler, which lifts only
+/// discovered instruction tuples and skips unused byte-by-byte gap reads.
+pub(crate) fn explore_single_fast(
+    entry: u32,
+    read_word: &mut dyn FnMut(u32) -> Option<u32>,
+    max_insns: usize,
+    max_span: u32,
+    code_ranges: &[(u32, u32)],
+) -> Option<ExploredFunction> {
+    explore_single_core(
+        entry,
+        &mut ExploreReader::Word(read_word),
+        max_insns,
+        max_span,
+        code_ranges,
+    )
+}
+
+fn explore_single_core(
+    entry: u32,
+    reader: &mut ExploreReader<'_>,
+    max_insns: usize,
+    max_span: u32,
+    code_ranges: &[(u32, u32)],
+) -> Option<ExploredFunction> {
     if (entry & 3) != 0 || !in_code_ranges(entry, 4, code_ranges) {
         return None;
     }
-    let first_insn = read_be32_fn(read_byte, entry)?;
+    let first_insn = reader.read_word(entry)?;
     if (first_insn >> 26) == 0 {
         return None;
     }
@@ -902,7 +964,7 @@ pub fn explore_single(
             }
             let insn = match first.take() {
                 Some(w) => w,
-                None => match read_be32_fn(read_byte, pc) {
+                None => match reader.read_word(pc) {
                     Some(w) => w,
                     None => {
                         hit_unmapped = true;
@@ -968,7 +1030,7 @@ pub fn explore_single(
                     } else if unconditional {
                         let mut t_min = min_addr;
                         let mut t_max = max_end;
-                        let mut read_word = |addr: u32| read_be32_fn(read_byte, addr);
+                        let mut read_word = |addr: u32| reader.read_word(addr);
                         let is_code = |addr: u32| seen.contains(&addr);
                         let mut is_valid_target = |addr: u32| -> bool {
                             if literal_bits.contains(&addr)
@@ -1050,32 +1112,38 @@ pub fn explore_single(
     }
 
     let seg_len = (max_end - min_addr as u64) as usize;
-    let mut bytes = vec![0u8; seg_len];
-    let mut covered = if seg_len <= MAX_GAP_READ_BYTES {
-        vec![false; seg_len]
-    } else {
+    let fill_gaps = reader.fills_gaps();
+    let bytes = if !fill_gaps && !instructions.is_empty() {
         Vec::new()
-    };
-    for &(pc, insn) in &instructions {
-        let off = (pc - min_addr) as usize;
-        bytes[off..off + 4].copy_from_slice(&insn.to_be_bytes());
-        if !covered.is_empty() {
-            covered[off..off + 4].fill(true);
-        }
-    }
-    if !covered.is_empty() {
-        for off in 0..seg_len {
-            if covered[off] {
-                continue;
+    } else {
+        let mut bytes = vec![0u8; seg_len];
+        let mut covered = if fill_gaps && seg_len <= MAX_GAP_READ_BYTES {
+            vec![false; seg_len]
+        } else {
+            Vec::new()
+        };
+        for &(pc, insn) in &instructions {
+            let off = (pc - min_addr) as usize;
+            bytes[off..off + 4].copy_from_slice(&insn.to_be_bytes());
+            if !covered.is_empty() {
+                covered[off..off + 4].fill(true);
             }
-            if let Some(addr) = min_addr.checked_add(off as u32) {
-                match read_byte(addr) {
-                    Some(b) => bytes[off] = b,
-                    None => hit_unmapped = true,
+        }
+        if fill_gaps && !covered.is_empty() {
+            for off in 0..seg_len {
+                if covered[off] {
+                    continue;
+                }
+                if let Some(addr) = min_addr.checked_add(off as u32) {
+                    match reader.read_gap_byte(addr) {
+                        Some(b) => bytes[off] = b,
+                        None => hit_unmapped = true,
+                    }
                 }
             }
         }
-    }
+        bytes
+    };
 
     Some(ExploredFunction {
         func: Function {

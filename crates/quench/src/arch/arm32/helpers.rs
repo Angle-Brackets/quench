@@ -1,8 +1,7 @@
 //! ABI-uniform slow-path & ISA runtime helpers invoked from compiled ARM32
 //! `x86_64` (`extern "sysv64"`) and `aarch64` (`extern "C"`) machine code.
 
-use crate::runtime::lazy::LazyLookup;
-use crate::runtime::{icache_slot, ExecContext, ICacheSlot};
+use crate::runtime::ExecContext;
 
 macro_rules! aot_helper_fn {
     ($vis:vis unsafe fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
@@ -42,30 +41,7 @@ aot_helper_fn!(pub(crate) unsafe fn lookup_body(ec: *mut ExecContext, key: u32) 
     if loaded_ptr.is_null() {
         return std::ptr::null();
     }
-    let icache_ptr = unsafe { (*ec).icache_ptr };
-    let (ptr, cacheable, reclaimed) =
-        match unsafe { (*loaded_ptr).lookup_or_compile(key, Some(&(*ec).ctx)) } {
-            LazyLookup::Hit { rx, reclaimed } => (rx, true, reclaimed),
-            LazyLookup::MissCacheable { reclaimed } => (std::ptr::null(), true, reclaimed),
-            LazyLookup::MissTransient { reclaimed } => (std::ptr::null(), false, reclaimed),
-        };
-    if reclaimed && !icache_ptr.is_null() {
-        for i in 0..crate::runtime::ICACHE_SLOTS {
-            unsafe {
-                *icache_ptr.add(i) = ICacheSlot::default();
-            }
-        }
-    }
-    if cacheable && !icache_ptr.is_null() {
-        let slot = icache_slot(key);
-        unsafe {
-            *icache_ptr.add(slot) = ICacheSlot {
-                key: key as u64,
-                rx_body: ptr as u64,
-            };
-        }
-    }
-    ptr
+    unsafe { (*loaded_ptr).lookup_with_ctx(key, &(*ec).ctx) }.unwrap_or(std::ptr::null())
 });
 
 aot_helper_fn!(pub(crate) unsafe fn do_interpret(ec: *mut ExecContext, addr: u32, opcode: u32) {

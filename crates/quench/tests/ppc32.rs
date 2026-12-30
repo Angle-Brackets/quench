@@ -4365,3 +4365,383 @@ fn diff_pagetable_unpinned_loads_and_self_loops() {
     init.r[31] = HEAP + 0x20;
     check_all_modes("pt_unpinned_loads_loops", seg, entry, &init, &ram, true, true);
 }
+
+unsafe extern "C" fn noop_interpret_counter(ctx: *mut Ppc32Context, addr: u32, _opcode: u32) {
+    let counter = unsafe { (*ctx).user as *const AtomicU32 };
+    if !counter.is_null() {
+        unsafe { (*counter).fetch_add(1, Ordering::Relaxed) };
+    }
+    unsafe { (*ctx).pc = addr.wrapping_add(4) };
+}
+
+static NOOP_COUNT_HOST: Ppc32Host = Ppc32Host {
+    read8: sys_read8,
+    read16: sys_read16,
+    read32: sys_read32,
+    write8: sys_write8,
+    write16: sys_write16,
+    write32: sys_write32,
+    interpret: noop_interpret_counter,
+    lookup: quench::default_ppc32_lookup,
+};
+
+fn write_be_words(page: &mut [u8], off: usize, words: &[u32]) {
+    for (i, &w) in words.iter().enumerate() {
+        let pos = off + i * 4;
+        page[pos..pos + 4].copy_from_slice(&w.to_be_bytes());
+    }
+}
+
+#[test]
+fn ppc32_lazy_overlay_icbi_recompiles_updated_code() {
+    let mut b = PpcBuilder::new(BASE);
+    let call_r12 = b.addr();
+    b.emit(mfspr(20, SPR_LR));
+    b.emit(mtspr(SPR_CTR, 12));
+    b.emit(bctrl());
+    b.emit(mtspr(SPR_LR, 20));
+    b.emit(blr());
+
+    let icbi_fn = b.addr();
+    b.emit(x_form(31, 0, 0, 3, 982, false)); // icbi 0, r3 (must ignore r0!)
+    b.emit(xl_form(0, 0, 0, 150, false)); // isync
+    b.emit(blr());
+
+    let icbi_base_off = b.addr();
+    b.emit(x_form(31, 0, 4, 3, 982, false)); // icbi r4, r3 (tests rA != 0 and & !31)
+    b.emit(xl_form(0, 0, 0, 150, false)); // isync
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![
+            (call_r12, SeedSource::Entry),
+            (icbi_fn, SeedSource::Entry),
+            (icbi_base_off, SeedSource::Entry),
+        ],
+    );
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    const OVL: u32 = 0x8050_0000;
+    const OVL_OTHER: u32 = 0x8052_0000;
+    let mut ovl_page = vec![0u8; PAGE_SIZE];
+    let mut other_page = vec![0u8; PAGE_SIZE];
+    write_be_words(&mut ovl_page, 0, &[d_form(14, 3, 3, 10), blr()]);
+    write_be_words(&mut other_page, 0, &[d_form(14, 3, 3, 5), blr()]);
+
+    let mut pages = vec![null_mut::<u8>(); 1 << 20];
+    pages[(OVL >> 12) as usize] = ovl_page.as_mut_ptr();
+    pages[(OVL_OTHER >> 12) as usize] = other_page.as_mut_ptr();
+
+    let interp_calls = AtomicU32::new(0);
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[3] = 0;
+    ctx.r[12] = OVL;
+    ctx.lr = RETURN;
+    ctx.budget = 10_000;
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &NOOP_COUNT_HOST;
+    ctx.user = (&interp_calls as *const AtomicU32).cast_mut().cast::<c_void>();
+
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, call_r12) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 10);
+    ctx.r[3] = 0;
+    ctx.r[12] = OVL_OTHER;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, call_r12) });
+    assert_eq!(ctx.r[3], 5);
+    assert_eq!(loaded.lazy_stats().compiled_functions, 2);
+
+    // Overwrite overlay in guest RAM and invalidate via guest `icbi 0, r3` with bogus r0.
+    write_be_words(&mut ovl_page, 0, &[d_form(14, 3, 3, 99), blr()]);
+    ctx.r[0] = 0x1234_0000;
+    ctx.r[3] = OVL;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, icbi_fn) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(interp_calls.load(Ordering::Relaxed), 1, "host.interpret must still observe icbi");
+    assert!(loaded.lazy_stats().invalidations >= 1);
+
+    // Calling OVL through AOT must automatically compile and run v2; OVL_OTHER stays cached.
+    ctx.r[3] = 0;
+    ctx.r[12] = OVL;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, call_r12) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 99);
+    assert_eq!(loaded.lazy_stats().compiled_functions, 3);
+
+    // Overwrite v3 and invalidate via `icbi r4, r3` with unaligned offset inside the 32-byte line.
+    write_be_words(&mut ovl_page, 0, &[d_form(14, 3, 3, 42), blr()]);
+    ctx.r[4] = OVL;
+    ctx.r[3] = 0x1F;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, icbi_base_off) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(interp_calls.load(Ordering::Relaxed), 2);
+
+    ctx.r[3] = 0;
+    ctx.r[12] = OVL;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, call_r12) });
+    assert_eq!(ctx.r[3], 42);
+    assert_eq!(loaded.lazy_stats().compiled_functions, 4);
+
+    // Unrelated overlay must still be cached without recompiling.
+    ctx.r[3] = 0;
+    ctx.r[12] = OVL_OTHER;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, call_r12) });
+    assert_eq!(ctx.r[3], 5);
+    assert_eq!(loaded.lazy_stats().compiled_functions, 4);
+}
+
+#[test]
+fn ppc32_lazy_overlay_hid0_icfi_invalidates_all() {
+    const SPR_HID0: u32 = 1008;
+    const OVL_A: u32 = 0x8050_0000;
+    const OVL_B: u32 = 0x8060_0000;
+
+    let mut b = PpcBuilder::new(BASE);
+    let inv_all = b.addr();
+    b.emit(mtspr(SPR_HID0, 3));
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(seg.clone(), vec![(inv_all, SeedSource::Entry)]);
+    let opts = CompileOptions {
+        target: HostArch::native().unwrap(),
+        threads: Some(1),
+        ..CompileOptions::default()
+    };
+    let loaded = compile_ppc32_program(1, seg.hash(), &prog, &[], opts, |_, _| {})
+        .into_loaded_exec()
+        .unwrap();
+
+    let mut page_a = vec![0u8; PAGE_SIZE];
+    let mut page_b = vec![0u8; PAGE_SIZE];
+    write_be_words(&mut page_a, 0, &[d_form(14, 3, 3, 11), blr()]);
+    write_be_words(&mut page_b, 0, &[d_form(14, 3, 3, 22), blr()]);
+
+    let mut pages = vec![null_mut::<u8>(); 1 << 20];
+    pages[(OVL_A >> 12) as usize] = page_a.as_mut_ptr();
+    pages[(OVL_B >> 12) as usize] = page_b.as_mut_ptr();
+
+    let interp_calls = AtomicU32::new(0);
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &NOOP_COUNT_HOST;
+    ctx.user = (&interp_calls as *const AtomicU32).cast_mut().cast::<c_void>();
+
+    ctx.r[3] = 0;
+    ctx.lr = RETURN;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL_A) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 11);
+
+    ctx.r[3] = 0;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL_B) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 22);
+    assert_eq!(loaded.lazy_stats().compiled_functions, 2);
+
+    // mtspr HID0 without ICFI (0x0800) must NOT invalidate lazy entries.
+    ctx.r[3] = 0x8000;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, inv_all) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(loaded.lazy_stats().invalidations, 0);
+    assert_eq!(interp_calls.load(Ordering::Relaxed), 1);
+
+    // Overwrite both overlays and trigger mtspr HID0, r3 with ICFI (0x0800).
+    write_be_words(&mut page_a, 0, &[d_form(14, 3, 3, 77), blr()]);
+    write_be_words(&mut page_b, 0, &[d_form(14, 3, 3, 88), blr()]);
+    ctx.r[3] = 0x0800;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, inv_all) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(interp_calls.load(Ordering::Relaxed), 2, "host.interpret must observe mtspr HID0");
+    assert!(loaded.lazy_stats().invalidations >= 1);
+
+    ctx.r[3] = 0;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL_A) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 77);
+
+    ctx.r[3] = 0;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL_B) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 88);
+    assert_eq!(loaded.lazy_stats().compiled_functions, 4);
+}
+
+#[test]
+fn ppc32_lazy_invalidation_clears_negative_icache_and_targeted_slots() {
+    const OVL: u32 = 0x8051_0000;
+    const OTHER: u32 = 0x8070_0000;
+
+    let loaded =
+        LoadedModule::empty_lazy_for(GuestArch::Ppc32, CompileOptions::default(), LazyConfig::default())
+            .unwrap();
+
+    let mut ovl_page = vec![0u8; PAGE_SIZE];
+    let mut other_page = vec![0u8; PAGE_SIZE];
+    let mut pages = vec![null_mut::<u8>(); 1 << 20];
+    pages[(OVL >> 12) as usize] = ovl_page.as_mut_ptr();
+    pages[(OTHER >> 12) as usize] = other_page.as_mut_ptr();
+
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &SYS_HOST;
+
+    // First lookup sees zeroed word (0x0000_0000) and caches a negative icache entry.
+    assert!(loaded.lookup_with_ppc32_ctx(OVL, &ctx).is_none());
+    assert_eq!(loaded.lazy_stats().rejected_misses, 1);
+    assert!(loaded.lookup_with_ppc32_ctx(OVL, &ctx).is_none());
+    assert_eq!(loaded.lazy_stats().rejected_misses, 1, "second lookup must hit negative icache");
+
+    // Populate valid code and invalidate that range; negative icache entry must be cleared.
+    write_be_words(&mut ovl_page, 0, &[d_form(14, 3, 3, 7), blr()]);
+    write_be_words(&mut other_page, 0, &[d_form(14, 3, 3, 3), blr()]);
+    loaded.invalidate_code_range_live(OVL, OVL + 0x20);
+
+    ctx.r[3] = 0;
+    ctx.lr = RETURN;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 7);
+    ctx.r[3] = 0;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OTHER) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 3);
+    assert_eq!(loaded.lazy_stats().compiled_functions, 2);
+
+    // Targeted eviction while has_negative_icache == false: overwrite OVL only, verify OTHER untouched.
+    write_be_words(&mut ovl_page, 0, &[d_form(14, 3, 3, 21), blr()]);
+    loaded.invalidate_code_range_live(OVL, OVL + 0x20);
+    ctx.r[3] = 0;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 21);
+    assert_eq!(loaded.lazy_stats().compiled_functions, 3);
+
+    ctx.r[3] = 0;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OTHER) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 3);
+    assert_eq!(loaded.lazy_stats().compiled_functions, 3, "OTHER must stay cached");
+}
+
+#[test]
+fn ppc32_lazy_yield_pcs() {
+    const OVL: u32 = 0x8050_0000;
+    const OVL_COND: u32 = 0x8050_1000;
+    let mut ovl_page = vec![0u8; PAGE_SIZE];
+    let mut cond_page = vec![0u8; PAGE_SIZE];
+    write_be_words(
+        &mut ovl_page,
+        0,
+        &[
+            d_form(14, 3, 3, 1),                      // 0x00: addi r3, r3, 1
+            i_form(OVL + 4, OVL, false, false),       // 0x04: b OVL
+        ],
+    );
+    write_be_words(
+        &mut cond_page,
+        0,
+        &[
+            d_form(14, 3, 3, 1),                            // 0x00: addi r3, r3, 1
+            d_form(11, 0, 4, 0),                            // 0x04: cmpwi cr0, r4, 0
+            b_form(12, 2, OVL_COND + 8, OVL_COND, false, false), // 0x08: beq OVL_COND
+            blr(),                                          // 0x0C: blr
+        ],
+    );
+
+    // Deliberately pass unsorted, duplicate, and unaligned yield PCs to test normalization.
+    let cfg = LazyConfig::default().with_yield_pcs(vec![OVL_COND + 2, OVL + 1, OVL]);
+    let loaded =
+        LoadedModule::empty_lazy_for(GuestArch::Ppc32, CompileOptions::default(), cfg).unwrap();
+
+    let mut pages = vec![null_mut::<u8>(); 1 << 20];
+    pages[(OVL >> 12) as usize] = ovl_page.as_mut_ptr();
+    pages[(OVL_COND >> 12) as usize] = cond_page.as_mut_ptr();
+
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[3] = 0;
+    ctx.lr = RETURN;
+    ctx.budget = 10_000;
+    ctx.read_pages = pages.as_ptr();
+    ctx.write_pages = pages.as_ptr();
+    ctx.host = &SYS_HOST;
+
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL) });
+    assert_eq!(ctx.exit, EXIT_BUDGET);
+    assert_eq!(ctx.pc, OVL);
+    assert_eq!(ctx.r[3], 1);
+
+    ctx.r[3] = 0;
+    ctx.r[4] = 0;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL_COND) });
+    assert_eq!(ctx.exit, EXIT_BUDGET);
+    assert_eq!(ctx.pc, OVL_COND);
+    assert_eq!(ctx.r[3], 1);
+
+    ctx.r[4] = 1;
+    ctx.lr = RETURN;
+    ctx.exit = EXIT_NONE;
+    ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL_COND) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 2);
+}

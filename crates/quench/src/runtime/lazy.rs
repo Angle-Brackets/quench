@@ -9,7 +9,7 @@ use std::time::Instant;
 use crate::arch::arm32::abi::Arm32Context;
 use crate::arch::arm32::discover::{explore_single, Mode};
 use crate::arch::ppc32::abi::Ppc32Context;
-use crate::arch::ppc32::discover::explore_single as explore_ppc32_single;
+use crate::arch::ppc32::discover::explore_single_fast as explore_ppc32_single_fast;
 use crate::arch::ppc32::lift as ppc32_lift;
 use crate::arch::GuestArch;
 #[cfg(not(target_os = "horizon"))]
@@ -160,6 +160,10 @@ pub struct LazyConfig {
     pub record_hints: bool,
     /// Fastmem address mask when loading a masked-fastmem v1 cache from disk without an in-memory mask.
     pub fastmem_mask: Option<u32>,
+    /// Guest PCs (e.g. OS idle/spin-wait loops) where explicit branches emit `IrOp::Yield` (`EXIT_BUDGET`).
+    ///
+    /// Currently applies to PPC32 modules only (ignored on ARM32).
+    pub yield_pcs: Vec<u32>,
     /// Fault-free guest instruction source (default: [`CodeReader::PageTable`]).
     pub reader: CodeReader,
 }
@@ -176,6 +180,7 @@ impl Default for LazyConfig {
             emit_vfp_vectors: true,
             record_hints: true,
             fastmem_mask: None,
+            yield_pcs: Vec::new(),
             reader: CodeReader::PageTable,
         }
     }
@@ -224,6 +229,11 @@ impl LazyConfig {
 
     pub fn with_fastmem_mask(mut self, fastmem_mask: Option<u32>) -> Self {
         self.fastmem_mask = fastmem_mask;
+        self
+    }
+
+    pub fn with_yield_pcs(mut self, yield_pcs: Vec<u32>) -> Self {
+        self.yield_pcs = yield_pcs;
         self
     }
 
@@ -395,6 +405,7 @@ struct LazyState {
     stub_header_len: Option<usize>,
     entries: HashMap<u32, LazyEntry>,
     functions: Vec<Option<LazyFnRecord>>,
+    page_fns: HashMap<u32, Vec<usize>>,
     free_fn_ids: Vec<usize>,
     discovered_hints: Vec<u32>,
     discovered_set: HashSet<u32>,
@@ -412,6 +423,7 @@ impl LazyState {
     fn reclaim_slabs(&mut self) {
         self.entries.clear();
         self.functions.clear();
+        self.page_fns.clear();
         self.free_fn_ids.clear();
         let retired = self.slabs.len();
         self.slabs.clear();
@@ -424,6 +436,7 @@ impl LazyState {
     fn reclaim_slabs(&mut self) {
         self.entries.clear();
         self.functions.clear();
+        self.page_fns.clear();
         self.free_fn_ids.clear();
         self.pending_gc = false;
     }
@@ -451,6 +464,7 @@ pub(crate) struct LazyRuntime {
     compiling: Cell<bool>,
     params: LazyConfigParams,
     code_ranges: Vec<(u32, u32)>,
+    ppc32_yield_pcs: Vec<u32>,
     reader: CodeReader,
     state: UnsafeCell<LazyState>,
 }
@@ -462,6 +476,7 @@ impl LazyRuntime {
             compiling: Cell::new(false),
             params: LazyConfigParams::default(),
             code_ranges: Vec::new(),
+            ppc32_yield_pcs: Vec::new(),
             reader: CodeReader::PageTable,
             state: UnsafeCell::new(LazyState::default()),
         }
@@ -537,6 +552,10 @@ impl LazyRuntime {
                 "LazyConfig::fastmem_mask is only valid for masked Fastmem modules".to_owned(),
             );
         }
+        let mut ppc32_yield_pcs: Vec<u32> =
+            config.yield_pcs.into_iter().map(|pc| pc & !3).collect();
+        ppc32_yield_pcs.sort_unstable();
+        ppc32_yield_pcs.dedup();
         Ok(Self {
             enabled: Cell::new(true),
             compiling: Cell::new(false),
@@ -551,6 +570,7 @@ impl LazyRuntime {
                 fastmem_mask: config.fastmem_mask,
             },
             code_ranges: config.code_ranges,
+            ppc32_yield_pcs,
             reader: config.reader,
             state: UnsafeCell::new(LazyState::default()),
         })
@@ -799,13 +819,29 @@ impl LazyRuntime {
         let gen_before = unsafe { (*self.state.get()).invalidate_gen };
         let start = Instant::now();
         let reader = &self.reader;
-        let mut read_byte = |guest_addr: u32| -> Option<u8> {
-            let mut b = [0u8; 1];
-            (reader.read_bytes_ppc32(guest_addr, &mut b, flags, ctx) == 1).then_some(b[0])
+        let mut read_word = |guest_addr: u32| -> Option<u32> {
+            let mut b = [0u8; 4];
+            let n = reader.read_bytes_ppc32(guest_addr, &mut b, flags, ctx);
+            if n == 4 {
+                Some(u32::from_be_bytes(b))
+            } else if n > 0 {
+                let mut got = n;
+                while got < 4 {
+                    let next = guest_addr.checked_add(got as u32)?;
+                    let k = reader.read_bytes_ppc32(next, &mut b[got..], flags, ctx);
+                    if k == 0 {
+                        return None;
+                    }
+                    got += k;
+                }
+                Some(u32::from_be_bytes(b))
+            } else {
+                None
+            }
         };
-        let Some(explored) = explore_ppc32_single(
+        let Some(explored) = explore_ppc32_single_fast(
             addr,
-            &mut read_byte,
+            &mut read_word,
             self.params.max_insns_per_fn,
             self.params.max_span_bytes,
             &self.code_ranges,
@@ -849,7 +885,7 @@ impl LazyRuntime {
                 u32::MAX,
                 &explored.segment,
                 &known_fn,
-                &[],
+                &self.ppc32_yield_pcs,
                 options,
                 arena,
                 lift_scratch,
@@ -1123,6 +1159,19 @@ impl LazyRuntime {
             owned_keys.push(entry_key);
         }
 
+        for &(s, e) in &spans {
+            if s >= e {
+                continue;
+            }
+            let ps = s >> 12;
+            let pe = (e - 1) >> 12;
+            for p in ps..=pe {
+                let list = state.page_fns.entry(p).or_default();
+                if list.last() != Some(&fn_id) && !list.contains(&fn_id) {
+                    list.push(fn_id);
+                }
+            }
+        }
         state.functions[fn_id] = Some(LazyFnRecord {
             spans,
             keys: owned_keys,
@@ -1148,30 +1197,90 @@ impl LazyRuntime {
     }
 
     pub(crate) fn invalidate_range(&self, start: u32, end: u32, can_reclaim_slabs: bool) -> usize {
+        self.invalidate_range_with_keys(start, end, can_reclaim_slabs, |_| {})
+    }
+
+    pub(crate) fn invalidate_range_with_keys(
+        &self,
+        start: u32,
+        end: u32,
+        can_reclaim_slabs: bool,
+        mut on_key: impl FnMut(u32),
+    ) -> usize {
         if start >= end {
             return 0;
         }
         let state = unsafe { &mut *self.state.get() };
         state.invalidate_gen = state.invalidate_gen.wrapping_add(1);
+        state.stats.invalidations = state.stats.invalidations.saturating_add(1);
+        if state.entries.is_empty() && state.page_fns.is_empty() {
+            #[cfg(not(target_os = "horizon"))]
+            if !state.slabs.is_empty() {
+                if can_reclaim_slabs {
+                    state.reclaim_slabs();
+                } else if state.slabs.len() >= self.params.max_slabs {
+                    state.pending_gc = true;
+                }
+            }
+            #[cfg(target_os = "horizon")]
+            if can_reclaim_slabs {
+                state.reclaim_slabs();
+            }
+            return 0;
+        }
+        let p_start = start >> 12;
+        let p_end = (end - 1) >> 12;
+        let mut candidates: Vec<usize> = Vec::new();
+        if (p_end - p_start) <= 256 {
+            for p in p_start..=p_end {
+                if let Some(ids) = state.page_fns.get(&p) {
+                    candidates.extend_from_slice(ids);
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+        } else {
+            candidates.extend(0..state.functions.len());
+        }
         let mut removed = 0usize;
-        for (fn_id, slot) in state.functions.iter_mut().enumerate() {
-            let Some(rec) = slot.as_ref() else {
-                continue;
-            };
-            let overlaps = rec.spans.iter().any(|&(s, e)| s < end && start < e);
+        for fn_id in candidates {
+            let overlaps = state
+                .functions
+                .get(fn_id)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|rec| rec.spans.iter().any(|&(s, e)| s < end && start < e));
             if !overlaps {
                 continue;
             }
+            let Some(rec) = state.functions[fn_id].take() else {
+                continue;
+            };
+            for &(s, e) in &rec.spans {
+                if s >= e {
+                    continue;
+                }
+                let ps = s >> 12;
+                let pe = (e - 1) >> 12;
+                for p in ps..=pe {
+                    if let std::collections::hash_map::Entry::Occupied(mut occ) =
+                        state.page_fns.entry(p)
+                    {
+                        occ.get_mut().retain(|&id| id != fn_id);
+                        if occ.get().is_empty() {
+                            occ.remove();
+                        }
+                    }
+                }
+            }
             for &k in &rec.keys {
+                on_key(k);
                 if state.entries.get(&k).is_some_and(|e| e.fn_id == fn_id) {
                     state.entries.remove(&k);
                 }
             }
-            *slot = None;
             state.free_fn_ids.push(fn_id);
             removed += 1;
         }
-        state.stats.invalidations = state.stats.invalidations.saturating_add(1);
         if state.entries.is_empty() {
             #[cfg(not(target_os = "horizon"))]
             if !state.slabs.is_empty() {

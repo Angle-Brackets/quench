@@ -53,6 +53,32 @@ aot_helper_fn!(pub(crate) unsafe fn ppc_lookup_body(ec: *mut Ppc32ExecContext, k
 });
 
 aot_helper_fn!(pub(crate) unsafe fn ppc_do_interpret(ec: *mut Ppc32ExecContext, addr: u32, opcode: u32) {
+    if (opcode >> 26) == 31 {
+        let xo = (opcode >> 1) & 0x3FF;
+        if xo == 982 {
+            // icbi rA, rB: automatically invalidate overlapping lazy overlay entries.
+            let ra = ((opcode >> 16) & 31) as usize;
+            let rb = ((opcode >> 11) & 31) as usize;
+            let base = if ra == 0 { 0 } else { unsafe { (*ec).ctx.r[ra] } };
+            let ea = base.wrapping_add(unsafe { (*ec).ctx.r[rb] }) & !31;
+            let loaded_ptr = unsafe { (*ec).loaded_ptr };
+            if !loaded_ptr.is_null() {
+                unsafe { (*loaded_ptr).invalidate_code_range_live(ea, ea.saturating_add(32)) };
+            }
+        } else if xo == 467 {
+            // mtspr HID0, rS with HID0.ICFI (bit 0x0800): flash-invalidate all lazy entries.
+            let spr = ((opcode >> 16) & 0x1F) | (((opcode >> 11) & 0x1F) << 5);
+            if spr == 1008 {
+                let rs = ((opcode >> 21) & 31) as usize;
+                if (unsafe { (*ec).ctx.r[rs] } & 0x0800) != 0 {
+                    let loaded_ptr = unsafe { (*ec).loaded_ptr };
+                    if !loaded_ptr.is_null() {
+                        unsafe { (*loaded_ptr).invalidate_code_range_live(0, u32::MAX) };
+                    }
+                }
+            }
+        }
+    }
     unsafe { ((*(*ec).ctx.host).interpret)(&mut (*ec).ctx, addr, opcode) };
 });
 

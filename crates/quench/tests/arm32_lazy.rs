@@ -1009,6 +1009,52 @@ fn overlay_hotswap_aot_patching_negative_icache_and_live_invalidation() {
     assert_eq!(m.ctx.r[1], 0x2222);
 }
 
+#[test]
+fn arm32_live_invalidation_clears_negative_icache_from_lookup_body() {
+    let mut b = Builder::new(BASE);
+    let caller_indirect = b.addr();
+    b.arm(0xE92D_4000); // push {lr}
+    b.arm(0xE12F_FF31); // blx r1
+    b.arm(0xE8BD_8000); // pop {pc}
+
+    let (_, loaded) = compile_loaded_with_opts(
+        b.bytes.clone(),
+        &[(caller_indirect, SeedSource::Entry)],
+        &[],
+        CompileOptions::default(),
+    );
+
+    let mut m = Machine::new(&MINIMAL_HOST);
+    m.host.map_code(BASE, &b.bytes);
+
+    // Trigger a negative icache entry from inside enter() via arm32::helpers::lookup_body.
+    m.ctx.r[1] = NEG_CACHE_BASE;
+    assert!(m.run_pc(&loaded, caller_indirect, 100_000));
+    assert_eq!(m.ctx.exit, EXIT_UNWIND);
+    assert_eq!(m.ctx.r[15], NEG_CACHE_BASE);
+    let rej = loaded.lazy_stats().rejected_misses;
+    assert_eq!(rej, 1);
+
+    // Second miss hits the negative icache slot (no re-exploration).
+    m.ctx.r[1] = NEG_CACHE_BASE;
+    assert!(m.run_pc(&loaded, caller_indirect, 100_000));
+    assert_eq!(m.ctx.exit, EXIT_UNWIND);
+    assert_eq!(loaded.lazy_stats().rejected_misses, rej);
+
+    // Map code and call invalidate_code_range_live (NOT full invalidate_code_range).
+    let mut late = Builder::new(NEG_CACHE_BASE);
+    late.arm(dp_imm(AL, OP_MOV, false, 0, 0, 0x66, 0));
+    late.arm(0xE12F_FF1E);
+    m.host.map_code(NEG_CACHE_BASE, &late.bytes);
+    loaded.invalidate_code_range_live(NEG_CACHE_BASE, NEG_CACHE_BASE + 0x100);
+
+    m.ctx.r[0] = 0;
+    m.ctx.r[1] = NEG_CACHE_BASE;
+    assert!(m.run_pc(&loaded, caller_indirect, 100_000));
+    assert_eq!(m.ctx.exit, EXIT_NONE);
+    assert_eq!(m.ctx.r[0], 0x66);
+}
+
 // ---------------------------------------------------------------------------
 // Scenario 5: Sentinel PCs, code_ranges, misaligned ARM, & UDF -> EXIT_UNDEF
 // ---------------------------------------------------------------------------

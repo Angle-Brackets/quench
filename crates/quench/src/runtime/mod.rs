@@ -357,6 +357,7 @@ pub struct LoadedModule {
     // Raw pointer to a heap-allocated `[ICacheSlot; ICACHE_SLOTS]` so we never
     // form `&mut Box<...>` or `&mut [ICacheSlot]` aliasing `ExecContext::icache_ptr`.
     icache: *mut ICacheSlot,
+    has_negative_icache: Cell<bool>,
     override_keys: Vec<u32>,
     overrides: [usize; MAX_OVERRIDES],
     plugin_state: UnsafeCell<PluginState>,
@@ -410,6 +411,7 @@ impl LoadedModule {
             stale,
             any_stale: false,
             icache,
+            has_negative_icache: Cell::new(false),
             override_keys: Vec::new(),
             overrides: [0usize; MAX_OVERRIDES],
             plugin_state: UnsafeCell::new(PluginState::default()),
@@ -668,6 +670,7 @@ impl LoadedModule {
     }
 
     pub fn clear_icache(&self) {
+        self.has_negative_icache.set(false);
         for i in 0..ICACHE_SLOTS {
             unsafe {
                 *self.icache.add(i) = ICacheSlot::default();
@@ -763,6 +766,11 @@ impl LoadedModule {
     /// previously uncompiled targets.
     #[inline]
     pub fn lookup_uncached(&self, key: u32) -> Option<*const u8> {
+        let key = if self.guest_arch == GuestArch::Ppc32 {
+            key & !3
+        } else {
+            key
+        };
         match self.lookup_or_compile(key, None) {
             LazyLookup::Hit { rx, reclaimed } => {
                 if reclaimed {
@@ -781,6 +789,11 @@ impl LoadedModule {
 
     #[inline]
     pub fn lookup(&self, key: u32) -> Option<*const u8> {
+        let key = if self.guest_arch == GuestArch::Ppc32 {
+            key & !3
+        } else {
+            key
+        };
         let slot = icache_slot(key);
         let entry = unsafe { *self.icache.add(slot) };
         if entry.key == key as u64 {
@@ -804,6 +817,7 @@ impl LoadedModule {
                     self.clear_icache();
                 }
                 if !self.lazy.needs_ctx_to_compile(self.flags) {
+                    self.has_negative_icache.set(true);
                     unsafe {
                         *self.icache.add(slot) = ICacheSlot {
                             key: key as u64,
@@ -826,6 +840,7 @@ impl LoadedModule {
     /// so [`CodeReader::PageTable`] can read guest code pages before `enter()`.
     #[inline]
     pub fn lookup_with_ctx(&self, key: u32, ctx: &Arm32Context) -> Option<*const u8> {
+        debug_assert_eq!(self.guest_arch, GuestArch::Arm32);
         let slot = icache_slot(key);
         let entry = unsafe { *self.icache.add(slot) };
         if entry.key == key as u64 {
@@ -848,6 +863,7 @@ impl LoadedModule {
                 if reclaimed {
                     self.clear_icache();
                 }
+                self.has_negative_icache.set(true);
                 unsafe {
                     *self.icache.add(slot) = ICacheSlot {
                         key: key as u64,
@@ -892,6 +908,7 @@ impl LoadedModule {
                 if reclaimed {
                     self.clear_icache();
                 }
+                self.has_negative_icache.set(true);
                 unsafe {
                     *self.icache.add(slot) = ICacheSlot {
                         key: key as u64,
@@ -1035,8 +1052,18 @@ impl LoadedModule {
         if start >= end {
             return 0;
         }
-        let invalidated = self.lazy.invalidate_range(start, end, false);
-        self.clear_icache();
+        let invalidated = self.lazy.invalidate_range_with_keys(start, end, false, |k| {
+            let slot = icache_slot(k);
+            unsafe {
+                let ptr = self.icache.add(slot);
+                if (*ptr).key == k as u64 {
+                    *ptr = ICacheSlot::default();
+                }
+            }
+        });
+        if self.has_negative_icache.get() {
+            self.clear_icache();
+        }
         invalidated
     }
 
