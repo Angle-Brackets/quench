@@ -252,17 +252,17 @@ Shared GitHub-hosted ARM64 VMs (`macos-latest` Apple Silicon and `ubuntu-24.04-a
 |----------|--------|---------------:|-------------------:|-------------:|-------------:|--------------:|
 | Ryzen 5 5600X | `x86_64` | 6.78 | 75.43 | 13.90 | 19.79 | **14.90** (min 10.97, p95 21.76, p99 29.75) |
 | Ryzen 5 5600X | `aarch64` (cross) | 6.78 | 63.70 | 16.46 | 20.22 | — |
-| macOS Apple Silicon (CI) | `aarch64` | 6.86 | 74.73 | 14.03 | 20.22 | **7.54** (min 5.29, p95 12.58, p99 20.71) |
-| Linux ARM64 (CI) | `aarch64` | 4.85 | 79.73 | 13.15 | 20.22 | **12.19** (min 9.91, p95 15.32, p99 22.02) |
+| macOS Apple Silicon (CI) | `aarch64` | 7.61 | 84.88 | 12.35 | 15.92 | **7.46** (min 5.46, p95 12.58, p99 24.54) |
+| Linux ARM64 (CI) | `aarch64` | 7.33 | 97.38 | 10.77 | 15.92 | **15.19** (min 12.08, p95 21.23, p99 39.40) |
 
 **Warm steady-state PPC32 kernels** (AOT Default / AOT Turbo; median of 7 runs after 1 warmup):
 
 | Kernel | Ryzen 5 5600X (`x86_64`) | macOS Apple Silicon (CI) | Linux ARM64 (CI) | Checksum |
 |--------|-------------------------:|-------------------------:|-----------------:|----------|
-| ALU mix (100k) | 0.410 / 0.409 ms | 1.628 / 1.608 ms | 1.864 / 1.861 ms | `0xA2E40CD5` |
-| Recursive `fib(28)` | 6.143 / 4.071 ms | 10.860 / 9.906 ms | 12.368 / 11.598 ms | `0x0004D973` |
-| BE mem stride sum (64K × 200) | 2.830 / 2.181 ms | 12.906 / 13.609 ms | 17.537 / 17.155 ms | `0x61090000` |
-| Paired-Singles 4×4 matvec (25k) | 0.735 / 0.726 ms | 2.804 / 3.070 ms | 2.694 / 2.688 ms | `0x81000548` |
+| ALU mix (100k) | 0.410 / 0.409 ms | 0.471 / 0.707 ms | 0.353 / 0.355 ms | `0xA2E40CD5` |
+| Recursive `fib(28)` | 6.143 / 4.071 ms | 5.189 / 3.105 ms | 6.014 / 3.826 ms | `0x0004D973` |
+| BE mem stride sum (64K × 200) | 2.830 / 2.181 ms | 3.108 / 1.926 ms | 3.087 / 1.854 ms | `0x61090000` |
+| Paired-Singles 4×4 matvec (25k) | 0.735 / 0.726 ms | 2.930 / 2.941 ms | 5.002 / 5.024 ms | `0x81000548` |
 
 *Note: exact Gekko single-precision semantics (`Force25Bit` on `frC` and single-rounding `FmaS`/`FmsS` 2Sum tie-break checks) are enabled by default; on `x86_64` hosts without FMA3, Quench falls back automatically to a clean-room pure-Rust 256-bit exact FMA helper (`CACHE_FLAG_X64_FMA3` tracks hardware FMA3 caches).*
 
