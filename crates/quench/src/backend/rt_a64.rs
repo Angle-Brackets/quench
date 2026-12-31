@@ -393,7 +393,12 @@ pub(crate) fn emit_runtime_stubs_for(
 ) -> RuntimeStubs {
     // 1. sync_out (uses ONLY x16, x17 so x25, x26, x27 are preserved!)
     let sync_out = buf.pos();
-    if abi.sync_arm32_pins {
+    if abi.guest_arch == GuestArch::Ppc32 {
+        for i in 0..7u8 {
+            buf.emit(a64::stp32_off(i * 2, i * 2 + 1, 19, abi.ctx_r0 as i16 + (i as i16) * 8));
+        }
+        buf.emit(a64::stp32_off(14, 15, 19, abi.ctx_r0 as i16 + 33 * 4)); // LR=132, CTR=136
+    } else if abi.sync_arm32_pins {
         for i in 0..8u8 {
             buf.emit(a64::stp32_off(i * 2, i * 2 + 1, 19, (i as i16) * 8));
         }
@@ -423,7 +428,12 @@ pub(crate) fn emit_runtime_stubs_for(
 
     // 2. sync_in (uses ONLY x16, x17 so x25, x26, x27 are preserved, and sets hardware NZCV = w23!)
     let sync_in = buf.pos();
-    if abi.sync_arm32_pins {
+    if abi.guest_arch == GuestArch::Ppc32 {
+        for i in 0..7u8 {
+            buf.emit(a64::ldp32_off(i * 2, i * 2 + 1, 19, abi.ctx_r0 as i16 + (i as i16) * 8));
+        }
+        buf.emit(a64::ldp32_off(14, 15, 19, abi.ctx_r0 as i16 + 33 * 4)); // LR=132, CTR=136
+    } else if abi.sync_arm32_pins {
         for i in 0..8u8 {
             buf.emit(a64::ldp32_off(i * 2, i * 2 + 1, 19, (i as i16) * 8));
         }
@@ -555,7 +565,10 @@ pub(crate) fn emit_runtime_stubs_for(
         if ppc_pt {
             if let Some(w) = width {
                 // Inline PageTable fast-hit for ColdPageGroup reads straddling a 4 KiB boundary.
+                // Preserve pinned PPC32 guest GPRs `x0..x3` across scratch use on every exit path.
                 buf.emit(a64::mrs_nzcv(23));
+                buf.emit(a64::stp64_pre(0, 1, SP, -32));
+                buf.emit(a64::stp64_off(2, 3, SP, 16));
                 let j_slow_tbl = buf.emit(a64::nop());
                 buf.emit(a64::and32_imm(0, 16, 0xFFF).unwrap());
                 let j_slow_cross = if w > 1 {
@@ -581,6 +594,8 @@ pub(crate) fn emit_runtime_stubs_for(
                     }
                     _ => unreachable!(),
                 };
+                buf.emit(a64::ldp64_off(2, 3, SP, 16));
+                buf.emit(a64::ldp64_post(0, 1, SP, 32));
                 buf.emit(a64::msr_nzcv(23));
                 buf.emit(a64::ret());
                 let slow_pos = buf.pos();
@@ -589,6 +604,8 @@ pub(crate) fn emit_runtime_stubs_for(
                     buf.patch(j, a64::b_cond(cond::HI, slow_pos as i32 - j as i32));
                 }
                 buf.patch(j_slow_page, a64::cbz64(2, slow_pos as i32 - j_slow_page as i32));
+                buf.emit(a64::ldp64_off(2, 3, SP, 16));
+                buf.emit(a64::ldp64_post(0, 1, SP, 32));
                 buf.emit(a64::msr_nzcv(23));
             }
         }
@@ -617,8 +634,11 @@ pub(crate) fn emit_runtime_stubs_for(
         if abi.guest_arch == GuestArch::Ppc32 {
             if let Some(width) = gp_width {
                 // Fast path for GC/Wii GX write-gather pipe (0xCC00_8000 page).
-                // Preserves x19..x29 (except x23 NZCV scratch), x30, d8..d15, and NZCV.
+                // Preserves pinned PPC32 guest GPRs `x0..x3`, x19..x29 (except x23 NZCV scratch),
+                // x30, d8..d15, and NZCV across every exit path.
                 buf.emit(a64::mrs_nzcv(23));
+                buf.emit(a64::stp64_pre(0, 1, SP, -32));
+                buf.emit(a64::stp64_off(2, 3, SP, 16));
                 buf.emit(a64::and32_imm(0, 16, 0xFFFF_F000).unwrap());
                 buf.mov_imm32(1, 0xCC00_8000);
                 buf.emit(a64::cmp32_reg(0, 1));
@@ -652,7 +672,9 @@ pub(crate) fn emit_runtime_stubs_for(
                 buf.emit(a64::subs64_imm(ZR, 17, 32, false));
                 let j_done = buf.emit(a64::nop());
 
-                // Cold flush path (cursor - base >= 32): restore NZCV so sync_out saves it.
+                // Cold flush path (cursor - base >= 32): restore `x0..x3` and NZCV before `sync_out`.
+                buf.emit(a64::ldp64_off(2, 3, SP, 16));
+                buf.emit(a64::ldp64_post(0, 1, SP, 32));
                 buf.emit(a64::msr_nzcv(23));
                 buf.emit(a64::stp64_pre(29, 30, SP, -16));
                 buf.emit(a64::mov_sp(29, SP));
@@ -666,6 +688,8 @@ pub(crate) fn emit_runtime_stubs_for(
 
                 let done_pos = buf.pos();
                 buf.patch(j_done, a64::b_cond(cond::LO, done_pos as i32 - j_done as i32));
+                buf.emit(a64::ldp64_off(2, 3, SP, 16));
+                buf.emit(a64::ldp64_post(0, 1, SP, 32));
                 buf.emit(a64::msr_nzcv(23));
                 buf.emit(a64::ret());
 
@@ -723,6 +747,8 @@ pub(crate) fn emit_runtime_stubs_for(
                     }
                     buf.patch(j_pt_page, a64::cbz64(2, slow_pos as i32 - j_pt_page as i32));
                 }
+                buf.emit(a64::ldp64_off(2, 3, SP, 16));
+                buf.emit(a64::ldp64_post(0, 1, SP, 32));
                 buf.emit(a64::msr_nzcv(23));
             }
         }
@@ -1094,6 +1120,7 @@ pub(crate) struct UnpatchedA64Fn {
     pub entry_local: u32,
     pub labels: Vec<(u32, u32)>,
     pub spans: Vec<(u32, u32)>,
+    pub fault_entries: Vec<(u32, u32)>,
     pub(crate) relocs: Vec<Reloc>,
 }
 

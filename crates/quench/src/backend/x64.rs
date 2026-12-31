@@ -348,6 +348,14 @@ impl X64Buf {
         self.emit_u8(0x58 | (r & 7));
     }
 
+    pub fn pushfq(&mut self) {
+        self.emit_u8(0x9C);
+    }
+
+    pub fn popfq(&mut self) {
+        self.emit_u8(0x9D);
+    }
+
     pub fn ret(&mut self) {
         self.bytes.push(0xC3);
     }
@@ -801,6 +809,14 @@ impl X64Buf {
     /// upper-lane dependencies and enables 0-cycle move elimination).
     pub fn movaps_xmm_xmm(&mut self, dst: u8, src: u8) {
         self.emit_rr(None, false, 0x0F, Some(0x28), dst, src, false);
+    }
+
+    pub fn movups_load(&mut self, xmm: u8, base: u8, disp: i32) {
+        self.emit_mem(None, false, 0x0F, Some(0x10), xmm, base, disp, false);
+    }
+
+    pub fn movups_store(&mut self, base: u8, disp: i32, xmm: u8) {
+        self.emit_mem(None, false, 0x0F, Some(0x11), xmm, base, disp, false);
     }
 
     pub fn movss_load(&mut self, xmm: u8, base: u8, disp: i32) {

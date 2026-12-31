@@ -1546,7 +1546,7 @@ impl DiffHarness {
                     unsafe { module.enter(&mut ctx, rx) };
                 }
             }
-            MemoryMode::Fastmem { mask: None } => {
+            MemoryMode::Fastmem { mask: None } | MemoryMode::FaultFastmem => {
                 #[cfg(target_pointer_width = "64")]
                 {
                     self.arena.write_slice(HEAP_BASE, &ram.heap).expect("write heap");
@@ -1619,6 +1619,7 @@ impl DiffHarness {
             entries: image.entries.clone(),
             origins: image.origins.clone(),
             override_keys: image.override_keys.clone(),
+            fault_entries: image.fault_entries.clone(),
             fastmem_mask: image.fastmem_mask,
         };
         let loaded = cloned.into_loaded_exec().expect("into_loaded_exec failed");

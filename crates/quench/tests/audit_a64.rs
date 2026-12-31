@@ -591,3 +591,74 @@ fn audit_ppc32_a64_structure_and_objdump() {
         }
     }
 }
+
+#[test]
+fn audit_ppc32_a64_hot_gpr_pinning_in_mem_stride_loop() {
+    const PPC_BASE: u32 = 0x8000_0000;
+    let d_form = |op: u32, rd: u32, ra: u32, imm: i16| -> u32 {
+        (op << 26) | ((rd & 31) << 21) | ((ra & 31) << 16) | ((imm as u16) as u32)
+    };
+    let xo_form = |rd: u32, ra: u32, rb: u32, xo: u32| -> u32 {
+        (31 << 26) | ((rd & 31) << 21) | ((ra & 31) << 16) | ((rb & 31) << 11) | (xo << 1)
+    };
+    let mut words = vec![
+        d_form(32, 5, 3, 0),    // loop: lwz r5, 0(r3)
+        xo_form(6, 6, 5, 266),  //       add r6, r6, r5
+        d_form(14, 3, 3, 4),    //       addi r3, r3, 4
+        0x4200_FFF4,            //       bdnz loop (-12)
+        0x4E80_0020,            //       blr
+    ];
+    let bytes: Vec<u8> = words.drain(..).flat_map(u32::to_be_bytes).collect();
+    let seg = Segment::new(PPC_BASE, bytes);
+    let prog = Program::new(seg.clone(), vec![(PPC_BASE, SeedSource::Entry)]);
+    let opts = CompileOptions {
+        target: HostArch::AArch64,
+        threads: Some(1),
+        ..CompileOptions::turbo_fastmem(None)
+    };
+    let image = compile_ppc32_program(0xBEEF_0001, seg.hash(), &prog, &[], opts, |_, _| {});
+    verify_a64_structure_for(&image, GuestArch::Ppc32);
+
+    let objdump = find_a64_objdump();
+    if let Some(ref bin) = objdump {
+        verify_a64_objdump("ppc32_mem_stride_pinned", &image, bin);
+    }
+
+    // Locate the compiled function bytes starting at entry offset and inspect raw encodings:
+    // none of the loop body instructions may load/store `[x19, #imm]` (unsigned offset ldr/str
+    // with Rn == 19) for guest GPRs r3, r5, r6, or CTR.
+    let code = image.code_bytes();
+    let entry_off = image
+        .entries
+        .iter()
+        .find(|&&(k, _)| k == PPC_BASE)
+        .expect("entry missing")
+        .1 as usize;
+    let mut ctx_mem_ops = 0usize;
+    let mut saw_fastmem_ldr = false;
+    let mut saw_ctr_sub = false;
+    for chunk in code[entry_off..].chunks_exact(4).take(16) {
+        let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        // `ldr/str w*, [x19, #uoff]`: 0xB940_0000 / 0xB900_0000 with Rn (bits 9..5) == 19.
+        if (insn & 0xFFC0_03E0) == 0xB940_0260 || (insn & 0xFFC0_03E0) == 0xB900_0260 {
+            ctx_mem_ops += 1;
+        }
+        // `ldr w*, [x20, w3, uxtw]`: 0xB863_4A80 mask over Rd.
+        if (insn & 0xFFFF_FFE0) == 0xB863_4A80 {
+            saw_fastmem_ldr = true;
+        }
+        // `subs w15, w15, #1` (0x7100_05EF) or `sub w15, w15, #1` (0x5100_05EF).
+        if insn == 0x7100_05EF || insn == 0x5100_05EF {
+            saw_ctr_sub = true;
+        }
+        if insn == 0xD65F_03C0 {
+            break;
+        }
+    }
+    assert_eq!(
+        ctx_mem_ops, 0,
+        "PPC32 AArch64 BE mem stride loop must keep r3/r5/r6/CTR in pinned w3/w5/w6/w15 with zero [x19, #off] reloads/stores"
+    );
+    assert!(saw_fastmem_ldr, "expected fastmem ldr w*, [x20, w3, uxtw]");
+    assert!(saw_ctr_sub, "expected pinned CTR decrement on w15");
+}

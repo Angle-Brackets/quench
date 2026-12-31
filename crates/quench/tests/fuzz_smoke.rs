@@ -561,6 +561,7 @@ fn clone_image(img: &CompiledImage) -> CompiledImage {
         entries: img.entries.clone(),
         origins: img.origins.clone(),
         override_keys: img.override_keys.clone(),
+        fault_entries: img.fault_entries.clone(),
     }
 }
 

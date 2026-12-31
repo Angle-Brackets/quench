@@ -1,7 +1,5 @@
 //! `quench` — CLI tool for compiling, inspecting, and benchmarking Quench
 //! Ahead-of-Time (AOT) binary-to-binary images.
-//!
-//! Author: Soupa
 
 use std::fs::{self, File};
 #[cfg(not(target_os = "horizon"))]
@@ -17,10 +15,11 @@ use std::time::Instant;
 use quench::arch::arm32::discover;
 use quench::arch::ppc32::discover as ppc32_discover;
 use quench::{
-    compile_layout, compile_ppc32_program, compile_program, BinaryLayout, CompileOptions,
-    CompiledImage, GuestArch, HostArch, MemoryMode, Program, SeedSource, Segment, SegmentDesc,
-    CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET,
-    CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET,
+    compile_layout, compile_ppc32_layout, compile_ppc32_program, compile_program, BinaryLayout,
+    CompileOptions, CompiledImage, GuestArch, HostArch, MemoryMode, Program, SeedSource, Segment,
+    SegmentDesc, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_FAULT, CACHE_FLAG_FASTMEM_MASKED,
+    CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET,
+    CACHE_FLAG_PPC_MSR_FP, CACHE_FLAG_X64_FMA3,
 };
 #[cfg(not(target_os = "horizon"))]
 use quench::{
@@ -105,7 +104,6 @@ fn print_help() {
     println!(
         "\
 quench {} — fast zero-C-compiler AOT micro-compiler CLI
-Author: Soupa
 
 USAGE:
     quench <SUBCOMMAND> [OPTIONS]
@@ -124,8 +122,9 @@ SUBCOMMANDS:
           --lazy                 Benchmark lazy on-demand compile latency & warm exec speed
 
     compile <input.bin> -o <out.qnc> [OPTIONS]
-        Compile a raw ARM32 guest binary into a QUENCH01 cache file.
+        Compile a raw ARM32 or PPC32 guest binary into a QUENCH01 cache file.
           -o, --output <path>    Output .qnc cache path (required)
+          --arch <arm32|ppc32>   Guest architecture (default: arm32)
           --base <addr>          Guest .text base address (default: 0x00100000)
           --entry <addr>         Guest entry address (default: same as --base)
           --target <T>           native | x64 | a64 (default: native)
@@ -135,6 +134,9 @@ SUBCOMMANDS:
           --no-vfp-vectors       Disable FPSCR.LEN short-vector VFPv2 checks
           --fastmem              Use 4 GiB fastmem flat-arena addressing
           --fastmem-mask <mask>  Use masked fastmem addressing (u32 hex or dec)
+          --fault-fastmem        Use unmasked fastmem with OS fault-handled slow paths
+          --check-msr-fp         Emit PPC32 MSR.FP availability checks
+          --no-fma3              Disable x86_64 hardware FMA3 for PPC32
           --no-budget            Omit per-block cycle-budget checks
           --no-verify-ret        Omit indirect return-PC verification checks
           --no-stale             Omit per-function AOT entry stale checks
@@ -221,6 +223,7 @@ impl TargetSpec {
 fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
+    let mut guest_arch = GuestArch::Arm32;
     let mut base = DEFAULT_BASE;
     let mut entry: Option<u32> = None;
     let mut target = TargetSpec::Native;
@@ -232,6 +235,8 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     let mut emit_budget_checks = true;
     let mut verify_return_pc = true;
     let mut emit_stale_checks = true;
+    let mut check_ppc_msr_fp = false;
+    let mut use_x64_fma3_override: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -243,6 +248,17 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             }
             "-o" | "--output" => {
                 output = Some(PathBuf::from(next_arg(args, &mut i, a)?));
+            }
+            "--arch" => {
+                guest_arch = match next_arg(args, &mut i, a)?.to_ascii_lowercase().as_str() {
+                    "arm32" | "arm" => GuestArch::Arm32,
+                    "ppc32" | "ppc" | "gekko" => GuestArch::Ppc32,
+                    other => {
+                        return Err(format!(
+                            "unknown --arch '{other}' (expected arm32 or ppc32)"
+                        ))
+                    }
+                };
             }
             "--base" => {
                 base = parse_u32(next_arg(args, &mut i, a)?, "--base")?;
@@ -266,14 +282,28 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
             "--no-fold-literals" => fold_literals = false,
             "--no-vfp-vectors" => vfp_vectors = false,
             "--fastmem" => {
+                if matches!(memory_mode, MemoryMode::FaultFastmem) {
+                    return Err("cannot combine --fastmem with --fault-fastmem".to_owned());
+                }
                 if matches!(memory_mode, MemoryMode::PageTable) {
                     memory_mode = MemoryMode::Fastmem { mask: None };
                 }
             }
             "--fastmem-mask" => {
+                if matches!(memory_mode, MemoryMode::FaultFastmem) {
+                    return Err("cannot combine --fastmem-mask with --fault-fastmem".to_owned());
+                }
                 let mask = parse_u32(next_arg(args, &mut i, a)?, "--fastmem-mask")?;
                 memory_mode = MemoryMode::Fastmem { mask: Some(mask) };
             }
+            "--fault-fastmem" => {
+                if matches!(memory_mode, MemoryMode::Fastmem { mask: Some(_) }) {
+                    return Err("cannot combine --fault-fastmem with --fastmem-mask".to_owned());
+                }
+                memory_mode = MemoryMode::FaultFastmem;
+            }
+            "--check-msr-fp" => check_ppc_msr_fp = true,
+            "--no-fma3" => use_x64_fma3_override = Some(false),
             "--no-budget" => emit_budget_checks = false,
             "--no-verify-ret" => verify_return_pc = false,
             "--no-stale" => emit_stale_checks = false,
@@ -315,6 +345,7 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         data: None,
     };
 
+    let default_opts = CompileOptions::default();
     let options = CompileOptions {
         target: host_arch,
         fold_text_literals: fold_literals,
@@ -324,11 +355,20 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
         verify_return_pc,
         emit_stale_checks,
         threads,
-        ..CompileOptions::default()
+        use_x64_fma3: use_x64_fma3_override.unwrap_or(default_opts.use_x64_fma3),
+        check_ppc_msr_fp,
     };
 
     let t0 = Instant::now();
-    let image = compile_layout(program_id, &layout, &raw, &[], &[], options, |_, _| {});
+    let image = match guest_arch {
+        GuestArch::Arm32 => {
+            compile_layout(program_id, &layout, &raw, &[], &[], options, |_, _| {})
+        }
+        GuestArch::Ppc32 => {
+            compile_ppc32_layout(program_id, &layout, &raw, &[], options, |_, _| {})?
+        }
+        other => return Err(format!("unsupported guest arch {other}")),
+    };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let file = File::create(&output)
@@ -363,13 +403,24 @@ fn format_cache_flags(flags: u16) -> String {
     let mut parts: Vec<&'static str> = Vec::new();
     if flags & CACHE_FLAG_FASTMEM != 0 {
         parts.push("Fastmem");
+        if flags & CACHE_FLAG_FASTMEM_FAULT != 0 {
+            parts.push("fault-handled");
+        }
         if flags & CACHE_FLAG_FASTMEM_MASKED != 0 {
             parts.push("masked");
         }
     } else if flags & CACHE_FLAG_FASTMEM_MASKED != 0 {
         parts.push("INVALID:fastmem-masked-without-fastmem");
+    } else if flags & CACHE_FLAG_FASTMEM_FAULT != 0 {
+        parts.push("INVALID:fastmem-fault-without-fastmem");
     } else {
         parts.push("PageTable");
+    }
+    if flags & CACHE_FLAG_X64_FMA3 != 0 {
+        parts.push("fma3");
+    }
+    if flags & CACHE_FLAG_PPC_MSR_FP != 0 {
+        parts.push("msr-fp");
     }
     if flags & CACHE_FLAG_NO_BUDGET != 0 {
         parts.push("no-budget");

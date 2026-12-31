@@ -966,6 +966,7 @@ impl PpcDiffHarness {
             entries: image.entries.clone(),
             origins: image.origins.clone(),
             override_keys: image.override_keys.clone(),
+            fault_entries: image.fault_entries.clone(),
             fastmem_mask: image.fastmem_mask,
         };
         let loaded = cloned.into_loaded_exec().expect("into_loaded_exec failed");
@@ -1031,7 +1032,7 @@ impl PpcDiffHarness {
                     unsafe { module.enter_ppc32(&mut ctx, rx) };
                 }
             }
-            MemoryMode::Fastmem { mask: None } => {
+            MemoryMode::Fastmem { mask: None } | MemoryMode::FaultFastmem => {
                 #[cfg(target_pointer_width = "64")]
                 {
                     self.arena.write_slice(RAM_BASE, &ram.ram).expect("write ram arena");

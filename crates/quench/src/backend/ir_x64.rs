@@ -243,6 +243,7 @@ pub fn compile_program(
             labels: Vec::with_capacity(slice.len() * 2),
             relocs: Vec::with_capacity(slice.len() * 3),
             spans: Vec::with_capacity(slice.len() * 2),
+            fault_entries: Vec::new(),
         };
         for (i, (entry, func)) in slice.iter().enumerate() {
             let f_idx = (base_idx + i) as u32;
@@ -336,6 +337,7 @@ pub fn compile_program(
         Vec::with_capacity(total_labels + override_keys.len());
     let mut all_relocs: Vec<(usize, RelocKind)> =
         Vec::with_capacity(total_relocs + override_keys.len() * 2);
+    let mut all_faults: Vec<(u32, u32)> = Vec::new();
     let mut functions_spans: Vec<(u32, Vec<(u32, u32)>)> = Vec::with_capacity(total_funcs);
 
     let mut func_idx: u32 = 0;
@@ -348,6 +350,9 @@ pub fn compile_program(
         final_buf.bytes.extend_from_slice(&chunk.code);
         for &(disp_pos, kind) in &chunk.relocs {
             all_relocs.push((chunk_base + disp_pos as usize, kind));
+        }
+        for &(f_off, c_off) in &chunk.fault_entries {
+            all_faults.push((chunk_base as u32 + f_off, chunk_base as u32 + c_off));
         }
         for fm in chunk.funcs {
             let f_key = key(fm.entry, fm.mode);
@@ -389,13 +394,14 @@ pub fn compile_program(
         finalize_entries_and_origins(&program.text, entries_raw, &functions_spans);
     progress(100, 100);
 
+    all_faults.sort_unstable_by_key(|&(f, _)| f);
     CompiledImage {
         guest_arch: GuestArch::Arm32,
         host_arch: HostArch::X86_64,
         flags: options.cache_flags(),
         fastmem_mask: match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
-            MemoryMode::PageTable => None,
+            MemoryMode::PageTable | MemoryMode::FaultFastmem => None,
         },
         program_id,
         text_hash,
@@ -404,6 +410,7 @@ pub fn compile_program(
         entries,
         origins,
         override_keys,
+        fault_entries: all_faults,
     }
 }
 
@@ -486,6 +493,8 @@ pub(crate) fn compile_single_unpatched_with_scratch(
     let mut spans = Vec::with_capacity(func.instructions.len().min(4) + 1);
     collect_func_spans(func, text, options.fold_text_literals, &mut spans);
 
+    let mut fault_entries = ws.cg.fault_entries.clone();
+    fault_entries.sort_unstable_by_key(|&(f, _)| f);
     let entry_local = if entry_local_raw == u32::MAX { 0 } else { entry_local_raw };
     UnpatchedX64Fn {
         code,
@@ -494,6 +503,7 @@ pub(crate) fn compile_single_unpatched_with_scratch(
         entry_local,
         labels,
         spans,
+        fault_entries,
         relocs,
     }
 }
@@ -582,6 +592,12 @@ pub fn compile_ir_function_x64(
     entries.sort_unstable_by_key(|&(k, _)| k);
     entries.dedup_by_key(|e| e.0);
 
+    let mut fault_entries: Vec<(u32, u32)> = cg_scratch
+        .fault_entries
+        .iter()
+        .map(|&(f, c)| (func_base as u32 + f, func_base as u32 + c))
+        .collect();
+    fault_entries.sort_unstable_by_key(|&(f, _)| f);
     let owners = vec![NO_ORIGIN; entries.len()];
     CompiledImage {
         guest_arch: GuestArch::Arm32,
@@ -589,7 +605,7 @@ pub fn compile_ir_function_x64(
         flags: options.cache_flags(),
         fastmem_mask: match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
-            MemoryMode::PageTable => None,
+            MemoryMode::PageTable | MemoryMode::FaultFastmem => None,
         },
         program_id: 0,
         text_hash: 0,
@@ -598,6 +614,7 @@ pub fn compile_ir_function_x64(
         entries,
         origins: OriginData { owners, ..OriginData::default() },
         override_keys: Vec::new(),
+        fault_entries,
     }
 }
 
@@ -658,6 +675,7 @@ pub(crate) fn compile_ppc32_ir_x64(
         entries: Vec<(u32, u8, u32, u32)>,
         relocs: Vec<(u32, RelocKind)>,
         funcs: Vec<(u32, u32, u32)>,
+        fault_entries: Vec<(u32, u32)>,
     }
 
     const CHUNK: usize = 256;
@@ -670,6 +688,7 @@ pub(crate) fn compile_ppc32_ir_x64(
                 entries: Vec::with_capacity(slice.len() * 2),
                 relocs: Vec::with_capacity(slice.len() * 3),
                 funcs: Vec::with_capacity(slice.len()),
+                fault_entries: Vec::new(),
             };
             for (i, ir) in slice.iter_mut().enumerate() {
                 let func_idx = (base_idx + i) as u32;
@@ -697,6 +716,10 @@ pub(crate) fn compile_ppc32_ir_x64(
                 out.code.extend_from_slice(sc.cg.buf.bytes());
                 for rel in &sc.cg.relocs {
                     out.relocs.push((func_base as u32 + rel.local_disp_pos, rel.kind));
+                }
+                for &(f_off, c_off) in &sc.cg.fault_entries {
+                    out.fault_entries
+                        .push((func_base as u32 + f_off, func_base as u32 + c_off));
                 }
                 for &(g_addr, local_off) in &sc.cg.labels {
                     let l_key = g_addr & !3;
@@ -786,6 +809,7 @@ pub(crate) fn compile_ppc32_ir_x64(
         Vec::with_capacity(total_entries + override_keys.len());
     let mut all_relocs: Vec<(usize, RelocKind)> =
         Vec::with_capacity(total_relocs + override_keys.len() * 2);
+    let mut all_faults: Vec<(u32, u32)> = Vec::new();
 
     for chunk in compiled_chunks {
         let pad = (32 - (final_buf.pos() & 31)) & 31;
@@ -796,6 +820,9 @@ pub(crate) fn compile_ppc32_ir_x64(
         final_buf.bytes.extend_from_slice(&chunk.code);
         for (local_disp_pos, kind) in chunk.relocs {
             all_relocs.push((chunk_base + local_disp_pos as usize, kind));
+        }
+        for (f_off, c_off) in chunk.fault_entries {
+            all_faults.push((chunk_base as u32 + f_off, chunk_base as u32 + c_off));
         }
         for (k, prio, local_byte_off, owner) in chunk.entries {
             entries_raw.push((k, prio, chunk_base as u32 + local_byte_off, owner));
@@ -837,13 +864,14 @@ pub(crate) fn compile_ppc32_ir_x64(
     let mut origins = origins;
     origins.owners = owners;
 
+    all_faults.sort_unstable_by_key(|&(f, _)| f);
     CompiledImage {
         guest_arch: GuestArch::Ppc32,
         host_arch: HostArch::X86_64,
         flags: options.cache_flags_for(GuestArch::Ppc32),
         fastmem_mask: match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
-            MemoryMode::PageTable => None,
+            MemoryMode::PageTable | MemoryMode::FaultFastmem => None,
         },
         program_id,
         text_hash,
@@ -852,6 +880,7 @@ pub(crate) fn compile_ppc32_ir_x64(
         entries,
         origins,
         override_keys,
+        fault_entries: all_faults,
     }
 }
 
@@ -883,6 +912,8 @@ pub(crate) fn compile_ppc32_single_ir_unpatched_with_scratch(
     let code = ws.cg.buf.bytes().to_vec();
     let labels = ws.cg.labels.iter().map(|&(g, off)| (g & !3, off)).collect();
     let relocs = ws.cg.relocs.iter().map(|r| (r.local_disp_pos, r.kind)).collect();
+    let mut fault_entries = ws.cg.fault_entries.clone();
+    fault_entries.sort_unstable_by_key(|&(f, _)| f);
     let entry_local = if entry_local_raw == u32::MAX { 0 } else { entry_local_raw };
     UnpatchedX64Fn {
         code,
@@ -891,6 +922,7 @@ pub(crate) fn compile_ppc32_single_ir_unpatched_with_scratch(
         entry_local,
         labels,
         spans: Vec::new(),
+        fault_entries,
         relocs,
     }
 }
@@ -916,6 +948,7 @@ struct CompiledChunk {
     labels: Vec<(u32, u32)>,
     relocs: Vec<(u32, RelocKind)>,
     spans: Vec<(u32, u32)>,
+    fault_entries: Vec<(u32, u32)>,
 }
 
 struct WorkerScratch {
@@ -1054,6 +1087,8 @@ struct CodegenScratch {
     budget_exits: Vec<BudgetExit>,
     cold_mem: Vec<ColdSlowMem>,
     cold_fp: Vec<ColdSlowFp>,
+    cold_fault: Vec<ColdFaultMem>,
+    fault_entries: Vec<(u32, u32)>,
     cold_fma: Vec<ColdFmaTieFix>,
     cold_groups: Vec<ColdPageGroup>,
     cold_group_ops_pool: Vec<ColdGroupOp>,
@@ -1108,6 +1143,8 @@ impl CodegenScratch {
             budget_exits: Vec::new(),
             cold_mem: Vec::new(),
             cold_fp: Vec::new(),
+            cold_fault: Vec::new(),
+            fault_entries: Vec::new(),
             cold_fma: Vec::new(),
             cold_groups: Vec::new(),
             cold_group_ops_pool: Vec::new(),
@@ -1161,6 +1198,8 @@ impl CodegenScratch {
         self.budget_exits.clear();
         self.cold_mem.clear();
         self.cold_fp.clear();
+        self.cold_fault.clear();
+        self.fault_entries.clear();
         self.cold_fma.clear();
         self.cold_groups.clear();
         self.cold_group_ops_pool.clear();
@@ -1380,6 +1419,9 @@ fn compile_ir_into_chunk(
     for rel in &cg.relocs {
         chunk.relocs.push((base_off + rel.local_disp_pos, rel.kind));
     }
+    for &(f_off, c_off) in &cg.fault_entries {
+        chunk.fault_entries.push((base_off + f_off, base_off + c_off));
+    }
 
     let span_start = chunk.spans.len() as u32;
     collect_func_spans(func, text, options.fold_text_literals, &mut chunk.spans);
@@ -1535,6 +1577,8 @@ fn emit_ir_function(
         cg.buf.bytes.clear();
         cg.relocs.clear();
         cg.labels.clear();
+        cg.fault_entries.clear();
+        cg.cold_fault.clear();
         cg.buf.alu_r64_imm32(X64Alu::Sub, RSP, 8);
         let entry_local = cg.buf.pos() as u32;
         cg.buf.alu_r64_imm32(X64Alu::Add, RSP, 8);
@@ -2270,6 +2314,19 @@ struct ColdLoopExit {
     vfp_len: u16,
 }
 
+struct ColdFaultMem {
+    fault_pos: usize,
+    resume_pos: usize,
+    addr_r: u8,
+    dst_or_val_r: u8,
+    width: IrWidth,
+    signed: bool,
+    big_endian: bool,
+    is_write: bool,
+    is_fp: bool,
+    addr_has_r12: bool,
+}
+
 struct FnEmitter<'a> {
     ir: &'a IrFunction,
     known_targets: &'a AddrBitSet,
@@ -2293,6 +2350,8 @@ struct FnEmitter<'a> {
     budget_exits: Vec<BudgetExit>,
     cold_mem: Vec<ColdSlowMem>,
     cold_fp: Vec<ColdSlowFp>,
+    cold_fault: Vec<ColdFaultMem>,
+    fault_entries: Vec<(u32, u32)>,
     cold_fma: Vec<ColdFmaTieFix>,
     cold_groups: Vec<ColdPageGroup>,
     cold_group_ops_pool: Vec<ColdGroupOp>,
@@ -2364,6 +2423,8 @@ fn emit_ir_function_attempt(
         budget_exits: std::mem::take(&mut cg.budget_exits),
         cold_mem: std::mem::take(&mut cg.cold_mem),
         cold_fp: std::mem::take(&mut cg.cold_fp),
+        cold_fault: std::mem::take(&mut cg.cold_fault),
+        fault_entries: std::mem::take(&mut cg.fault_entries),
         cold_fma: std::mem::take(&mut cg.cold_fma),
         cold_groups: std::mem::take(&mut cg.cold_groups),
         cold_group_ops_pool: std::mem::take(&mut cg.cold_group_ops_pool),
@@ -2659,6 +2720,8 @@ fn emit_ir_function_attempt(
     cg.budget_exits = em.budget_exits;
     cg.cold_mem = em.cold_mem;
     cg.cold_fp = em.cold_fp;
+    cg.cold_fault = em.cold_fault;
+    cg.fault_entries = em.fault_entries;
     cg.cold_fma = em.cold_fma;
     cg.cold_groups = em.cold_groups;
     cg.cold_group_ops_pool = em.cold_group_ops_pool;
@@ -8423,7 +8486,13 @@ impl<'a> FnEmitter<'a> {
         big_endian: bool,
         cg: &mut CodegenScratch,
     ) {
-        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+        let fm_mask = match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => Some(mask),
+            MemoryMode::FaultFastmem => Some(None),
+            MemoryMode::PageTable => None,
+        };
+        let is_fault = self.options.memory_mode == MemoryMode::FaultFastmem;
+        if let Some(mask) = fm_mask {
             let (base_r, b_own) = self.read_vreg(base, IrWidth::W32, 0, cg);
             let ea = if disp != 0 || mask.is_some() || base_r == RSP {
                 let t = if b_own && base_r != RSP {
@@ -8446,6 +8515,7 @@ impl<'a> FnEmitter<'a> {
             } else {
                 (base_r, b_own)
             };
+            let fault_pos = self.buf.pos();
             match (width, signed) {
                 (IrWidth::W8, true) => self.buf.ldr_s8_sib(dst_r, R12, ea.0, 1, 0),
                 (IrWidth::W8, false) => self.buf.ldr_u8_sib(dst_r, R12, ea.0, 1, 0),
@@ -8459,6 +8529,20 @@ impl<'a> FnEmitter<'a> {
             }
             if big_endian {
                 apply_bswap_load(&mut self.buf, dst_r, width, signed);
+            }
+            if is_fault {
+                self.cold_fault.push(ColdFaultMem {
+                    fault_pos,
+                    resume_pos: self.buf.pos(),
+                    addr_r: ea.0,
+                    dst_or_val_r: dst_r,
+                    width,
+                    signed,
+                    big_endian,
+                    is_write: false,
+                    is_fp: false,
+                    addr_has_r12: false,
+                });
             }
             return;
         }
@@ -8614,7 +8698,13 @@ impl<'a> FnEmitter<'a> {
         big_endian: bool,
         cg: &mut CodegenScratch,
     ) {
-        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+        let fm_mask = match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => Some(mask),
+            MemoryMode::FaultFastmem => Some(None),
+            MemoryMode::PageTable => None,
+        };
+        let is_fault = self.options.memory_mode == MemoryMode::FaultFastmem;
+        if let Some(mask) = fm_mask {
             let (base_r, b_own) = self.read_vreg(base, IrWidth::W32, 0, cg);
             let ea = if disp != 0 || mask.is_some() || base_r == RSP {
                 let t = if b_own && base_r != RSP {
@@ -8644,11 +8734,26 @@ impl<'a> FnEmitter<'a> {
             } else {
                 self.read_vreg(src, width, 1 << ea.0, cg)
             };
+            let fault_pos = self.buf.pos();
             match width {
                 IrWidth::W8 => self.buf.str_r8_sib(val_r, R12, ea.0, 1, 0),
                 IrWidth::W16 => self.buf.str_r16_sib(val_r, R12, ea.0, 1, 0),
                 IrWidth::W32 => self.buf.str_r32_sib(val_r, R12, ea.0, 1, 0),
                 IrWidth::W64 => self.buf.str_r64_sib(val_r, R12, ea.0, 1, 0),
+            }
+            if is_fault {
+                self.cold_fault.push(ColdFaultMem {
+                    fault_pos,
+                    resume_pos: self.buf.pos(),
+                    addr_r: ea.0,
+                    dst_or_val_r: val_r,
+                    width,
+                    signed: false,
+                    big_endian,
+                    is_write: true,
+                    is_fp: false,
+                    addr_has_r12: false,
+                });
             }
             if v_own { self.free_temp_gpr(val_r); }
             if ea.1 { self.free_temp_gpr(ea.0); }
@@ -8721,7 +8826,13 @@ impl<'a> FnEmitter<'a> {
         big_endian: bool,
         cg: &mut CodegenScratch,
     ) {
-        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+        let fm_mask = match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => Some(mask),
+            MemoryMode::FaultFastmem => Some(None),
+            MemoryMode::PageTable => None,
+        };
+        let is_fault = self.options.memory_mode == MemoryMode::FaultFastmem;
+        if let Some(mask) = fm_mask {
             let (base_r, b_own) = self.read_vreg(base, IrWidth::W32, 0, cg);
             let t = self.alloc_temp_or_spill(1 << base_r, cg);
             if disp != 0 {
@@ -8736,7 +8847,22 @@ impl<'a> FnEmitter<'a> {
                 self.free_temp_gpr(base_r);
             }
             self.buf.alu_r64_r64(X64Alu::Add, t, R12);
+            let fault_pos = self.buf.pos();
             emit_fp_load_from_ptr(&mut self.buf, XMM0, t, 0, double, big_endian, t);
+            if is_fault {
+                self.cold_fault.push(ColdFaultMem {
+                    fault_pos,
+                    resume_pos: self.buf.pos(),
+                    addr_r: t,
+                    dst_or_val_r: XMM0,
+                    width: if double { IrWidth::W64 } else { IrWidth::W32 },
+                    signed: false,
+                    big_endian,
+                    is_write: false,
+                    is_fp: true,
+                    addr_has_r12: true,
+                });
+            }
             self.free_temp_gpr(t);
             self.bind_fp_temp_or_store(dst, XMM0, double, cg);
             return;
@@ -8794,7 +8920,13 @@ impl<'a> FnEmitter<'a> {
         cg: &mut CodegenScratch,
     ) {
         let xmm = self.read_fp_xmm(src, double, XMM0, 0, cg);
-        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+        let fm_mask = match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => Some(mask),
+            MemoryMode::FaultFastmem => Some(None),
+            MemoryMode::PageTable => None,
+        };
+        let is_fault = self.options.memory_mode == MemoryMode::FaultFastmem;
+        if let Some(mask) = fm_mask {
             let (base_r, b_own) = self.read_vreg(base, IrWidth::W32, 0, cg);
             let t = self.alloc_temp_or_spill(1 << base_r, cg);
             if disp != 0 {
@@ -8809,12 +8941,41 @@ impl<'a> FnEmitter<'a> {
                 self.free_temp_gpr(base_r);
             }
             self.buf.alu_r64_r64(X64Alu::Add, t, R12);
-            if big_endian {
+            let fault_pos = if big_endian {
                 let scratch = self.alloc_temp_or_spill(1 << t, cg);
-                emit_fp_store_to_ptr(&mut self.buf, t, 0, xmm, double, true, scratch);
-                self.free_temp_gpr(scratch);
+                if double {
+                    self.buf.movq_r64_xmm(scratch, xmm);
+                    self.buf.bswap_r64(scratch);
+                    let fp = self.buf.pos();
+                    self.buf.str_r64_mem(scratch, t, 0);
+                    self.free_temp_gpr(scratch);
+                    fp
+                } else {
+                    self.buf.movd_r32_xmm(scratch, xmm);
+                    self.buf.bswap_r32(scratch);
+                    let fp = self.buf.pos();
+                    self.buf.str_r32_mem(scratch, t, 0);
+                    self.free_temp_gpr(scratch);
+                    fp
+                }
             } else {
+                let fp = self.buf.pos();
                 emit_fp_store_to_ptr(&mut self.buf, t, 0, xmm, double, false, t);
+                fp
+            };
+            if is_fault {
+                self.cold_fault.push(ColdFaultMem {
+                    fault_pos,
+                    resume_pos: self.buf.pos(),
+                    addr_r: t,
+                    dst_or_val_r: xmm,
+                    width: if double { IrWidth::W64 } else { IrWidth::W32 },
+                    signed: false,
+                    big_endian,
+                    is_write: true,
+                    is_fp: true,
+                    addr_has_r12: true,
+                });
             }
             self.free_temp_gpr(t);
             return;
@@ -9517,6 +9678,217 @@ impl<'a> FnEmitter<'a> {
                 }
                 self.stub_call(StubId::SlowWrite32);
             }
+            self.buf.jmp_to(cf.resume_pos);
+        }
+
+        // 2a. FaultFastmem cold slow-path stubs (register- and RFLAGS-preserving; zero W^X patching).
+        let save_caller_gprs = !self.has_pinned_regs();
+        let cold_fault = std::mem::take(&mut self.cold_fault);
+        for cf in cold_fault {
+            let cold_pos = self.buf.pos();
+            self.fault_entries
+                .push((cf.fault_pos as u32, cold_pos as u32));
+            let saved_slot = |reg: u8| -> Option<i32> {
+                match reg {
+                    RAX => Some(0),
+                    RCX => Some(8),
+                    RDX => Some(16),
+                    R10 => Some(24),
+                    R11 => Some(32),
+                    RDI if save_caller_gprs => Some(96),
+                    RSI if save_caller_gprs => Some(104),
+                    R8 if save_caller_gprs => Some(112),
+                    R9 if save_caller_gprs => Some(120),
+                    _ => None,
+                }
+            };
+            // Frame: `pushfq` (8B -> RSP%16==8) + `sub rsp, 104|136` (RSP%16==0).
+            // [rsp+0..40]: RAX, RCX, RDX, R10, R11; [rsp+40..48]: W64/f64 hi/lo temp;
+            // [rsp+48..96]: XMM0, XMM1, XMM2; [rsp+96..128]: RDI, RSI, R8, R9 (when !has_pinned_regs).
+            let frame_sub = if save_caller_gprs { 136 } else { 104 };
+            self.buf.pushfq();
+            self.buf.alu_r64_imm32(X64Alu::Sub, RSP, frame_sub);
+            self.buf.str_r64_mem(RAX, RSP, 0);
+            self.buf.str_r64_mem(RCX, RSP, 8);
+            self.buf.str_r64_mem(RDX, RSP, 16);
+            self.buf.str_r64_mem(R10, RSP, 24);
+            self.buf.str_r64_mem(R11, RSP, 32);
+            self.buf.movups_store(RSP, 48, XMM0);
+            self.buf.movups_store(RSP, 64, XMM1);
+            self.buf.movups_store(RSP, 80, XMM2);
+            if save_caller_gprs {
+                self.buf.str_r64_mem(RDI, RSP, 96);
+                self.buf.str_r64_mem(RSI, RSP, 104);
+                self.buf.str_r64_mem(R8, RSP, 112);
+                self.buf.str_r64_mem(R9, RSP, 120);
+            }
+
+            // Stage exact original 32-bit guest address into R10d.
+            if let Some(off) = saved_slot(cf.addr_r) {
+                self.buf.ldr_r64_mem(R10, RSP, off);
+            } else if cf.addr_r != R10 {
+                self.buf.mov_r64_r64(R10, cf.addr_r);
+            }
+            if cf.addr_has_r12 {
+                self.buf.alu_r64_r64(X64Alu::Sub, R10, R12);
+            }
+            self.buf.mov_r32_r32(R10, R10);
+
+            let need_swap = if is_ppc32 { !cf.big_endian } else { cf.big_endian };
+            if !cf.is_write {
+                if !cf.is_fp {
+                    match cf.width {
+                        IrWidth::W8 => {
+                            self.stub_call(StubId::SlowRead8);
+                            if cf.signed {
+                                self.buf.movsx_r32_r8(RAX, RAX);
+                            }
+                        }
+                        IrWidth::W16 => {
+                            self.stub_call(StubId::SlowRead16);
+                            if need_swap {
+                                apply_bswap_load(&mut self.buf, RAX, IrWidth::W16, cf.signed);
+                            } else if cf.signed {
+                                self.buf.movsx_r32_r16(RAX, RAX);
+                            }
+                        }
+                        IrWidth::W32 => {
+                            self.stub_call(StubId::SlowRead32);
+                            if need_swap {
+                                self.buf.bswap_r32(RAX);
+                            }
+                        }
+                        IrWidth::W64 => {
+                            self.stub_call(StubId::SlowRead32);
+                            self.buf.str_r32_mem(RAX, RSP, 40);
+                            self.buf.alu_r32_imm32(X64Alu::Add, R10, 4);
+                            self.stub_call(StubId::SlowRead32);
+                            self.buf.ldr_r32_mem(RCX, RSP, 40);
+                            if is_ppc32 {
+                                self.buf.shift_r64_imm(ShiftOp::Shl, RCX, 32);
+                            } else {
+                                self.buf.shift_r64_imm(ShiftOp::Shl, RAX, 32);
+                            }
+                            self.buf.alu_r64_r64(X64Alu::Or, RAX, RCX);
+                            if need_swap {
+                                self.buf.bswap_r64(RAX);
+                            }
+                        }
+                    }
+                    if let Some(off) = saved_slot(cf.dst_or_val_r) {
+                        self.buf.str_r64_mem(RAX, RSP, off);
+                    } else if cf.dst_or_val_r != RAX {
+                        self.buf.mov_r64_r64(cf.dst_or_val_r, RAX);
+                    }
+                } else {
+                    let double = cf.width == IrWidth::W64;
+                    self.stub_call(StubId::SlowRead32);
+                    if double {
+                        self.buf.str_r32_mem(RAX, RSP, 40);
+                        self.buf.alu_r32_imm32(X64Alu::Add, R10, 4);
+                        self.stub_call(StubId::SlowRead32);
+                        self.buf.ldr_r32_mem(RCX, RSP, 40);
+                        if is_ppc32 {
+                            self.buf.shift_r64_imm(ShiftOp::Shl, RCX, 32);
+                        } else {
+                            self.buf.shift_r64_imm(ShiftOp::Shl, RAX, 32);
+                        }
+                        self.buf.alu_r64_r64(X64Alu::Or, RAX, RCX);
+                        if need_swap {
+                            self.buf.bswap_r64(RAX);
+                        }
+                    } else if need_swap {
+                        self.buf.bswap_r32(RAX);
+                    }
+                    self.buf.str_r64_mem(RAX, RSP, 48);
+                    self.buf.str_imm32_mem(RSP, 56, 0);
+                    self.buf.str_imm32_mem(RSP, 60, 0);
+                }
+            } else if !cf.is_fp {
+                // `emit_store` already applied `apply_bswap_store` before the faulting `str`,
+                // so the saved value is always in host-LE memory byte order.
+                if let Some(off) = saved_slot(cf.dst_or_val_r) {
+                    self.buf.ldr_r64_mem(R11, RSP, off);
+                } else if cf.dst_or_val_r != R11 {
+                    self.buf.mov_r64_r64(R11, cf.dst_or_val_r);
+                }
+                match cf.width {
+                    IrWidth::W8 => self.stub_call(StubId::SlowWrite8),
+                    IrWidth::W16 => {
+                        if is_ppc32 {
+                            self.buf.bswap_r32(R11);
+                            self.buf.shift_r32_imm(ShiftOp::Shr, R11, 16);
+                        }
+                        self.stub_call(StubId::SlowWrite16);
+                    }
+                    IrWidth::W32 => {
+                        if is_ppc32 {
+                            self.buf.bswap_r32(R11);
+                        }
+                        self.stub_call(StubId::SlowWrite32);
+                    }
+                    IrWidth::W64 => {
+                        if is_ppc32 {
+                            self.buf.bswap_r64(R11);
+                            self.buf.shift_r64_imm(ShiftOp::Ror, R11, 32);
+                        }
+                        self.stub_call(StubId::SlowWrite32);
+                        self.buf.alu_r32_imm32(X64Alu::Add, R10, 4);
+                        self.buf.shift_r64_imm(ShiftOp::Shr, R11, 32);
+                        self.stub_call(StubId::SlowWrite32);
+                    }
+                }
+            } else {
+                // FP store: saved XMM still holds the un-swapped IEEE bits.
+                let double = cf.width == IrWidth::W64;
+                let xmm = cf.dst_or_val_r;
+                if xmm < 3 {
+                    let off = 48 + (xmm as i32) * 16;
+                    if double {
+                        self.buf.ldr_r64_mem(R11, RSP, off);
+                    } else {
+                        self.buf.ldr_r32_mem(R11, RSP, off);
+                    }
+                } else if double {
+                    self.buf.movq_r64_xmm(R11, xmm);
+                } else {
+                    self.buf.movd_r32_xmm(R11, xmm);
+                }
+                if double {
+                    if need_swap {
+                        self.buf.bswap_r64(R11);
+                    }
+                    if is_ppc32 {
+                        self.buf.shift_r64_imm(ShiftOp::Ror, R11, 32);
+                    }
+                    self.stub_call(StubId::SlowWrite32);
+                    self.buf.alu_r32_imm32(X64Alu::Add, R10, 4);
+                    self.buf.shift_r64_imm(ShiftOp::Shr, R11, 32);
+                    self.stub_call(StubId::SlowWrite32);
+                } else {
+                    if need_swap {
+                        self.buf.bswap_r32(R11);
+                    }
+                    self.stub_call(StubId::SlowWrite32);
+                }
+            }
+
+            if save_caller_gprs {
+                self.buf.ldr_r64_mem(RDI, RSP, 96);
+                self.buf.ldr_r64_mem(RSI, RSP, 104);
+                self.buf.ldr_r64_mem(R8, RSP, 112);
+                self.buf.ldr_r64_mem(R9, RSP, 120);
+            }
+            self.buf.movups_load(XMM0, RSP, 48);
+            self.buf.movups_load(XMM1, RSP, 64);
+            self.buf.movups_load(XMM2, RSP, 80);
+            self.buf.ldr_r64_mem(RAX, RSP, 0);
+            self.buf.ldr_r64_mem(RCX, RSP, 8);
+            self.buf.ldr_r64_mem(RDX, RSP, 16);
+            self.buf.ldr_r64_mem(R10, RSP, 24);
+            self.buf.ldr_r64_mem(R11, RSP, 32);
+            self.buf.alu_r64_imm32(X64Alu::Add, RSP, frame_sub);
+            self.buf.popfq();
             self.buf.jmp_to(cf.resume_pos);
         }
 

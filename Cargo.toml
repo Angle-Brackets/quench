@@ -14,7 +14,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
-authors = ["Soupa"]
+authors = ["Angle-Brackets"]
 
 [workspace.dependencies]
 quench = { path = "crates/quench" }

@@ -17,9 +17,11 @@ use crate::backend::abi::ContextOffsets;
 use crate::backend::{ir_a64, ir_x64, rt_a64, rt_x64, HostArch};
 use crate::ir::IrArena;
 use crate::runtime::cache::{
-    CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET,
-    CACHE_FLAG_PPC_MSR_FP, CACHE_FLAG_X64_FMA3,
+    CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_FAULT, CACHE_FLAG_FASTMEM_MASKED,
+    CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_VERIFY_RET, CACHE_FLAG_PPC_MSR_FP, CACHE_FLAG_X64_FMA3,
 };
+#[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+use crate::runtime::fault::{self, FaultEntry, FaultRegionGuard};
 use crate::runtime::jit_slab::{DEFAULT_SLAB_BYTES, MAX_SLAB_BYTES};
 #[cfg(not(target_os = "horizon"))]
 use crate::runtime::jit_slab::JitSlab;
@@ -290,6 +292,12 @@ enum SlabStubs {
 
 #[cfg(not(target_os = "horizon"))]
 struct ActiveSlab {
+    // Declared BEFORE `slab` so Rust drops and unregisters the fault region
+    // before `slab` unmaps executable memory.
+    #[cfg(target_pointer_width = "64")]
+    fault_region: Option<FaultRegionGuard>,
+    #[cfg(target_pointer_width = "64")]
+    fault_entries: Vec<FaultEntry>,
     slab: JitSlab,
     stubs: SlabStubs,
 }
@@ -304,7 +312,14 @@ impl ActiveSlab {
     ) -> Result<Self, String> {
         let mut slab = JitSlab::new(capacity)?;
         let stubs = Self::emit_header_into(&mut slab, guest_arch, host_arch, options)?;
-        Ok(Self { slab, stubs })
+        Ok(Self {
+            #[cfg(target_pointer_width = "64")]
+            fault_region: None,
+            #[cfg(target_pointer_width = "64")]
+            fault_entries: Vec::new(),
+            slab,
+            stubs,
+        })
     }
 
     fn emit_header_into(
@@ -607,7 +622,9 @@ impl LazyRuntime {
         module_fastmem_mask: Option<u32>,
     ) -> Option<CompileOptions> {
         let memory_mode = if (flags & CACHE_FLAG_FASTMEM) != 0 {
-            if (flags & CACHE_FLAG_FASTMEM_MASKED) != 0 {
+            if (flags & CACHE_FLAG_FASTMEM_FAULT) != 0 {
+                MemoryMode::FaultFastmem
+            } else if (flags & CACHE_FLAG_FASTMEM_MASKED) != 0 {
                 let mask = module_fastmem_mask.or(self.params.fastmem_mask)?;
                 MemoryMode::Fastmem { mask: Some(mask) }
             } else {
@@ -1097,20 +1114,122 @@ impl LazyRuntime {
             );
         }
 
-        let (code, spans) = match unpatched {
+        let (code, spans, fault_entries) = match unpatched {
             UnpatchedLazyFn::X64(f) => (
                 std::mem::take(&mut f.code),
                 std::mem::take(&mut f.spans),
+                std::mem::take(&mut f.fault_entries),
             ),
             UnpatchedLazyFn::A64(f) => (
                 std::mem::take(&mut f.code),
                 std::mem::take(&mut f.spans),
+                std::mem::take(&mut f.fault_entries),
             ),
         };
+
+        #[cfg(target_pointer_width = "64")]
+        let candidate_faults: Option<Vec<FaultEntry>> = if !fault_entries.is_empty() {
+            let base_u32 = match u32::try_from(base_offset) {
+                Ok(v) => v,
+                Err(_) => {
+                    state.stats.rejected_misses = state.stats.rejected_misses.saturating_add(1);
+                    return (
+                        LazyLookup::MissTransient { reclaimed },
+                        Some(format!(
+                            "lazy slab offset overflow for function 0x{entry_key:08X}"
+                        )),
+                    );
+                }
+            };
+            let mut candidate =
+                Vec::with_capacity(active.fault_entries.len() + fault_entries.len());
+            candidate.extend_from_slice(&active.fault_entries);
+            for (f_off, c_off) in fault_entries {
+                if (f_off as usize) >= code_len || (c_off as usize) >= code_len || f_off == c_off {
+                    state.stats.rejected_misses = state.stats.rejected_misses.saturating_add(1);
+                    return (
+                        LazyLookup::MissCacheable { reclaimed },
+                        Some(format!(
+                            "invalid fault entry (0x{f_off:X}, 0x{c_off:X}) for lazy function 0x{entry_key:08X}"
+                        )),
+                    );
+                }
+                let (Some(fault_off), Some(cold_off)) =
+                    (base_u32.checked_add(f_off), base_u32.checked_add(c_off))
+                else {
+                    state.stats.rejected_misses = state.stats.rejected_misses.saturating_add(1);
+                    return (
+                        LazyLookup::MissTransient { reclaimed },
+                        Some(format!(
+                            "fault table offset overflow for lazy function 0x{entry_key:08X}"
+                        )),
+                    );
+                };
+                candidate.push(FaultEntry {
+                    fault_off,
+                    cold_off,
+                });
+            }
+            if candidate
+                .windows(2)
+                .any(|w| w[0].fault_off >= w[1].fault_off)
+            {
+                candidate.sort_unstable_by_key(|e| e.fault_off);
+                if candidate
+                    .windows(2)
+                    .any(|w| w[0].fault_off == w[1].fault_off)
+                {
+                    state.stats.rejected_misses = state.stats.rejected_misses.saturating_add(1);
+                    return (
+                        LazyLookup::MissCacheable { reclaimed },
+                        Some(format!(
+                            "duplicate fault_off for lazy function 0x{entry_key:08X}"
+                        )),
+                    );
+                }
+            }
+            let created_new_guard = active.fault_region.is_none();
+            let reg_res = match active.fault_region.as_mut() {
+                Some(guard) => guard.update_region(active.slab.capacity(), &candidate),
+                None => fault::register_region(
+                    active.slab.rx_ptr() as usize,
+                    active.slab.capacity(),
+                    &candidate,
+                )
+                .map(|g| {
+                    active.fault_region = Some(g);
+                }),
+            };
+            if let Err(err) = reg_res {
+                if created_new_guard {
+                    active.fault_region = None;
+                }
+                state.stats.rejected_misses = state.stats.rejected_misses.saturating_add(1);
+                return (
+                    LazyLookup::MissTransient { reclaimed },
+                    Some(format!(
+                        "failed to register fault table for lazy function 0x{entry_key:08X}: {err}"
+                    )),
+                );
+            }
+            Some(candidate)
+        } else {
+            None
+        };
+        #[cfg(not(target_pointer_width = "64"))]
+        let _ = fault_entries;
 
         let (actual_off, rx_fn_base) = match active.slab.append_aligned(align, &code) {
             Ok(res) => res,
             Err(err) => {
+                #[cfg(target_pointer_width = "64")]
+                if candidate_faults.is_some() {
+                    if active.fault_entries.is_empty() {
+                        active.fault_region = None;
+                    } else if let Some(guard) = active.fault_region.as_mut() {
+                        let _ = guard.update_region(active.slab.capacity(), &active.fault_entries);
+                    }
+                }
                 state.stats.rejected_misses = state.stats.rejected_misses.saturating_add(1);
                 return (
                     LazyLookup::MissTransient { reclaimed },
@@ -1121,6 +1240,10 @@ impl LazyRuntime {
             }
         };
         debug_assert_eq!(actual_off, base_offset);
+        #[cfg(target_pointer_width = "64")]
+        if let Some(candidate) = candidate_faults {
+            active.fault_entries = candidate;
+        }
 
         let fn_id = if let Some(reused) = state.free_fn_ids.pop() {
             reused

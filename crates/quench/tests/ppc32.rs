@@ -1965,7 +1965,7 @@ fn run_quench(
             enter_fn(&mut ctx);
             extract(&ctx, host.heap, host.slow, host.stack, host.interpreted)
         }
-        MemoryMode::Fastmem { mask: None } => {
+        MemoryMode::Fastmem { mask: None } | MemoryMode::FaultFastmem => {
             #[cfg(target_pointer_width = "64")]
             {
                 let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb");
@@ -4744,4 +4744,421 @@ fn ppc32_lazy_yield_pcs() {
     assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL_COND) });
     assert_eq!(ctx.exit, EXIT_NONE);
     assert_eq!(ctx.r[3], 2);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn ppc32_fault_fastmem_aliased_ram_mmio_gather_pipe_and_cache() {
+    use quench::{CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_FAULT};
+
+    const CACHED: u32 = 0x8000_0000;
+    const UNCACHED: u32 = 0xC000_0000;
+    const MMIO: u32 = 0xCC00_4000;
+    const GP: u32 = 0xCC00_8000;
+
+    let mut code = Vec::new();
+    let emit = |buf: &mut Vec<u8>, insn: u32| buf.extend_from_slice(&insn.to_be_bytes());
+    // r3 = CACHED, r4 = UNCACHED, r5 = MMIO, r6 = GP, r7 = straddle_addr (cached_end - 2)
+    // 1. Write via cached alias, read back via uncached alias (zero faults).
+    emit(&mut code, d_form(36, 8, 3, 0x100)); // stw r8, 0x100(r3)
+    emit(&mut code, d_form(32, 9, 4, 0x100)); // lwz r9, 0x100(r4)
+    // 2. BE scalar MMIO loads/stores + signed halfword + byte-reversed LE loads/stores.
+    emit(&mut code, d_form(34, 10, 5, 0));    // lbz r10, 0(r5)
+    emit(&mut code, d_form(40, 11, 5, 2));    // lhz r11, 2(r5)
+    emit(&mut code, d_form(42, 12, 5, 4));    // lha r12, 4(r5)
+    emit(&mut code, d_form(32, 13, 5, 8));    // lwz r13, 8(r5)
+    emit(&mut code, d_form(38, 10, 5, 0x20)); // stb r10, 0x20(r5)
+    emit(&mut code, d_form(44, 11, 5, 0x22)); // sth r11, 0x22(r5)
+    emit(&mut code, d_form(36, 13, 5, 0x24)); // stw r13, 0x24(r5)
+    emit(&mut code, d_form(14, 14, 0, 0x08)); // li r14, 8
+    emit(&mut code, d_form(14, 15, 0, 0x02)); // li r15, 2
+    emit(&mut code, x_form(31, 16, 5, 14, 534, false)); // lwbrx r16, r5, r14
+    emit(&mut code, x_form(31, 17, 5, 15, 790, false)); // lhbrx r17, r5, r15
+    emit(&mut code, d_form(14, 18, 0, 0x28)); // li r18, 0x28
+    emit(&mut code, d_form(14, 19, 0, 0x2C)); // li r19, 0x2C
+    emit(&mut code, x_form(31, 16, 5, 18, 662, false)); // stwbrx r16, r5, r18
+    emit(&mut code, x_form(31, 17, 5, 19, 918, false)); // sthbrx r17, r5, r19
+    // 3. FP f32/f64 MMIO loads & stores.
+    emit(&mut code, d_form(48, 1, 5, 0x10));  // lfs f1, 0x10(r5)
+    emit(&mut code, d_form(52, 1, 5, 0x30));  // stfs f1, 0x30(r5)
+    emit(&mut code, d_form(50, 2, 5, 0x18));  // lfd f2, 0x18(r5)
+    emit(&mut code, d_form(54, 2, 5, 0x38));  // stfd f2, 0x38(r5)
+    // 4. Page-straddling BE lwz starting at CACHED + len - 2.
+    emit(&mut code, d_form(32, 20, 7, 0));    // lwz r20, 0(r7)
+    // 5. GX gather-pipe writes (9 * 4B = 36B -> 1 automatic flush at 32B + 4B buffered).
+    for i in 0..9u32 {
+        emit(&mut code, d_form(14, 21, 0, (0x1100 + i) as i16));
+        emit(&mut code, d_form(36, 21, 6, 0)); // stw r21, 0(r6)
+    }
+    emit(&mut code, blr());
+
+    let seg = Segment::new(BASE, code);
+    let prog = Program::new(seg.clone(), vec![(BASE, SeedSource::Entry)]);
+    let opts = CompileOptions::fault_fastmem();
+    let image = compile_ppc32_program(0x55AA_1234, seg.hash(), &prog, &[], opts, |_, _| {});
+    assert_eq!(
+        image.flags & !CACHE_FLAG_X64_FMA3,
+        CACHE_FLAG_FASTMEM | CACHE_FLAG_FASTMEM_FAULT
+    );
+    assert!(!image.fault_entries.is_empty());
+
+    let mut qnc = Vec::new();
+    image.write_to(&mut qnc).unwrap();
+    let loaded = LoadedModule::read_exec(Cursor::new(&qnc)).unwrap();
+
+    struct GpHost {
+        mmio: [u8; 0x80],
+        gp_buf: [u8; 64],
+        gp_ptr: *mut u8,
+        gp_base: *mut u8,
+        flushed: Vec<u8>,
+        straddle_addr: Option<u32>,
+        reads: u32,
+        writes: u32,
+    }
+    unsafe extern "C" fn g_r8(ctx: *mut Ppc32Context, addr: u32) -> u8 {
+        let h = unsafe { &mut *((*ctx).user as *mut GpHost) };
+        h.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) < h.mmio.len())
+            .map_or(0, |o| h.mmio[o as usize])
+    }
+    unsafe extern "C" fn g_r16(ctx: *mut Ppc32Context, addr: u32) -> u16 {
+        let h = unsafe { &mut *((*ctx).user as *mut GpHost) };
+        h.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 2 <= h.mmio.len())
+            .map_or(0, |o| u16::from_be_bytes([h.mmio[o as usize], h.mmio[o as usize + 1]]))
+    }
+    unsafe extern "C" fn g_r32(ctx: *mut Ppc32Context, addr: u32) -> u32 {
+        let h = unsafe { &mut *((*ctx).user as *mut GpHost) };
+        h.reads += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 4 <= h.mmio.len()) {
+            let s = o as usize;
+            return u32::from_be_bytes([h.mmio[s], h.mmio[s + 1], h.mmio[s + 2], h.mmio[s + 3]]);
+        }
+        if let Some(straddle) = h.straddle_addr {
+            if addr == straddle {
+                return u32::from_be_bytes([0xAB, 0xCD, 0x00, 0x00]);
+            }
+        }
+        0
+    }
+    unsafe extern "C" fn g_w8(ctx: *mut Ppc32Context, addr: u32, v: u8) {
+        let h = unsafe { &mut *((*ctx).user as *mut GpHost) };
+        h.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) < h.mmio.len()) {
+            h.mmio[o as usize] = v;
+        }
+    }
+    unsafe extern "C" fn g_w16(ctx: *mut Ppc32Context, addr: u32, v: u16) {
+        let h = unsafe { &mut *((*ctx).user as *mut GpHost) };
+        h.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 2 <= h.mmio.len()) {
+            h.mmio[o as usize..o as usize + 2].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    unsafe extern "C" fn g_w32(ctx: *mut Ppc32Context, addr: u32, v: u32) {
+        let h = unsafe { &mut *((*ctx).user as *mut GpHost) };
+        h.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 4 <= h.mmio.len()) {
+            h.mmio[o as usize..o as usize + 4].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    unsafe extern "C" fn g_flush(user: *mut c_void) {
+        let h = unsafe { &mut *(user as *mut GpHost) };
+        let used = unsafe { h.gp_ptr.offset_from(h.gp_base) as usize };
+        h.flushed.extend_from_slice(&h.gp_buf[..used]);
+        h.gp_ptr = h.gp_base;
+    }
+    static GP_HOST: Ppc32Host = Ppc32Host {
+        read8: g_r8,
+        read16: g_r16,
+        read32: g_r32,
+        write8: g_w8,
+        write16: g_w16,
+        write32: g_w32,
+        interpret: cb_interpret,
+        lookup: cb_lookup,
+    };
+
+    let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb");
+    let mem_len = arena.alias_granularity();
+    arena
+        .map_ram_aliased(&[CACHED, UNCACHED], mem_len)
+        .expect("map aliased MEM1");
+    arena
+        .write_slice(CACHED + mem_len as u32 - 2, &[0xAB, 0xCD])
+        .unwrap();
+
+    let mut host = Box::new(GpHost {
+        mmio: [0u8; 0x80],
+        gp_buf: [0u8; 64],
+        gp_ptr: null_mut(),
+        gp_base: null_mut(),
+        flushed: Vec::new(),
+        straddle_addr: Some(CACHED + mem_len as u32 - 2),
+        reads: 0,
+        writes: 0,
+    });
+    host.gp_base = host.gp_buf.as_mut_ptr();
+    host.gp_ptr = host.gp_base;
+    host.mmio[0] = 0xFE;
+    host.mmio[2..4].copy_from_slice(&0x1234u16.to_be_bytes());
+    host.mmio[4..6].copy_from_slice(&(-42i16).to_be_bytes());
+    host.mmio[8..12].copy_from_slice(&0x89AB_CDEFu32.to_be_bytes());
+    host.mmio[0x10..0x14].copy_from_slice(&2.5f32.to_bits().to_be_bytes());
+    host.mmio[0x18..0x20].copy_from_slice(&(-9.75f64).to_bits().to_be_bytes());
+
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.r[3] = CACHED;
+    ctx.r[4] = UNCACHED;
+    ctx.r[5] = MMIO;
+    ctx.r[6] = GP;
+    ctx.r[7] = CACHED + mem_len as u32 - 2;
+    ctx.r[8] = 0xDEAD_BEEF;
+    ctx.lr = RETURN;
+    ctx.budget = 100_000;
+    ctx.read_pages = arena.base_ptr() as *const *mut u8;
+    ctx.write_pages = arena.base_ptr() as *const *mut u8;
+    ctx.gather_pipe_ptr = &mut host.gp_ptr;
+    ctx.gather_pipe_base = &mut host.gp_base;
+    ctx.gather_pipe_flush = Some(g_flush);
+    ctx.gather_pipe_user = (&mut *host as *mut GpHost).cast::<c_void>();
+    ctx.host = &GP_HOST;
+    ctx.user = (&mut *host as *mut GpHost).cast::<c_void>();
+
+    let rx = loaded.lookup_with_ppc32_ctx(BASE, &ctx).unwrap();
+    unsafe { loaded.enter_ppc32(&mut ctx, rx) };
+
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[9], 0xDEAD_BEEF, "alias write-through failed");
+    assert_eq!(ctx.r[10], 0xFE);
+    assert_eq!(ctx.r[11], 0x1234);
+    assert_eq!(ctx.r[12], (-42i32) as u32);
+    assert_eq!(ctx.r[13], 0x89AB_CDEF);
+    assert_eq!(ctx.r[16], 0xEFCD_AB89, "lwbrx endian mismatch");
+    assert_eq!(ctx.r[17], 0x3412, "lhbrx endian mismatch");
+    assert_eq!(ctx.r[20], 0xABCD_0000, "straddling BE lwz mismatch");
+    assert_eq!(ctx.fpr[1][0].to_bits(), (2.5f32 as f64).to_bits());
+    assert_eq!(ctx.fpr[2][0].to_bits(), (-9.75f64).to_bits());
+    assert_eq!(host.mmio[0x20], 0xFE);
+    assert_eq!(&host.mmio[0x22..0x24], &0x1234u16.to_be_bytes());
+    assert_eq!(&host.mmio[0x24..0x28], &0x89AB_CDEFu32.to_be_bytes());
+    assert_eq!(&host.mmio[0x28..0x2C], &0x89AB_CDEFu32.to_be_bytes(), "stwbrx mismatch");
+    assert_eq!(&host.mmio[0x2C..0x2E], &0x1234u16.to_be_bytes(), "sthbrx mismatch");
+    assert_eq!(&host.mmio[0x30..0x34], &2.5f32.to_bits().to_be_bytes());
+    assert_eq!(&host.mmio[0x38..0x40], &(-9.75f64).to_bits().to_be_bytes());
+    // Gather pipe: 8 words flushed automatically at 32B, 9th word still buffered.
+    assert_eq!(host.flushed.len(), 32, "expected 32-byte gather-pipe flush");
+    for i in 0..8u32 {
+        let w = u32::from_be_bytes(host.flushed[i as usize * 4..(i as usize + 1) * 4].try_into().unwrap());
+        assert_eq!(w, 0x1100 + i);
+    }
+    let buffered = unsafe { host.gp_ptr.offset_from(host.gp_base) as usize };
+    assert_eq!(buffered, 4);
+    assert_eq!(
+        u32::from_be_bytes(host.gp_buf[0..4].try_into().unwrap()),
+        0x1108
+    );
+    assert!(host.reads >= 9);
+    assert!(host.writes >= 7);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn ppc32_lazy_fault_fastmem() {
+    use std::sync::Mutex;
+
+    const OVL: u32 = 0x8050_0000;
+    const MMIO: u32 = 0xCC00_4000;
+    let mut ovl = vec![0u8; PAGE_SIZE];
+    write_be_words(
+        &mut ovl,
+        0,
+        &[
+            d_form(32, 3, 4, 0),  // lwz r3, 0(r4)
+            d_form(14, 3, 3, 5),  // addi r3, r3, 5
+            d_form(36, 3, 4, 4),  // stw r3, 4(r4)
+            blr(),
+        ],
+    );
+    let mut arena = FastmemArena::new_4gb().unwrap();
+    arena.map_ram(OVL, PAGE_SIZE).unwrap();
+    arena.write_slice(OVL, &ovl).unwrap();
+    let shared = Arc::new(Mutex::new(arena));
+    let reader_a = Arc::clone(&shared);
+    let cfg = LazyConfig::default().with_reader(CodeReader::Custom(Box::new(move |addr, out| {
+        reader_a.lock().unwrap().read_mapped_prefix(addr, out)
+    })));
+    let loaded = LoadedModule::empty_lazy_for(GuestArch::Ppc32, CompileOptions::fault_fastmem(), cfg)
+        .expect("empty_lazy_for ppc32 fault_fastmem");
+
+    struct Mmio([u8; 16]);
+    unsafe extern "C" fn r32(ctx: *mut Ppc32Context, addr: u32) -> u32 {
+        let m = unsafe { &*((*ctx).user as *const Mmio) };
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 4 <= m.0.len())
+            .map_or(0, |o| u32::from_be_bytes(m.0[o as usize..o as usize + 4].try_into().unwrap()))
+    }
+    unsafe extern "C" fn w32(ctx: *mut Ppc32Context, addr: u32, v: u32) {
+        let m = unsafe { &mut *((*ctx).user as *mut Mmio) };
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 4 <= m.0.len()) {
+            m.0[o as usize..o as usize + 4].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    static H: Ppc32Host = Ppc32Host {
+        read8: cb_read8,
+        read16: cb_read16,
+        read32: r32,
+        write8: cb_write8,
+        write16: cb_write16,
+        write32: w32,
+        interpret: cb_interpret,
+        lookup: cb_lookup,
+    };
+
+    let mut mmio = Mmio([0u8; 16]);
+    mmio.0[0..4].copy_from_slice(&0x1000u32.to_be_bytes());
+    let mut ctx = Ppc32Context::gekko_default();
+    {
+        let a = shared.lock().unwrap();
+        ctx.read_pages = a.base_ptr() as *const *mut u8;
+        ctx.write_pages = a.base_ptr() as *const *mut u8;
+    }
+    ctx.r[4] = MMIO;
+    ctx.lr = RETURN;
+    ctx.budget = 10_000;
+    ctx.host = &H;
+    ctx.user = (&mut mmio as *mut Mmio).cast::<c_void>();
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, OVL) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.r[3], 0x1005);
+    assert_eq!(u32::from_be_bytes(mmio.0[4..8].try_into().unwrap()), 0x1005);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn ppc32_fault_fastmem_helpers_psq_and_dcbz() {
+    // Regression test: PPC32 runtime helpers (`psq_l`, `psq_st`, `dcbz`) must never
+    // dereference the flat FastmemArena base directly under FaultFastmem; they must
+    // route through `(*ctx.host).read*/write*` so unmapped MMIO addresses cannot SIGSEGV.
+    const MMIO: u32 = 0xCC00_5000;
+    let mut b = PpcBuilder::new(BASE);
+    // psq_l f1, 0(r4), 0, 0   (reads 2x f32 from MMIO+0..8)
+    b.emit(psq_d(56, 1, 4, 0, 0, 0));
+    // psq_st f1, 8(r4), 0, 0  (writes 2x f32 to MMIO+8..16)
+    b.emit(psq_d(60, 1, 4, 0, 0, 8));
+    // psq_l f2, 16(r4), 0, 1  (GQR1: u8 load)
+    b.emit(psq_d(56, 2, 4, 0, 1, 16));
+    // psq_st f2, 20(r4), 0, 1 (GQR1: u8 store)
+    b.emit(psq_d(60, 2, 4, 0, 1, 20));
+    // dcbz r4, r5 (r5 = 32 -> zeroes MMIO+32..64)
+    b.emit(x_form(31, 0, 4, 5, 1014, false));
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(seg.clone(), vec![(BASE, SeedSource::Entry)]);
+    let mut image = compile_ppc32_program(0x55AA_5678, seg.hash(), &prog, &[], CompileOptions::fault_fastmem(), |_, _| {});
+    // Verify CompiledImage::write_to rejects self-looping fault entries.
+    let saved_faults = std::mem::replace(&mut image.fault_entries, vec![(0, 0)]);
+    assert!(image.write_to(Vec::new()).is_err());
+    image.fault_entries = saved_faults;
+
+    let loaded = image.into_loaded_exec().expect("into_loaded_exec");
+
+    struct Mmio {
+        mem: [u8; 64],
+        reads: usize,
+        writes: usize,
+    }
+    unsafe extern "C" fn r8(ctx: *mut Ppc32Context, addr: u32) -> u8 {
+        let m = unsafe { &mut *((*ctx).user as *mut Mmio) };
+        m.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) < m.mem.len())
+            .map_or(0, |o| m.mem[o as usize])
+    }
+    unsafe extern "C" fn r16(ctx: *mut Ppc32Context, addr: u32) -> u16 {
+        let m = unsafe { &mut *((*ctx).user as *mut Mmio) };
+        m.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 2 <= m.mem.len())
+            .map_or(0, |o| u16::from_be_bytes(m.mem[o as usize..o as usize + 2].try_into().unwrap()))
+    }
+    unsafe extern "C" fn r32(ctx: *mut Ppc32Context, addr: u32) -> u32 {
+        let m = unsafe { &mut *((*ctx).user as *mut Mmio) };
+        m.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 4 <= m.mem.len())
+            .map_or(0, |o| u32::from_be_bytes(m.mem[o as usize..o as usize + 4].try_into().unwrap()))
+    }
+    unsafe extern "C" fn w8(ctx: *mut Ppc32Context, addr: u32, v: u8) {
+        let m = unsafe { &mut *((*ctx).user as *mut Mmio) };
+        m.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) < m.mem.len()) {
+            m.mem[o as usize] = v;
+        }
+    }
+    unsafe extern "C" fn w16(ctx: *mut Ppc32Context, addr: u32, v: u16) {
+        let m = unsafe { &mut *((*ctx).user as *mut Mmio) };
+        m.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 2 <= m.mem.len()) {
+            m.mem[o as usize..o as usize + 2].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    unsafe extern "C" fn w32(ctx: *mut Ppc32Context, addr: u32, v: u32) {
+        let m = unsafe { &mut *((*ctx).user as *mut Mmio) };
+        m.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 4 <= m.mem.len()) {
+            m.mem[o as usize..o as usize + 4].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    static H: Ppc32Host = Ppc32Host {
+        read8: r8,
+        read16: r16,
+        read32: r32,
+        write8: w8,
+        write16: w16,
+        write32: w32,
+        interpret: cb_interpret,
+        lookup: cb_lookup,
+    };
+
+    let arena = FastmemArena::new_4gb().unwrap();
+    let mut mmio = Mmio {
+        mem: [0xFFu8; 64],
+        reads: 0,
+        writes: 0,
+    };
+    mmio.mem[0..4].copy_from_slice(&1.5f32.to_bits().to_be_bytes());
+    mmio.mem[4..8].copy_from_slice(&(-3.25f32).to_bits().to_be_bytes());
+    mmio.mem[16] = 17;
+    mmio.mem[17] = 42;
+
+    let mut ctx = Ppc32Context::gekko_default();
+    ctx.gqr[0] = 0; // f32, scale 0
+    ctx.gqr[1] = 4 << 16 | 4; // u8 load & store, scale 0
+    ctx.r[4] = MMIO;
+    ctx.r[5] = 32;
+    ctx.lr = RETURN;
+    ctx.budget = 10_000;
+    ctx.read_pages = arena.base_ptr() as *const *mut u8;
+    ctx.write_pages = arena.base_ptr() as *const *mut u8;
+    ctx.host = &H;
+    ctx.user = (&mut mmio as *mut Mmio).cast::<c_void>();
+
+    assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, BASE) });
+    assert_eq!(ctx.exit, EXIT_NONE);
+    assert_eq!(ctx.fpr[1][0].to_bits(), (1.5f64).to_bits());
+    assert_eq!(ctx.fpr[1][1].to_bits(), (-3.25f64).to_bits());
+    assert_eq!(&mmio.mem[8..12], &1.5f32.to_bits().to_be_bytes());
+    assert_eq!(&mmio.mem[12..16], &(-3.25f32).to_bits().to_be_bytes());
+    assert_eq!(ctx.fpr[2][0], 17.0);
+    assert_eq!(ctx.fpr[2][1], 42.0);
+    assert_eq!(mmio.mem[20], 17);
+    assert_eq!(mmio.mem[21], 42);
+    assert_eq!(&mmio.mem[32..64], &[0u8; 32], "dcbz must zero MMIO line via host callbacks");
+    assert!(mmio.reads >= 4);
+    assert!(mmio.writes >= 12);
 }

@@ -422,6 +422,7 @@ fn compile_loaded_with_opts(
         entries: image.entries.clone(),
         origins: image.origins.clone(),
         override_keys: image.override_keys.clone(),
+        fault_entries: image.fault_entries.clone(),
     };
     let loaded = clone_for_load
         .into_loaded_exec()
@@ -2580,4 +2581,63 @@ fn no_stale_check_panics_on_modified_aot() {
         let s = (addr - BASE) as usize;
         out.copy_from_slice(&modified[s..s + out.len()]);
     });
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn arm32_lazy_fault_fastmem_mmio_and_slab_reclaim() {
+    let mut ov1 = Builder::new(OVERLAY_BASE);
+    // ldr r0, [r1]; str r0, [r1, #4]; add r0, r0, #1; bx lr
+    ov1.arm(0xE591_0000);
+    ov1.arm(0xE581_0004);
+    ov1.arm(dp_imm(AL, OP_ADD, false, 0, 0, 1, 0));
+    ov1.arm(0xE12F_FF1E);
+
+    let mut ov2 = Builder::new(OVERLAY_BASE);
+    // ldr r0, [r1]; add r0, r0, #10; bx lr
+    ov2.arm(0xE591_0000);
+    ov2.arm(dp_imm(AL, OP_ADD, false, 0, 0, 10, 0));
+    ov2.arm(0xE12F_FF1E);
+
+    let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb");
+    arena.map_ram(OVERLAY_BASE, PAGE_SIZE).expect("map overlay page");
+    arena.write_slice(OVERLAY_BASE, &ov1.bytes).unwrap();
+    let arena_shared = Arc::new(Mutex::new(arena));
+    let reader_arena = Arc::clone(&arena_shared);
+    let cfg = LazyConfig::default()
+        .with_max_slabs(1)
+        .with_reader(CodeReader::Custom(Box::new(move |addr, out| {
+            reader_arena.lock().unwrap().read_mapped_prefix(addr, out)
+        })));
+    let mut loaded =
+        LoadedModule::empty_lazy(CompileOptions::fault_fastmem(), cfg).expect("empty_lazy");
+
+    let mut m = Machine::new(&MINIMAL_HOST);
+    m.host.slow[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+    {
+        let a = arena_shared.lock().unwrap();
+        m.ctx.read_pages = a.base_ptr() as *const *mut u8;
+        m.ctx.write_pages = a.base_ptr() as *const *mut u8;
+    }
+    m.ctx.r[1] = SLOW_BASE;
+    assert!(m.run_pc(&loaded, OVERLAY_BASE, 100_000));
+    assert_eq!(m.ctx.exit, EXIT_NONE);
+    assert_eq!(m.ctx.r[0], 0x101);
+    assert_eq!(&m.host.slow[4..8], &0x100u32.to_le_bytes());
+
+    // Overwrite overlay in fastmem, invalidate (reclaims slab), and re-run lazily.
+    arena_shared
+        .lock()
+        .unwrap()
+        .write_slice(OVERLAY_BASE, &ov2.bytes)
+        .unwrap();
+    assert_eq!(
+        loaded.invalidate_code_range(OVERLAY_BASE, OVERLAY_BASE + 0x100),
+        1
+    );
+    assert_eq!(loaded.lazy_stats().retired_slabs, 1);
+    m.ctx.r[1] = SLOW_BASE;
+    assert!(m.run_pc(&loaded, OVERLAY_BASE, 100_000));
+    assert_eq!(m.ctx.exit, EXIT_NONE);
+    assert_eq!(m.ctx.r[0], 0x10A);
 }

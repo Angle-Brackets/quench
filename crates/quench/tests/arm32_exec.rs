@@ -321,6 +321,7 @@ fn compile_loaded_with_opts(
         entries: image.entries.clone(),
         origins: image.origins.clone(),
         override_keys: image.override_keys.clone(),
+        fault_entries: image.fault_entries.clone(),
         fastmem_mask: image.fastmem_mask,
     };
     let loaded = bytes_for_load.into_loaded_exec().expect("into_loaded_exec failed");
@@ -1917,4 +1918,210 @@ fn loop_persistent_vfp_and_promoted_gpr_loops_exact() {
             }
         }
     }
+}
+
+#[test]
+fn arm32_init_and_enter_exec_zero_copy() {
+    let mut b = Builder::new(BASE);
+    let arm_fn = b.addr();
+    // add r0, r0, r1; bx lr
+    b.arm(0xE080_0001);
+    b.arm(0xE12F_FF1E);
+
+    let thumb_fn = b.addr();
+    // Thumb: adds r0, r0, #5; bx lr
+    b.thumb(0x3005);
+    b.thumb(0x4770);
+    b.align4();
+
+    let (_, loaded) = compile_loaded(
+        b.bytes,
+        &[
+            (arm_fn, SeedSource::Entry),
+            (thumb_fn | 1, SeedSource::Entry),
+        ],
+        &[],
+    );
+    let loaded = loaded.with_plugin_state(PluginState([0xCAFE, 0, 0, 0]));
+    let mut m = Machine::new();
+    m.ctx.r[0] = 10;
+    m.ctx.r[1] = 32;
+    m.ctx.r[14] = RETURN;
+    let mut ec = loaded.init_arm32_exec(m.ctx);
+    assert!(unsafe { loaded.enter_exec(&mut ec, arm_fn) });
+    assert_eq!(ec.ctx.exit, EXIT_NONE);
+    assert_eq!(ec.ctx.r[0], 42);
+    assert_eq!(ec.plugin_state.0[0], 0xCAFE);
+
+    // Second zero-copy call into Thumb entry reuses `ec`.
+    ec.ctx.r[14] = RETURN;
+    ec.ctx.budget = 10_000;
+    assert!(unsafe { loaded.enter_exec(&mut ec, thumb_fn | 1) });
+    assert_eq!(ec.ctx.exit, EXIT_NONE);
+    assert_eq!(ec.ctx.r[0], 47);
+
+    // Unmapped entry returns false without touching r[0].
+    assert!(!unsafe { loaded.enter_exec(&mut ec, 0x00F0_0000) });
+    assert_eq!(ec.ctx.r[0], 47);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn arm32_fault_fastmem_mmio_straddle_cache_and_concurrent() {
+    use quench::CACHE_FLAG_FASTMEM_FAULT;
+
+    let mut b = Builder::new(BASE);
+    let entry = b.addr();
+    // r0 = RAM base (HEAP), r1 = MMIO base (SLOW_BASE), r2 = straddle addr (page_end - 2)
+    // Preserve live NZCV across faulting accesses: compare 10 vs 10 -> Z=1, C=1, N=0, V=0.
+    b.arm(dp_imm(AL, OP_CMP, true, 12, 0, 0, 0)); // r12 initialized to 0 -> Z=1, C=1
+    // Scalar MMIO loads (unsigned + signed W8/W16/W32) & stores.
+    b.arm(0xE5D1_3000); // ldrb  r3, [r1, #0]
+    b.arm(0xE1D1_40D1); // ldrsb r4, [r1, #1]
+    b.arm(0xE1D1_50B2); // ldrh  r5, [r1, #2]
+    b.arm(0xE1D1_60F4); // ldrsh r6, [r1, #4]
+    b.arm(0xE591_7008); // ldr   r7, [r1, #8]
+    b.arm(0xE5C1_3020); // strb  r3, [r1, #0x20]
+    b.arm(0xE1C1_52B2); // strh  r5, [r1, #0x22]
+    b.arm(0xE581_7024); // str   r7, [r1, #0x24]
+    // W64 ldrd/strd on MMIO (r8,r9).
+    b.arm(0xE1C1_80DC); // ldrd  r8, [r1, #0x0C]
+    b.arm(0xE1C1_82F8); // strd  r8, [r1, #0x28]
+    // VFP f32/f64 loads & stores on MMIO.
+    b.arm(0xED91_0A05); // vldr  s0, [r1, #0x14]
+    b.arm(0xED81_0A0C); // vstr  s0, [r1, #0x30]
+    b.arm(0xED91_1B06); // vldr  d1, [r1, #0x18]
+    b.arm(0xED81_1B0E); // vstr  d1, [r1, #0x38]
+    // RAM write/read (zero slow calls).
+    b.arm(0xE580_7000); // str   r7, [r0, #0]
+    b.arm(0xE590_B000); // ldr   r11, [r0, #0]
+    // Page-straddling W32 load from mapped RAM -> unmapped page (`r2 = HEAP + PAGE_SIZE - 2`).
+    b.arm(0xE592_A000); // ldr   r10, [r2, #0]
+    // Verify NZCV (Z=1, C=1) survived every single fault!
+    b.arm(dp_imm(EQ, OP_MOV, false, 0, 12, 0xAA, 0)); // moveq r12, #0xAA
+    b.arm(dp_imm(AL, OP_ADC, false, 12, 12, 0, 0));    // adc   r12, r12, #0 -> 0xAB
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let opts = CompileOptions::fault_fastmem();
+    assert_eq!(
+        opts.cache_flags(),
+        CACHE_FLAG_FASTMEM | CACHE_FLAG_FASTMEM_FAULT
+    );
+    let (image, loaded) = compile_loaded_with_opts(
+        b.bytes,
+        &[(entry, SeedSource::Entry)],
+        &[],
+        opts,
+    );
+    assert!(!image.fault_entries.is_empty(), "FaultFastmem must emit fault entries");
+
+    // QUENCH01 disk cache roundtrip preserves fault table and executes identically.
+    let mut cache_bytes = Vec::new();
+    image.write_to(&mut cache_bytes).expect("write FaultFastmem cache");
+    let reloaded = LoadedModule::read_exec(Cursor::new(&cache_bytes))
+        .expect("reload FaultFastmem cache");
+    assert_eq!(reloaded.flags(), CACHE_FLAG_FASTMEM | CACHE_FLAG_FASTMEM_FAULT);
+
+    // Reject invalid flag combination FASTMEM_FAULT | FASTMEM_MASKED.
+    let mut bad_flags = cache_bytes.clone();
+    let bad = CACHE_FLAG_FASTMEM | CACHE_FLAG_FASTMEM_MASKED | CACHE_FLAG_FASTMEM_FAULT;
+    bad_flags[14..16].copy_from_slice(&bad.to_le_bytes());
+    assert!(LoadedModule::read_exec(Cursor::new(&bad_flags)).is_err());
+
+    // Reject corrupt unsorted fault table inside QUENCH01 payload.
+    if image.fault_entries.len() >= 2 {
+        let meta_end = 56 // header: 8 magic + 4 ver + 2 arch + 2 flags + 8 pid + 8 hash + 4 enter + 4 code + 5*4 counts
+            + image.entries.len() * 12
+            + image.override_keys.len() * 4
+            + image.origins.pieces.len() * 16
+            + image.origins.functions.len() * 12
+            + image.origins.runs.len() * 8;
+        let mut unsorted = cache_bytes.clone();
+        let e0_off = meta_end + 4;
+        let e1_off = e0_off + 8;
+        let mut e0 = [0u8; 8];
+        let mut e1 = [0u8; 8];
+        e0.copy_from_slice(&unsorted[e0_off..e0_off + 8]);
+        e1.copy_from_slice(&unsorted[e1_off..e1_off + 8]);
+        unsorted[e0_off..e0_off + 8].copy_from_slice(&e1);
+        unsorted[e1_off..e1_off + 8].copy_from_slice(&e0);
+        assert!(LoadedModule::read_exec(Cursor::new(&unsorted)).is_err());
+    }
+
+    let run_check = move |module: &LoadedModule| {
+        let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb");
+        // Map ONLY page 0 of HEAP so HEAP + PAGE_SIZE - 2 straddles into PROT_NONE.
+        arena.map_ram(HEAP, PAGE_SIZE).expect("map 1 heap page");
+        arena.write_slice(HEAP + PAGE_SIZE as u32 - 2, &[0x34, 0x12]).unwrap();
+
+        let mut m = Machine::new();
+        m.host.heap[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&[0x34, 0x12]);
+        m.host.slow[0] = 0xFE; // lb = 0xFE
+        m.host.slow[1] = 0x85; // lsb = -123 (0xFFFF_FF85)
+        m.host.slow[2..4].copy_from_slice(&0xBEEFu16.to_le_bytes());
+        m.host.slow[4..6].copy_from_slice(&(-1234i16).to_le_bytes());
+        m.host.slow[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        m.host.slow[12..20].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        m.host.slow[20..24].copy_from_slice(&3.5f32.to_bits().to_le_bytes());
+        m.host.slow[24..32].copy_from_slice(&(-7.25f64).to_bits().to_le_bytes());
+
+        m.ctx.read_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.write_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.r[0] = HEAP;
+        m.ctx.r[1] = SLOW_BASE;
+        m.ctx.r[2] = HEAP + PAGE_SIZE as u32 - 2;
+        m.ctx.r[12] = 0;
+        m.run(module, entry, 100_000);
+
+        assert_eq!(m.ctx.exit, EXIT_NONE);
+        assert_eq!(m.ctx.r[3], 0xFE);
+        assert_eq!(m.ctx.r[4], (-123i32) as u32);
+        assert_eq!(m.ctx.r[5], 0xBEEF);
+        assert_eq!(m.ctx.r[6], (-1234i32) as u32);
+        assert_eq!(m.ctx.r[7], 0x1234_5678);
+        assert_eq!(m.ctx.r[8], 0x0506_0708);
+        assert_eq!(m.ctx.r[9], 0x0102_0304);
+        assert_eq!(m.vfp[0], 3.5f32.to_bits());
+        assert_eq!(
+            (m.vfp[2] as u64) | ((m.vfp[3] as u64) << 32),
+            (-7.25f64).to_bits()
+        );
+        assert_eq!(m.ctx.r[11], 0x1234_5678);
+        // Straddling read at HEAP + PAGE_SIZE - 2 must return exact bytes [0x34, 0x12, 0x00, 0x00]
+        // (proving cold stub received original unaligned guest_addr, NOT si_addr on next page!).
+        assert_eq!(m.ctx.r[10], 0x0000_1234);
+        assert_eq!(m.ctx.r[12], 0xAB, "NZCV flags must survive faults");
+        assert_eq!(m.host.slow[0x20], 0xFE);
+        assert_eq!(&m.host.slow[0x22..0x24], &0xBEEFu16.to_le_bytes());
+        assert_eq!(&m.host.slow[0x24..0x28], &0x1234_5678u32.to_le_bytes());
+        assert_eq!(
+            &m.host.slow[0x28..0x30],
+            &0x0102_0304_0506_0708u64.to_le_bytes()
+        );
+        assert_eq!(&m.host.slow[0x30..0x34], &3.5f32.to_bits().to_le_bytes());
+        assert_eq!(&m.host.slow[0x38..0x40], &(-7.25f64).to_bits().to_le_bytes());
+        assert!(m.host.slow_reads >= 9);
+        assert!(m.host.slow_writes >= 7);
+    };
+
+    run_check(&loaded);
+    run_check(&reloaded);
+
+    // Concurrent two-thread execution with independent arenas and fault regions.
+    let cache_a = cache_bytes.clone();
+    let cache_b = cache_bytes;
+    let h1 = std::thread::spawn(move || {
+        let mod_a = LoadedModule::read_exec(Cursor::new(&cache_a)).unwrap();
+        for _ in 0..4 {
+            run_check(&mod_a);
+        }
+    });
+    let h2 = std::thread::spawn(move || {
+        let mod_b = LoadedModule::read_exec(Cursor::new(&cache_b)).unwrap();
+        for _ in 0..4 {
+            run_check(&mod_b);
+        }
+    });
+    h1.join().expect("thread 1 panicked");
+    h2.join().expect("thread 2 panicked");
 }

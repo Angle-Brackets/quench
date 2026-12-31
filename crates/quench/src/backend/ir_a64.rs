@@ -552,6 +552,11 @@ pub fn compile_program(
             let reloc_len = scratch.emit.relocs.len() as u32;
             out.relocs.extend_from_slice(&scratch.emit.relocs);
 
+            let fault_start = out.fault_entries.len() as u32;
+            let fault_len = scratch.emit.fault_entries.len() as u32;
+            out.fault_entries
+                .extend_from_slice(&scratch.emit.fault_entries);
+
             let spans = compute_function_spans(&program.text, &df.func, options.fold_text_literals);
             out.funcs.push(CompiledFuncMeta {
                 entry: df.entry,
@@ -561,6 +566,8 @@ pub fn compile_program(
                 label_len,
                 reloc_start,
                 reloc_len,
+                fault_start,
+                fault_len,
                 spans,
             });
         }
@@ -738,9 +745,18 @@ pub fn compile_program(
         patch_a64_branch(&mut final_buf, at_word, target_word, is_call);
     }
 
+    let mut all_faults: Vec<(u32, u32)> = Vec::new();
     for (chunk_base, chunk) in chunk_bases.into_iter().zip(compiled_chunks) {
+        let chunk_base_byte = (chunk_base * 4) as u32;
         for meta in chunk.funcs {
             let base_word = chunk_base + meta.word_start as usize;
+            let func_base_byte = (base_word * 4) as u32;
+            let fs = meta.fault_start as usize;
+            let fe = fs + meta.fault_len as usize;
+            let _ = chunk_base_byte;
+            for &(f_off, c_off) in &chunk.fault_entries[fs..fe] {
+                all_faults.push((func_base_byte + f_off, func_base_byte + c_off));
+            }
             let rs = meta.reloc_start as usize;
             let re = rs + meta.reloc_len as usize;
             for rel in &chunk.relocs[rs..re] {
@@ -772,6 +788,7 @@ pub fn compile_program(
     let (entries, origins) = entries_and_origins(&program.text, raw_entries, &functions_spans);
     progress(100, 100);
 
+    all_faults.sort_unstable_by_key(|&(f, _)| f);
     CompiledImage {
         guest_arch: GuestArch::Arm32,
         host_arch: HostArch::AArch64,
@@ -780,13 +797,14 @@ pub fn compile_program(
         flags: options.cache_flags(),
         fastmem_mask: match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
-            MemoryMode::PageTable => None,
+            MemoryMode::PageTable | MemoryMode::FaultFastmem => None,
         },
         enter_offset: (stubs.enter * 4) as u32,
         code: final_buf.into_bytes(),
         entries,
         origins,
         override_keys,
+        fault_entries: all_faults,
     }
 }
 
@@ -887,6 +905,8 @@ pub(crate) fn compile_single_unpatched_with_scratch(
     for &w in &ts.emit.buf.words {
         code.extend_from_slice(&w.to_le_bytes());
     }
+    let mut fault_entries = ts.emit.fault_entries.clone();
+    fault_entries.sort_unstable_by_key(|&(f, _)| f);
     UnpatchedA64Fn {
         code,
         align: 4,
@@ -894,6 +914,7 @@ pub(crate) fn compile_single_unpatched_with_scratch(
         entry_local,
         labels: out_labels,
         spans,
+        fault_entries,
         relocs: ts.emit.relocs.clone(),
     }
 }
@@ -971,6 +992,13 @@ pub fn compile_ir_function_a64(
         owners: vec![NO_ORIGIN],
     };
 
+    let func_base_byte = (func_base * 4) as u32;
+    let mut fault_entries: Vec<(u32, u32)> = emit
+        .fault_entries
+        .iter()
+        .map(|&(f, c)| (func_base_byte + f, func_base_byte + c))
+        .collect();
+    fault_entries.sort_unstable_by_key(|&(f, _)| f);
     CompiledImage {
         guest_arch: GuestArch::Arm32,
         host_arch: HostArch::AArch64,
@@ -979,13 +1007,14 @@ pub fn compile_ir_function_a64(
         flags: options.cache_flags(),
         fastmem_mask: match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
-            MemoryMode::PageTable => None,
+            MemoryMode::PageTable | MemoryMode::FaultFastmem => None,
         },
         enter_offset: (stubs.enter * 4) as u32,
         code: final_buf.into_bytes(),
         entries,
         origins,
         override_keys: Vec::new(),
+        fault_entries,
     }
 }
 
@@ -1043,6 +1072,7 @@ pub(crate) fn compile_ppc32_ir_a64(
         words: Vec<u32>,
         entries: Vec<(u32, u8, u32, u32)>,
         relocs: Vec<(usize, RelocKind)>,
+        fault_entries: Vec<(u32, u32)>,
         funcs: Vec<(u32, usize, usize)>,
     }
 
@@ -1054,6 +1084,7 @@ pub(crate) fn compile_ppc32_ir_a64(
                 words: Vec::with_capacity(slice.len() * 64),
                 entries: Vec::with_capacity(slice.len() * 2),
                 relocs: Vec::with_capacity(slice.len() * 3),
+                fault_entries: Vec::new(),
                 funcs: Vec::with_capacity(slice.len()),
             };
             for (i, ir) in slice.iter_mut().enumerate() {
@@ -1073,9 +1104,13 @@ pub(crate) fn compile_ppc32_ir_a64(
                     &mut sc.emit,
                 );
                 let base_word = out.words.len();
+                let base_byte = (base_word * 4) as u32;
                 out.words.extend_from_slice(&sc.emit.buf.words);
                 for rel in &sc.emit.relocs {
                     out.relocs.push((base_word + rel.local_word as usize, rel.kind));
+                }
+                for &(f_off, c_off) in &sc.emit.fault_entries {
+                    out.fault_entries.push((base_byte + f_off, base_byte + c_off));
                 }
                 for &(guest_addr, block_id) in &ir.guest_to_block {
                     if let Some(&b_word) = sc.emit.block_entry_words.get(block_id as usize) {
@@ -1173,6 +1208,7 @@ pub(crate) fn compile_ppc32_ir_a64(
         Vec::with_capacity(total_entries + override_keys.len());
     let mut all_relocs: Vec<(usize, RelocKind)> =
         Vec::with_capacity(total_relocs + override_keys.len() * 2);
+    let mut all_faults: Vec<(u32, u32)> = Vec::new();
 
     for chunk in compiled_chunks {
         let chunk_base_word = final_buf.pos();
@@ -1180,6 +1216,9 @@ pub(crate) fn compile_ppc32_ir_a64(
         final_buf.words.extend_from_slice(&chunk.words);
         for (at_local, kind) in chunk.relocs {
             all_relocs.push((chunk_base_word + at_local, kind));
+        }
+        for (f_off, c_off) in chunk.fault_entries {
+            all_faults.push((chunk_base_byte + f_off, chunk_base_byte + c_off));
         }
         for (k, prio, byte_off_local, owner) in chunk.entries {
             raw_entries.push((k, prio, chunk_base_byte + byte_off_local, owner));
@@ -1241,6 +1280,7 @@ pub(crate) fn compile_ppc32_ir_a64(
     let mut origins = origins;
     origins.owners = owners;
 
+    all_faults.sort_unstable_by_key(|&(f, _)| f);
     CompiledImage {
         guest_arch: GuestArch::Ppc32,
         host_arch: HostArch::AArch64,
@@ -1249,13 +1289,14 @@ pub(crate) fn compile_ppc32_ir_a64(
         flags: options.cache_flags_for(GuestArch::Ppc32),
         fastmem_mask: match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
-            MemoryMode::PageTable => None,
+            MemoryMode::PageTable | MemoryMode::FaultFastmem => None,
         },
         enter_offset: (stubs.enter * 4) as u32,
         code: final_buf.into_bytes(),
         entries,
         origins,
         override_keys,
+        fault_entries: all_faults,
     }
 }
 
@@ -1312,6 +1353,8 @@ pub(crate) fn compile_ppc32_single_ir_unpatched_with_scratch(
     for &w in &ts.emit.buf.words {
         code.extend_from_slice(&w.to_le_bytes());
     }
+    let mut fault_entries = ts.emit.fault_entries.clone();
+    fault_entries.sort_unstable_by_key(|&(f, _)| f);
     UnpatchedA64Fn {
         code,
         align: 4,
@@ -1319,6 +1362,7 @@ pub(crate) fn compile_ppc32_single_ir_unpatched_with_scratch(
         entry_local,
         labels: out_labels,
         spans: Vec::new(),
+        fault_entries,
         relocs: ts.emit.relocs.clone(),
     }
 }
@@ -1340,6 +1384,8 @@ struct CompiledFuncMeta {
     label_len: u32,
     reloc_start: u32,
     reloc_len: u32,
+    fault_start: u32,
+    fault_len: u32,
     spans: Vec<(u32, u32)>,
 }
 
@@ -1347,6 +1393,7 @@ struct ChunkOut {
     words: Vec<u32>,
     label_words: Vec<(u32, u32)>,
     relocs: Vec<Reloc>,
+    fault_entries: Vec<(u32, u32)>,
     funcs: Vec<CompiledFuncMeta>,
 }
 
@@ -1356,6 +1403,7 @@ impl ChunkOut {
             words: Vec::with_capacity(func_count * 64),
             label_words: Vec::with_capacity(func_count * 4),
             relocs: Vec::with_capacity(func_count * 4),
+            fault_entries: Vec::new(),
             funcs: Vec::with_capacity(func_count),
         }
     }
@@ -2323,6 +2371,7 @@ struct FnScratch {
     cold_stubs: Vec<ColdStub>,
     tbnz_stubs: Vec<ColdStub>,
     cbz_stubs: Vec<ColdStub>,
+    fault_entries: Vec<(u32, u32)>,
     stale_check: Option<(usize, usize, u32, usize)>,
     // Pre-pass VReg analysis buffers:
     vloc: Vec<VLoc>,
@@ -2347,7 +2396,7 @@ struct FnScratch {
     live_flags_after: Vec<FlagMask>,
     flag_live_in: Vec<FlagMask>,
     flag_live_out: Vec<FlagMask>,
-    block_next_gpr_write: Vec<[u32; 15]>,
+    block_next_gpr_write: Vec<[u32; 16]>,
     gpr_intervals: [Vec<(u32, u32)>; 16],
     temp_intervals: [Vec<(u32, u32)>; 3],
     pending_temps: Vec<(u32, u32, VReg)>,
@@ -2374,6 +2423,7 @@ impl FnScratch {
             cold_stubs: Vec::new(),
             tbnz_stubs: Vec::new(),
             cbz_stubs: Vec::new(),
+            fault_entries: Vec::new(),
             stale_check: None,
             vloc: Vec::new(),
             def_idx: Vec::new(),
@@ -2421,6 +2471,7 @@ impl FnScratch {
         self.cold_stubs.clear();
         self.tbnz_stubs.clear();
         self.cbz_stubs.clear();
+        self.fault_entries.clear();
         self.stale_check = None;
         self.free_slots.clear();
         self.fastmem_bursts.clear();
@@ -2501,6 +2552,8 @@ enum ColdKind {
 struct ColdStub {
     branch_patch: Option<(usize, ColdBranchKind)>,
     tbnz_patch: Option<(usize, u8, u8)>,
+    fault_word: Option<usize>,
+    preserve_temps: bool,
     resume_word: usize,
     addr_reg: Option<u8>,
     need_msr_nzcv: bool,
@@ -2544,7 +2597,10 @@ fn op_observes_guest_state_for_coalesce(op: IrOp, memory_mode: MemoryMode) -> bo
         | IrOp::LoadFp { .. }
         | IrOp::StoreFp { .. }
         | IrOp::LoadFusedAlu { .. }
-            if memory_mode == MemoryMode::PageTable =>
+            if matches!(
+                memory_mode,
+                MemoryMode::PageTable | MemoryMode::FaultFastmem
+            ) =>
         {
             true
         }
@@ -2568,7 +2624,7 @@ fn op_clobbers_temp_mask(op: IrOp, options: CompileOptions) -> u8 {
             }
         }
         IrOp::Load { width, .. } | IrOp::Store { width, .. } => match options.memory_mode {
-            MemoryMode::Fastmem { mask: None } => 0,
+            MemoryMode::Fastmem { mask: None } | MemoryMode::FaultFastmem => 0,
             MemoryMode::Fastmem { mask: Some(_) } => TEMP_25,
             MemoryMode::PageTable => {
                 if width == IrWidth::W64 {
@@ -2579,7 +2635,7 @@ fn op_clobbers_temp_mask(op: IrOp, options: CompileOptions) -> u8 {
             }
         },
         IrOp::LoadFp { double, .. } => match options.memory_mode {
-            MemoryMode::Fastmem { mask: None } => 0,
+            MemoryMode::Fastmem { mask: None } | MemoryMode::FaultFastmem => 0,
             MemoryMode::Fastmem { mask: Some(_) } => TEMP_25,
             MemoryMode::PageTable => {
                 if double {
@@ -2597,6 +2653,13 @@ fn op_clobbers_temp_mask(op: IrOp, options: CompileOptions) -> u8 {
                     } else {
                         TEMP_25
                     }
+                } else {
+                    0
+                }
+            }
+            MemoryMode::FaultFastmem => {
+                if double {
+                    TEMP_26
                 } else {
                     0
                 }
@@ -2655,9 +2718,25 @@ fn op_clobbers_all_guest_gprs(op: IrOp) -> bool {
 }
 
 #[inline]
-fn op_clobbers_guest_gpr(op: IrOp, g: u8) -> bool {
+fn pinned_host_gpr(is_ppc32: bool, guest: u8) -> Option<u8> {
+    if is_ppc32 {
+        match guest {
+            0..=13 => Some(guest),
+            33 => Some(14), // LR
+            34 => Some(15), // CTR
+            _ => None,
+        }
+    } else if guest < 16 {
+        Some(guest)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn op_clobbers_guest_gpr(op: IrOp, g: u8, is_ppc32: bool) -> bool {
     match op {
-        IrOp::WriteGuestGpr { reg, .. } => reg.0 == g,
+        IrOp::WriteGuestGpr { reg, .. } => pinned_host_gpr(is_ppc32, reg.0) == Some(g),
         IrOp::CallDirect { .. }
         | IrOp::CallIndirect { .. }
         | IrOp::TailJumpDirect { .. }
@@ -2668,8 +2747,8 @@ fn op_clobbers_guest_gpr(op: IrOp, g: u8) -> bool {
         | IrOp::Svc { .. }
         | IrOp::Interpret { .. }
         | IrOp::PpcHelper { .. } => true,
-        IrOp::ArmMediaParallel { opcode, .. } => ((opcode >> 12) & 0xF) == g as u32,
-        IrOp::BudgetCheck { .. } | IrOp::StaleCheck { .. } => g == 15,
+        IrOp::ArmMediaParallel { opcode, .. } => !is_ppc32 && ((opcode >> 12) & 0xF) == g as u32,
+        IrOp::BudgetCheck { .. } | IrOp::StaleCheck { .. } => !is_ppc32 && g == 15,
         _ => false,
     }
 }
@@ -3072,7 +3151,8 @@ fn analyze_and_allocate_vregs(
     }
 
     // Discover `Fastmem { mask: None }` bursts (`>= 2` memory accesses sharing one base within 256 B).
-    if options.memory_mode == (MemoryMode::Fastmem { mask: None }) {
+    // PPC32 does not emit `emit_fastmem_burst` yet, so skip discovery to avoid unnecessary `TEMP_25`/`TEMP_26` clobbers.
+    if !is_ppc32 && options.memory_mode == (MemoryMode::Fastmem { mask: None }) {
         let mut next_burst_tag = 0u16;
         let flush_fastmem = |sc: &mut FnScratch,
                              ops: &[IrOp],
@@ -3532,10 +3612,10 @@ fn analyze_and_allocate_vregs(
             list.clear();
         }
         sc.block_next_gpr_write.clear();
-        sc.block_next_gpr_write.resize(end - start, [0u32; 15]);
+        sc.block_next_gpr_write.resize(end - start, [0u32; 16]);
 
         let mut dead_mask = 0u16;
-        let mut next_write = [0u32; 15];
+        let mut next_write = [0u32; 16];
         for idx in (start..end).rev() {
             sc.dead_gpr_after[idx] = dead_mask;
             sc.block_next_gpr_write[idx - start] = next_write;
@@ -3553,12 +3633,20 @@ fn analyze_and_allocate_vregs(
                 continue;
             }
             match op {
-                IrOp::ReadGuestGpr { reg, .. } if reg.0 < 15 => {
-                    dead_mask &= !(1u16 << reg.0);
+                IrOp::ReadGuestGpr { reg, .. } => {
+                    if let Some(h) = pinned_host_gpr(is_ppc32, reg.0) {
+                        if is_ppc32 || h < 15 {
+                            dead_mask &= !(1u16 << h);
+                        }
+                    }
                 }
-                IrOp::WriteGuestGpr { reg, .. } if reg.0 < 15 => {
-                    dead_mask |= 1u16 << reg.0;
-                    next_write[reg.0 as usize] = idx as u32;
+                IrOp::WriteGuestGpr { reg, .. } => {
+                    if let Some(h) = pinned_host_gpr(is_ppc32, reg.0) {
+                        if is_ppc32 || h < 15 {
+                            dead_mask |= 1u16 << h;
+                            next_write[h as usize] = idx as u32;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -3579,45 +3667,47 @@ fn analyze_and_allocate_vregs(
             let defs = op.def_vregs();
             // Handle `ReadGuestGpr` zero-copy aliasing; fall through to `pending_temps` if aliasing fails.
             if let IrOp::ReadGuestGpr { dst, reg } = op {
-                if !is_ppc32
-                    && dst.is_some()
-                    && !matches!(sc.vloc[dst.index()], VLoc::Spill(_))
-                    && sc.use_count[dst.index()] > 0
-                    && reg.0 < 16
-                {
-                    let lu = sc.last_use_idx[dst.index()] as usize;
-                    if lu >= idx && lu < end {
-                        let g = reg.0;
-                        let mut safe = true;
-                        for j in (idx + 1)..lu {
-                            if op_clobbers_guest_gpr(func.ops[j], g) {
-                                safe = false;
-                                break;
+                if let Some(g) = pinned_host_gpr(is_ppc32, reg.0) {
+                    if dst.is_some()
+                        && !matches!(sc.vloc[dst.index()], VLoc::Spill(_))
+                        && sc.use_count[dst.index()] > 0
+                    {
+                        let lu = sc.last_use_idx[dst.index()] as usize;
+                        if lu >= idx && lu < end {
+                            let mut safe = true;
+                            for j in (idx + 1)..lu {
+                                if op_clobbers_guest_gpr(func.ops[j], g, is_ppc32) {
+                                    safe = false;
+                                    break;
+                                }
                             }
-                        }
-                        if safe && lu > idx {
-                            let last_op = func.ops[lu];
-                            let last_is_return_target =
-                                matches!(last_op, IrOp::Return { target } if target == dst);
-                            if !last_is_return_target
-                                && (op_clobbers_all_guest_gprs(last_op)
-                                    || matches!(last_op, IrOp::ArmMediaParallel { .. })
-                                    || (g == 15
-                                        && matches!(
-                                            last_op,
-                                            IrOp::BudgetCheck { .. } | IrOp::StaleCheck { .. }
-                                        )))
-                            {
-                                safe = false;
+                            if safe && lu > idx {
+                                let last_op = func.ops[lu];
+                                let last_is_return_target =
+                                    matches!(last_op, IrOp::Return { target } if target == dst);
+                                if !last_is_return_target
+                                    && (op_clobbers_all_guest_gprs(last_op)
+                                        || (!is_ppc32
+                                            && matches!(last_op, IrOp::ArmMediaParallel { .. }))
+                                        || (!is_ppc32
+                                            && g == 15
+                                            && matches!(
+                                                last_op,
+                                                IrOp::BudgetCheck { .. } | IrOp::StaleCheck { .. }
+                                            )))
+                                {
+                                    safe = false;
+                                }
                             }
-                        }
-                        if safe {
-                            sc.vloc[dst.index()] = VLoc::GuestGpr(g);
-                            gpr_live_until[g as usize] = gpr_live_until[g as usize].max(lu as u32);
-                            if lu > idx {
-                                sc.gpr_intervals[g as usize].push((idx as u32, lu as u32));
+                            if safe {
+                                sc.vloc[dst.index()] = VLoc::GuestGpr(g);
+                                gpr_live_until[g as usize] =
+                                    gpr_live_until[g as usize].max(lu as u32);
+                                if lu > idx {
+                                    sc.gpr_intervals[g as usize].push((idx as u32, lu as u32));
+                                }
+                                continue;
                             }
-                            continue;
                         }
                     }
                 }
@@ -3684,8 +3774,8 @@ fn analyze_and_allocate_vregs(
                 let lu = sc.last_use_idx[di] as usize;
                 let short_local = lu > idx && lu < end && (lu - idx) <= 256;
 
-                // 1) Multi-use destination coalescing into a pinned guest GPR (`w0..w14`).
-                if !is_ppc32 && short_local && can_coalesce_gpr_dst(op) {
+                // 1) Multi-use destination coalescing into a pinned guest GPR (ARM32 `w0..w14`, PPC32 `w0..w15`).
+                if short_local && can_coalesce_gpr_dst(op) {
                     let mut coalesced = false;
                     let last_op = func.ops[lu];
                     let last_ok_base = !matches!(last_op, IrOp::ArmMediaParallel { .. })
@@ -3702,18 +3792,23 @@ fn analyze_and_allocate_vregs(
                             let IrOp::WriteGuestGpr { reg, src } = func.ops[w_idx] else {
                                 continue;
                             };
-                            if src != d || reg.0 >= 15 {
+                            if src != d {
                                 continue;
                             }
-                            let g = reg.0;
+                            let Some(g) = pinned_host_gpr(is_ppc32, reg.0) else {
+                                continue;
+                            };
+                            if !is_ppc32 && g >= 15 {
+                                continue;
+                            }
                             if gpr_live_until[g as usize] > idx as u32 {
                                 continue;
                             }
                             let mut ok = true;
                             for j in (idx + 1)..w_idx {
                                 let jop = func.ops[j];
-                                if op_clobbers_guest_gpr(jop, g)
-                                    || matches!(jop, IrOp::ReadGuestGpr { reg: r2, .. } if r2.0 == g)
+                                if op_clobbers_guest_gpr(jop, g, is_ppc32)
+                                    || matches!(jop, IrOp::ReadGuestGpr { reg: r2, .. } if pinned_host_gpr(is_ppc32, r2.0) == Some(g))
                                     || op_observes_guest_state_for_coalesce(jop, options.memory_mode)
                                 {
                                     ok = false;
@@ -3723,8 +3818,8 @@ fn analyze_and_allocate_vregs(
                             if ok {
                                 for j in w_idx..lu {
                                     let jop = func.ops[j];
-                                    if op_clobbers_guest_gpr(jop, g)
-                                        && !matches!(jop, IrOp::WriteGuestGpr { reg: r2, src } if r2.0 == g && src == d)
+                                    if op_clobbers_guest_gpr(jop, g, is_ppc32)
+                                        && !matches!(jop, IrOp::WriteGuestGpr { reg: r2, src } if pinned_host_gpr(is_ppc32, r2.0) == Some(g) && src == d)
                                     {
                                         ok = false;
                                         break;
@@ -3811,7 +3906,7 @@ fn analyze_and_allocate_vregs(
                     let mut ok = true;
                     for j in (idx + 1)..lu {
                         let jop = func.ops[j];
-                        if op_clobbers_guest_gpr(jop, 15)
+                        if op_clobbers_guest_gpr(jop, 15, false)
                             || matches!(jop, IrOp::ReadGuestGpr { reg: r2, .. } if r2.0 == 15)
                             || op_observes_guest_state_for_coalesce(jop, options.memory_mode)
                         {
@@ -3829,7 +3924,7 @@ fn analyze_and_allocate_vregs(
 
                 if short_local
                     && (can_coalesce_gpr_dst(op)
-                        || matches!(op, IrOp::ReadGuestGpr { reg, .. } if reg.0 < 16))
+                        || matches!(op, IrOp::ReadGuestGpr { reg, .. } if pinned_host_gpr(is_ppc32, reg.0).is_some() || reg.0 < 16))
                 {
                     sc.pending_temps.push((idx as u32, lu as u32, d));
                 } else {
@@ -3848,9 +3943,10 @@ fn analyze_and_allocate_vregs(
             let di = d.index();
             let op = func.ops[idx];
 
-            // 3.5) Best-fit borrow of a pinned guest GPR (`w0..w14`) that is dead across
-            //      `idx + 1 ..= lu`, picking the earliest-overwritten candidate with `nw >= lu`.
-            if !is_ppc32 && can_coalesce_gpr_dst(op) && sc.dead_gpr_after[idx] != 0 {
+            // 3.5) Best-fit borrow of a pinned guest GPR (ARM32 `w0..w14`, PPC32 `w0..w15`)
+            //      that is dead across `idx + 1 ..= lu`, picking the earliest-overwritten
+            //      candidate with `nw >= lu`.
+            if can_coalesce_gpr_dst(op) && sc.dead_gpr_after[idx] != 0 {
                 let last_op = func.ops[lu];
                 let last_ok_base = !matches!(last_op, IrOp::ArmMediaParallel { .. })
                     && (!op_clobbers_all_guest_gprs(last_op)
@@ -3864,8 +3960,9 @@ fn analyze_and_allocate_vregs(
                 if last_ok_base {
                     let dead = sc.dead_gpr_after[idx];
                     let next_writes = &sc.block_next_gpr_write[idx - start];
+                    let g_lim = if is_ppc32 { 16u8 } else { 15u8 };
                     let mut best: Option<(u32, u8)> = None;
-                    for g in 0u8..15 {
+                    for g in 0u8..g_lim {
                         if (dead & (1u16 << g)) == 0 {
                             continue;
                         }
@@ -3887,8 +3984,8 @@ fn analyze_and_allocate_vregs(
                 }
             }
 
-            // 4) Block-local scratch GPR allocation (`w25`, `w26`, `w27`) for ARM32 (`!is_generic`).
-            if !is_generic {
+            // 4) Block-local scratch GPR allocation (`w25`, `w26`, `w27`) for ARM32 and PPC32.
+            if !is_generic || is_ppc32 {
                 let def_clob = op_clobbers_temp_mask(op, options) | sc.span_clobber_mask[idx];
                 let mut picked = None;
                 for (ti, &t_reg) in [25u8, 26, 27].iter().enumerate() {
@@ -4421,6 +4518,8 @@ fn emit_ir_function(
                     em.push_cold_stub(ColdStub {
                         branch_patch: Some((cbnz_patch, ColdBranchKind::Cbnz32(16))),
                         tbnz_patch: None,
+                        fault_word: None,
+                        preserve_temps: false,
                         resume_word,
                         addr_reg: None,
                         need_msr_nzcv: !em.hw_nzcv_valid,
@@ -5310,7 +5409,7 @@ impl IrA64Emitter<'_> {
             ColdKind::Read { width: IrWidth::W64, .. }
             | ColdKind::ReadFp { double: true, .. } => 16 + vmla_ovh,
             _ => 8 + vmla_ovh,
-        };
+        } + if stub.preserve_temps { 6 } else { 0 };
         self.cold_words_est += est;
         self.sc.cold_stubs.push(stub);
     }
@@ -5352,8 +5451,13 @@ impl IrA64Emitter<'_> {
                 } else {
                     self.sc.cbz_stubs[i - tbnz_len]
                 };
-                let here = self.sc.buf.pos();
-                if let Some((br_patch, br_kind)) = stub.branch_patch {
+            let here = self.sc.buf.pos();
+            if let Some(fw) = stub.fault_word {
+                self.sc
+                    .fault_entries
+                    .push(((fw * 4) as u32, (here * 4) as u32));
+            }
+            if let Some((br_patch, br_kind)) = stub.branch_patch {
                     let br_delta = here as i32 - br_patch as i32;
                     assert!(
                         (-0x3F_FFF..=0x3F_FFF).contains(&br_delta),
@@ -5379,6 +5483,16 @@ impl IrA64Emitter<'_> {
                 }
                 if let Some(ar) = stub.addr_reg {
                     self.sc.buf.emit(a64::mov32(16, ar));
+                }
+
+                if stub.preserve_temps {
+                    self.emit_fault_cold_stub(stub.kind);
+                    self.emit_save_vmla_pair(stub.resume_vmla);
+                    let j_back = self.sc.buf.pos();
+                    self.sc
+                        .buf
+                        .emit(a64::b_rel(stub.resume_word as i32 - j_back as i32));
+                    continue;
                 }
 
                 match stub.kind {
@@ -5528,6 +5642,263 @@ impl IrA64Emitter<'_> {
 
     fn emit_mask_addr(&mut self, dst: u8, src: u8, mask: u32) {
         self.emit_and32_mask(dst, src, mask, 17);
+    }
+
+    fn emit_fault_cold_stub(&mut self, kind: ColdKind) {
+        // Entry: w16 = exact original 32-bit guest addr; hw NZCV synced;
+        // SP at exact function frame offset; x25, x26, x27 still live!
+        let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+        match kind {
+            ColdKind::Read { dst, width, signed, big_endian } => {
+                let need_swap = if is_ppc32 { !big_endian } else { big_endian };
+                self.sc.buf.emit(a64::stp64_pre(25, 26, SP, -32));
+                self.sc.buf.emit(a64::str64_uoff(27, SP, 16));
+                match width {
+                    IrWidth::W8 => {
+                        self.stub_call_raw(StubId::SlowRead8);
+                        if signed {
+                            self.sc.buf.emit(a64::sxtb32(16, 26));
+                        } else {
+                            self.sc.buf.emit(a64::mov32(16, 26));
+                        }
+                    }
+                    IrWidth::W16 => {
+                        self.stub_call_raw(StubId::SlowRead16);
+                        if need_swap {
+                            self.sc.buf.emit(a64::rev16_32(16, 26));
+                            self.sc.buf.emit(a64::uxth32(16, 16));
+                        } else {
+                            self.sc.buf.emit(a64::mov32(16, 26));
+                        }
+                        if signed {
+                            self.sc.buf.emit(a64::sxth32(16, 16));
+                        }
+                    }
+                    IrWidth::W32 => {
+                        self.stub_call_raw(StubId::SlowRead32);
+                        if need_swap {
+                            self.sc.buf.emit(a64::rev32(16, 26));
+                        } else {
+                            self.sc.buf.emit(a64::mov32(16, 26));
+                        }
+                    }
+                    IrWidth::W64 => {
+                        self.sc.buf.emit(a64::mov32(27, 16));
+                        self.stub_call_raw(StubId::SlowRead32);
+                        self.sc.buf.emit(a64::mov32(25, 26));
+                        self.sc.buf.emit(a64::add32_imm(16, 27, 4, false));
+                        self.stub_call_raw(StubId::SlowRead32);
+                        if is_ppc32 {
+                            self.sc.buf.emit(a64::mov32(16, 26));
+                            self.sc.buf.emit(a64::bfi64(16, 25, 32, 32));
+                        } else {
+                            self.sc.buf.emit(a64::mov32(16, 25));
+                            self.sc.buf.emit(a64::bfi64(16, 26, 32, 32));
+                        }
+                        if need_swap {
+                            self.sc.buf.emit(rev64(16, 16));
+                        }
+                    }
+                }
+                // Restore x25..x27 and original frame SP before committing `dst` (which may be a Spill or TempGpr).
+                self.sc.buf.emit(a64::ldr64_uoff(27, SP, 16));
+                self.sc.buf.emit(a64::ldp64_post(25, 26, SP, 32));
+                if width == IrWidth::W64 {
+                    self.commit_vloc64(16, dst);
+                } else {
+                    self.commit_vloc32(16, dst);
+                }
+            }
+            ColdKind::ReadFp { dst, double, big_endian } => {
+                let need_swap = if is_ppc32 { !big_endian } else { big_endian };
+                self.sc.buf.emit(a64::stp64_pre(25, 26, SP, -32));
+                self.sc.buf.emit(a64::str64_uoff(27, SP, 16));
+                if !double {
+                    self.stub_call_raw(StubId::SlowRead32);
+                    if need_swap {
+                        self.sc.buf.emit(a64::rev32(16, 26));
+                    } else {
+                        self.sc.buf.emit(a64::mov32(16, 26));
+                    }
+                } else {
+                    self.sc.buf.emit(a64::mov32(27, 16));
+                    self.stub_call_raw(StubId::SlowRead32);
+                    self.sc.buf.emit(a64::mov32(25, 26));
+                    self.sc.buf.emit(a64::add32_imm(16, 27, 4, false));
+                    self.stub_call_raw(StubId::SlowRead32);
+                    if need_swap {
+                        self.sc.buf.emit(a64::rev32(25, 25));
+                        self.sc.buf.emit(a64::rev32(26, 26));
+                    }
+                    if is_ppc32 != need_swap {
+                        self.sc.buf.emit(a64::mov32(16, 26));
+                        self.sc.buf.emit(a64::bfi64(16, 25, 32, 32));
+                    } else {
+                        self.sc.buf.emit(a64::mov32(16, 25));
+                        self.sc.buf.emit(a64::bfi64(16, 26, 32, 32));
+                    }
+                }
+                self.sc.buf.emit(a64::ldr64_uoff(27, SP, 16));
+                self.sc.buf.emit(a64::ldp64_post(25, 26, SP, 32));
+                if !double {
+                    match dst {
+                        VLoc::GuestFpS(s) => {
+                            self.sc.buf.emit(a64::fmov_s_from_w(s, 16));
+                        }
+                        VLoc::Spill(slot) => self.emit_str_spill32(16, slot),
+                        _ => self.commit_vloc32(16, dst),
+                    }
+                } else {
+                    match dst {
+                        VLoc::GuestFpD(d) => {
+                            self.sc.buf.emit(a64::fmov_s_from_w((d * 2) & 31, 16));
+                            self.sc.buf.emit(a64::lsr64_imm(16, 16, 32));
+                            self.sc.buf.emit(a64::fmov_s_from_w((d * 2 + 1) & 31, 16));
+                        }
+                        VLoc::Spill(slot) => self.emit_str_spill64(16, slot),
+                        _ => {}
+                    }
+                }
+            }
+            ColdKind::Write { src, width, big_endian } => {
+                let need_swap = if is_ppc32 { !big_endian } else { big_endian };
+                // Read `src` BEFORE touching SP or x25..x27 so Spill and TempGpr read cleanly.
+                if width == IrWidth::W64 {
+                    match src {
+                        VLoc::Spill(slot) => self.emit_ldr_spill64(17, slot),
+                        VLoc::Const { val, .. } => self.sc.buf.mov_imm64(17, val),
+                        VLoc::GuestGpr(g) | VLoc::TempGpr(g) => {
+                            self.sc.buf.emit(a64::mov64(17, g));
+                        }
+                        _ => self.sc.buf.mov_imm64(17, 0),
+                    }
+                } else {
+                    match src {
+                        VLoc::GuestGpr(g) | VLoc::TempGpr(g) => {
+                            self.sc.buf.emit(a64::mov32(17, g));
+                        }
+                        VLoc::Const { val, .. } => self.sc.buf.mov_imm32(17, val as u32),
+                        VLoc::Spill(slot) => self.emit_ldr_spill32(17, slot),
+                        VLoc::GuestFpS(s) => {
+                            self.sc.buf.emit(a64::fmov_w_from_s(17, s));
+                        }
+                        _ => self.sc.buf.mov_imm32(17, 0),
+                    }
+                }
+                self.sc.buf.emit(a64::stp64_pre(25, 26, SP, -32));
+                self.sc.buf.emit(a64::str64_uoff(27, SP, 16));
+                match width {
+                    IrWidth::W8 => {
+                        self.sc.buf.emit(a64::mov32(26, 17));
+                        self.stub_call_raw(StubId::SlowWrite8);
+                    }
+                    IrWidth::W16 => {
+                        if need_swap {
+                            self.sc.buf.emit(a64::rev16_32(26, 17));
+                        } else {
+                            self.sc.buf.emit(a64::mov32(26, 17));
+                        }
+                        self.stub_call_raw(StubId::SlowWrite16);
+                    }
+                    IrWidth::W32 => {
+                        if need_swap {
+                            self.sc.buf.emit(a64::rev32(26, 17));
+                        } else {
+                            self.sc.buf.emit(a64::mov32(26, 17));
+                        }
+                        self.stub_call_raw(StubId::SlowWrite32);
+                    }
+                    IrWidth::W64 => {
+                        self.sc.buf.emit(a64::mov32(27, 16));
+                        if need_swap {
+                            self.sc.buf.emit(rev64(25, 17));
+                        } else {
+                            self.sc.buf.emit(a64::mov64(25, 17));
+                        }
+                        if is_ppc32 {
+                            self.sc.buf.emit(a64::lsr64_imm(26, 25, 32));
+                        } else {
+                            self.sc.buf.emit(a64::mov32(26, 25));
+                        }
+                        self.stub_call_raw(StubId::SlowWrite32);
+                        self.sc.buf.emit(a64::add32_imm(16, 27, 4, false));
+                        if is_ppc32 {
+                            self.sc.buf.emit(a64::mov32(26, 25));
+                        } else {
+                            self.sc.buf.emit(a64::lsr64_imm(26, 25, 32));
+                        }
+                        self.stub_call_raw(StubId::SlowWrite32);
+                    }
+                }
+                self.sc.buf.emit(a64::ldr64_uoff(27, SP, 16));
+                self.sc.buf.emit(a64::ldp64_post(25, 26, SP, 32));
+            }
+            ColdKind::WriteFp { src, double, big_endian } => {
+                let need_swap = if is_ppc32 { !big_endian } else { big_endian };
+                let deferred_fp_d = if double {
+                    match src {
+                        VLoc::GuestFpD(d) => Some(d),
+                        VLoc::Spill(slot) => {
+                            self.emit_ldr_spill64(17, slot);
+                            None
+                        }
+                        VLoc::Const { val, .. } => {
+                            self.sc.buf.mov_imm64(17, val);
+                            None
+                        }
+                        _ => {
+                            self.sc.buf.mov_imm64(17, 0);
+                            None
+                        }
+                    }
+                } else {
+                    match src {
+                        VLoc::GuestFpS(s) => {
+                            self.sc.buf.emit(a64::fmov_w_from_s(17, s));
+                        }
+                        VLoc::Spill(slot) => self.emit_ldr_spill32(17, slot),
+                        VLoc::Const { val, .. } => self.sc.buf.mov_imm32(17, val as u32),
+                        _ => self.sc.buf.mov_imm32(17, 0),
+                    }
+                    None
+                };
+                self.sc.buf.emit(a64::stp64_pre(25, 26, SP, -32));
+                self.sc.buf.emit(a64::str64_uoff(27, SP, 16));
+                if !double {
+                    if need_swap {
+                        self.sc.buf.emit(a64::rev32(26, 17));
+                    } else {
+                        self.sc.buf.emit(a64::mov32(26, 17));
+                    }
+                    self.stub_call_raw(StubId::SlowWrite32);
+                } else {
+                    self.sc.buf.emit(a64::mov32(27, 16));
+                    if let Some(d) = deferred_fp_d {
+                        self.sc.buf.emit(a64::fmov_w_from_s(26, (d * 2) & 31));
+                        self.sc.buf.emit(a64::fmov_w_from_s(25, (d * 2 + 1) & 31));
+                    } else {
+                        self.sc.buf.emit(a64::mov32(26, 17));
+                        self.sc.buf.emit(a64::lsr64_imm(25, 17, 32));
+                    }
+                    if need_swap {
+                        self.sc.buf.emit(a64::rev32(26, 26));
+                        self.sc.buf.emit(a64::rev32(25, 25));
+                    }
+                    if is_ppc32 != need_swap {
+                        self.sc.buf.emit(a64::mov32(17, 26));
+                        self.sc.buf.emit(a64::mov32(26, 25));
+                        self.sc.buf.emit(a64::mov32(25, 17));
+                    }
+                    self.stub_call_raw(StubId::SlowWrite32);
+                    self.sc.buf.emit(a64::add32_imm(16, 27, 4, false));
+                    self.sc.buf.emit(a64::mov32(26, 25));
+                    self.stub_call_raw(StubId::SlowWrite32);
+                }
+                self.sc.buf.emit(a64::ldr64_uoff(27, SP, 16));
+                self.sc.buf.emit(a64::ldp64_post(25, 26, SP, 32));
+            }
+            _ => unreachable!("preserve_temps is only set for FaultFastmem scalar/FP stubs"),
+        }
     }
 
     fn emit_cold_read(&mut self, dst: VLoc, width: IrWidth, signed: bool, big_endian: bool) {
@@ -5893,16 +6264,32 @@ impl IrA64Emitter<'_> {
                     }
                 }
                 IrOp::ReadGuestGpr { dst, reg } => {
-                    self.commit_gpr32(reg.0, dst);
+                    let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+                    if let Some(h) = pinned_host_gpr(is_ppc32, reg.0) {
+                        self.commit_gpr32(h, dst);
+                    } else {
+                        self.sc
+                            .buf
+                            .emit(a64::ldr32_uoff(16, 19, self.abi.ctx_r0 + (reg.0 as u16) * 4));
+                        self.commit_gpr32(16, dst);
+                    }
                 }
                 IrOp::WriteGuestGpr { reg, src } => {
-                    if let VLoc::Const { val, .. } = self.vloc(src) {
-                        self.sc.buf.mov_imm32(reg.0, val as u32);
+                    let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+                    if let Some(h) = pinned_host_gpr(is_ppc32, reg.0) {
+                        if let VLoc::Const { val, .. } = self.vloc(src) {
+                            self.sc.buf.mov_imm32(h, val as u32);
+                        } else {
+                            let r = self.read_gpr32(src, 16);
+                            if r != h {
+                                self.sc.buf.emit(a64::mov32(h, r));
+                            }
+                        }
                     } else {
                         let r = self.read_gpr32(src, 16);
-                        if r != reg.0 {
-                            self.sc.buf.emit(a64::mov32(reg.0, r));
-                        }
+                        self.sc
+                            .buf
+                            .emit(a64::str32_uoff(r, 19, self.abi.ctx_r0 + (reg.0 as u16) * 4));
                     }
                 }
                 IrOp::Copy { dst, src, width } => {
@@ -6173,6 +6560,8 @@ impl IrA64Emitter<'_> {
         self.push_cold_stub(ColdStub {
             branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch: Some((tbnz_patch, 17, 12)),
+            fault_word: None,
+            preserve_temps: false,
             resume_word,
             addr_reg: None,
             need_msr_nzcv: !self.hw_nzcv_valid,
@@ -6222,7 +6611,7 @@ impl IrA64Emitter<'_> {
                                 IrOp::Nop | IrOp::Const { .. } => next_i += 1,
                                 IrOp::WriteGuestGpr { reg, src }
                                     if src == d0
-                                        && matches!(self.vloc(d0), VLoc::GuestGpr(g) if g == reg.0) =>
+                                        && matches!(self.vloc(d0), VLoc::GuestGpr(g) if pinned_host_gpr(self.abi.guest_arch == GuestArch::Ppc32, reg.0) == Some(g)) =>
                                 {
                                     next_i += 1;
                                 }
@@ -6303,7 +6692,17 @@ impl IrA64Emitter<'_> {
                             if disp0.checked_add(4) == Some(disp1) {
                                 for k in (idx + 1)..next_i {
                                     if let IrOp::ReadGuestGpr { dst, reg } = self.func.ops[k] {
-                                        self.commit_gpr32(reg.0, dst);
+                                        let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+                                        if let Some(h) = pinned_host_gpr(is_ppc32, reg.0) {
+                                            self.commit_gpr32(h, dst);
+                                        } else {
+                                            self.sc.buf.emit(a64::ldr32_uoff(
+                                                16,
+                                                19,
+                                                self.abi.ctx_r0 + (reg.0 as u16) * 4,
+                                            ));
+                                            self.commit_gpr32(16, dst);
+                                        }
                                     }
                                 }
                                 let r0 = self.read_gpr32(s0, 16);
@@ -6463,16 +6862,32 @@ impl IrA64Emitter<'_> {
                     self.emit_page_group_store_fp(src, rel, double, big_endian);
                 }
                 IrOp::ReadGuestGpr { dst, reg } => {
-                    self.commit_gpr32(reg.0, dst);
+                    let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+                    if let Some(h) = pinned_host_gpr(is_ppc32, reg.0) {
+                        self.commit_gpr32(h, dst);
+                    } else {
+                        self.sc
+                            .buf
+                            .emit(a64::ldr32_uoff(16, 19, self.abi.ctx_r0 + (reg.0 as u16) * 4));
+                        self.commit_gpr32(16, dst);
+                    }
                 }
                 IrOp::WriteGuestGpr { reg, src } => {
-                    if let VLoc::Const { val, .. } = self.vloc(src) {
-                        self.sc.buf.mov_imm32(reg.0, val as u32);
+                    let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+                    if let Some(h) = pinned_host_gpr(is_ppc32, reg.0) {
+                        if let VLoc::Const { val, .. } = self.vloc(src) {
+                            self.sc.buf.mov_imm32(h, val as u32);
+                        } else {
+                            let r = self.read_gpr32(src, 16);
+                            if r != h {
+                                self.sc.buf.emit(a64::mov32(h, r));
+                            }
+                        }
                     } else {
                         let r = self.read_gpr32(src, 16);
-                        if r != reg.0 {
-                            self.sc.buf.emit(a64::mov32(reg.0, r));
-                        }
+                        self.sc
+                            .buf
+                            .emit(a64::str32_uoff(r, 19, self.abi.ctx_r0 + (reg.0 as u16) * 4));
                     }
                 }
                 IrOp::Copy { dst, src, width } => {
@@ -6715,7 +7130,13 @@ impl IrA64Emitter<'_> {
             16
         };
 
-        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+        let fm_mask = match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => Some(mask),
+            MemoryMode::FaultFastmem => Some(None),
+            MemoryMode::PageTable => None,
+        };
+        let is_fault = self.options.memory_mode == MemoryMode::FaultFastmem;
+        if let Some(mask) = fm_mask {
             let idx_reg = match mask {
                 None => addr_r,
                 Some(m) => {
@@ -6723,6 +7144,8 @@ impl IrA64Emitter<'_> {
                     25
                 }
             };
+            let dloc = self.vloc(dst);
+            let fw = self.sc.buf.pos();
             match width {
                 IrWidth::W8 => {
                     let (d, spill) = self.dst_gpr32(dst, 16);
@@ -6771,6 +7194,27 @@ impl IrA64Emitter<'_> {
                     }
                     self.commit_gpr64(16, dst);
                 }
+            }
+            if is_fault {
+                let resume_word = self.sc.buf.pos();
+                let vmla = self.vmla_scratch.map(|(r0, r1, _)| (r0, r1));
+                self.push_cold_stub(ColdStub {
+                    branch_patch: None,
+                    tbnz_patch: None,
+                    fault_word: Some(fw),
+                    preserve_temps: true,
+                    resume_word,
+                    addr_reg: (idx_reg != 16).then_some(idx_reg),
+                    need_msr_nzcv: !self.hw_nzcv_valid,
+                    entry_vmla: vmla,
+                    resume_vmla: vmla,
+                    kind: ColdKind::Read {
+                        dst: dloc,
+                        width,
+                        signed,
+                        big_endian,
+                    },
+                });
             }
             return;
         }
@@ -6855,6 +7299,8 @@ impl IrA64Emitter<'_> {
         self.push_cold_stub(ColdStub {
             branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch,
+            fault_word: None,
+            preserve_temps: false,
             resume_word,
             addr_reg: cold_addr_reg,
             need_msr_nzcv: !self.hw_nzcv_valid,
@@ -6885,7 +7331,13 @@ impl IrA64Emitter<'_> {
             16
         };
 
-        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+        let fm_mask = match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => Some(mask),
+            MemoryMode::FaultFastmem => Some(None),
+            MemoryMode::PageTable => None,
+        };
+        let is_fault = self.options.memory_mode == MemoryMode::FaultFastmem;
+        if let Some(mask) = fm_mask {
             let idx_reg = match mask {
                 None => addr_r,
                 Some(m) => {
@@ -6893,29 +7345,50 @@ impl IrA64Emitter<'_> {
                     25
                 }
             };
-            if width == IrWidth::W64 {
+            let sloc = self.vloc(src);
+            let fw = if width == IrWidth::W64 {
                 let sr = self.read_gpr64(src, 17);
                 if big_endian {
                     self.sc.buf.emit(rev64(17, sr));
                 }
                 let vr = if big_endian { 17 } else { sr };
+                let f = self.sc.buf.pos();
                 self.sc.buf.emit(str64_reg_uxtw(vr, 20, idx_reg));
-                return;
-            }
-            let mut vr = self.read_gpr32(src, 17);
-            if big_endian && width == IrWidth::W16 {
-                self.sc.buf.emit(a64::rev16_32(17, vr));
-                vr = 17;
-            } else if big_endian && width == IrWidth::W32 {
-                self.sc.buf.emit(a64::rev32(17, vr));
-                vr = 17;
-            }
-            match width {
-                IrWidth::W8 => self.sc.buf.emit(a64::strb_reg_uxtw(vr, 20, idx_reg)),
-                IrWidth::W16 => self.sc.buf.emit(a64::strh_reg_uxtw(vr, 20, idx_reg)),
-                IrWidth::W32 => self.sc.buf.emit(a64::str32_reg_uxtw(vr, 20, idx_reg)),
-                IrWidth::W64 => unreachable!(),
+                f
+            } else {
+                let mut vr = self.read_gpr32(src, 17);
+                if big_endian && width == IrWidth::W16 {
+                    self.sc.buf.emit(a64::rev16_32(17, vr));
+                    vr = 17;
+                } else if big_endian && width == IrWidth::W32 {
+                    self.sc.buf.emit(a64::rev32(17, vr));
+                    vr = 17;
+                }
+                let f = self.sc.buf.pos();
+                match width {
+                    IrWidth::W8 => self.sc.buf.emit(a64::strb_reg_uxtw(vr, 20, idx_reg)),
+                    IrWidth::W16 => self.sc.buf.emit(a64::strh_reg_uxtw(vr, 20, idx_reg)),
+                    IrWidth::W32 => self.sc.buf.emit(a64::str32_reg_uxtw(vr, 20, idx_reg)),
+                    IrWidth::W64 => unreachable!(),
+                };
+                f
             };
+            if is_fault {
+                let resume_word = self.sc.buf.pos();
+                let vmla = self.vmla_scratch.map(|(r0, r1, _)| (r0, r1));
+                self.push_cold_stub(ColdStub {
+                    branch_patch: None,
+                    tbnz_patch: None,
+                    fault_word: Some(fw),
+                    preserve_temps: true,
+                    resume_word,
+                    addr_reg: (idx_reg != 16).then_some(idx_reg),
+                    need_msr_nzcv: !self.hw_nzcv_valid,
+                    entry_vmla: vmla,
+                    resume_vmla: vmla,
+                    kind: ColdKind::Write { src: sloc, width, big_endian },
+                });
+            }
             return;
         }
 
@@ -6973,6 +7446,8 @@ impl IrA64Emitter<'_> {
         self.push_cold_stub(ColdStub {
             branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch,
+            fault_word: None,
+            preserve_temps: false,
             resume_word,
             addr_reg: cold_addr_reg,
             need_msr_nzcv: !self.hw_nzcv_valid,
@@ -6991,7 +7466,13 @@ impl IrA64Emitter<'_> {
             16
         };
 
-        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+        let fm_mask = match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => Some(mask),
+            MemoryMode::FaultFastmem => Some(None),
+            MemoryMode::PageTable => None,
+        };
+        let is_fault = self.options.memory_mode == MemoryMode::FaultFastmem;
+        if let Some(mask) = fm_mask {
             let idx_reg = match mask {
                 None => addr_r,
                 Some(m) => {
@@ -6999,26 +7480,37 @@ impl IrA64Emitter<'_> {
                     25
                 }
             };
-            if !double {
-                match self.vloc(dst) {
+            let dloc = self.vloc(dst);
+            let fw = if !double {
+                match dloc {
                     VLoc::GuestFpS(sd) if !big_endian => {
                         self.restore_vmla_if_uses_s(sd);
+                        let f = self.sc.buf.pos();
                         self.sc.buf.emit(a64::ldr_s_reg_uxtw(sd, 20, idx_reg));
+                        f
                     }
-                    dloc => {
+                    _ => {
+                        if let VLoc::GuestFpS(sd) = dloc {
+                            self.restore_vmla_if_uses_s(sd);
+                        }
+                        let f = self.sc.buf.pos();
                         self.sc.buf.emit(a64::ldr32_reg_uxtw(16, 20, idx_reg));
                         if big_endian {
                             self.sc.buf.emit(a64::rev32(16, 16));
                         }
                         self.commit_vloc32(16, dloc);
+                        f
                     }
                 }
             } else {
                 self.restore_vmla_scratch();
-                if big_endian {
+                if big_endian || is_fault {
+                    let f = self.sc.buf.pos();
                     self.sc.buf.emit(ldr64_reg_uxtw(16, 20, idx_reg));
-                    self.sc.buf.emit(rev64(16, 16));
-                    match self.vloc(dst) {
+                    if big_endian {
+                        self.sc.buf.emit(rev64(16, 16));
+                    }
+                    match dloc {
                         VLoc::GuestFpD(d) => {
                             self.sc.buf.emit(a64::fmov_s_from_w((d * 2) & 31, 16));
                             self.sc.buf.emit(a64::lsr64_imm(16, 16, 32));
@@ -7027,12 +7519,31 @@ impl IrA64Emitter<'_> {
                         VLoc::Spill(slot) => self.emit_str_spill64(16, slot),
                         _ => {}
                     }
+                    f
                 } else {
                     self.emit_save_s30_s31();
+                    let f = self.sc.buf.pos();
                     self.sc.buf.emit(ldr_d_reg_uxtw(30, 20, idx_reg));
                     self.store_fp_d_from(dst, 30);
                     self.emit_restore_s30_s31();
+                    f
                 }
+            };
+            if is_fault {
+                let resume_word = self.sc.buf.pos();
+                let vmla = self.vmla_scratch.map(|(r0, r1, _)| (r0, r1));
+                self.push_cold_stub(ColdStub {
+                    branch_patch: None,
+                    tbnz_patch: None,
+                    fault_word: Some(fw),
+                    preserve_temps: true,
+                    resume_word,
+                    addr_reg: (idx_reg != 16).then_some(idx_reg),
+                    need_msr_nzcv: !self.hw_nzcv_valid,
+                    entry_vmla: vmla,
+                    resume_vmla: vmla,
+                    kind: ColdKind::ReadFp { dst: dloc, double, big_endian },
+                });
             }
             return;
         }
@@ -7097,6 +7608,8 @@ impl IrA64Emitter<'_> {
         self.push_cold_stub(ColdStub {
             branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch: Some((tbnz_patch, 26, 12)),
+            fault_word: None,
+            preserve_temps: false,
             resume_word,
             addr_reg: cold_addr_reg,
             need_msr_nzcv: !self.hw_nzcv_valid,
@@ -7115,7 +7628,13 @@ impl IrA64Emitter<'_> {
             16
         };
 
-        if let MemoryMode::Fastmem { mask } = self.options.memory_mode {
+        let fm_mask = match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => Some(mask),
+            MemoryMode::FaultFastmem => Some(None),
+            MemoryMode::PageTable => None,
+        };
+        let is_fault = self.options.memory_mode == MemoryMode::FaultFastmem;
+        if let Some(mask) = fm_mask {
             let idx_reg = match mask {
                 None => addr_r,
                 Some(m) => {
@@ -7123,11 +7642,15 @@ impl IrA64Emitter<'_> {
                     25
                 }
             };
-            if !double {
-                match self.vloc(src) {
+            let sloc = self.vloc(src);
+            let mut fault_idx_reg = idx_reg;
+            let fw = if !double {
+                match sloc {
                     VLoc::GuestFpS(sn) if !big_endian => {
                         self.restore_vmla_if_uses_s(sn);
+                        let f = self.sc.buf.pos();
                         self.sc.buf.emit(a64::str_s_reg_uxtw(sn, 20, idx_reg));
+                        f
                     }
                     _ => {
                         let vr = self.read_gpr32(src, 17);
@@ -7135,13 +7658,22 @@ impl IrA64Emitter<'_> {
                             self.sc.buf.emit(a64::rev32(17, vr));
                         }
                         let r = if big_endian { 17 } else { vr };
+                        let f = self.sc.buf.pos();
                         self.sc.buf.emit(a64::str32_reg_uxtw(r, 20, idx_reg));
+                        f
                     }
                 }
             } else {
                 self.restore_vmla_scratch();
-                if big_endian {
-                    match self.vloc(src) {
+                if big_endian || is_fault {
+                    let store_idx = if idx_reg == 26 {
+                        self.sc.buf.emit(a64::mov32(16, 26));
+                        16
+                    } else {
+                        idx_reg
+                    };
+                    fault_idx_reg = store_idx;
+                    match sloc {
                         VLoc::GuestFpD(d) => {
                             self.sc.buf.emit(a64::fmov_w_from_s(17, (d * 2) & 31));
                             self.sc.buf.emit(a64::fmov_w_from_s(26, (d * 2 + 1) & 31));
@@ -7151,17 +7683,39 @@ impl IrA64Emitter<'_> {
                         VLoc::Const { val, .. } => self.sc.buf.mov_imm64(17, val),
                         _ => self.sc.buf.mov_imm64(17, 0),
                     }
-                    self.sc.buf.emit(rev64(17, 17));
-                    self.sc.buf.emit(str64_reg_uxtw(17, 20, idx_reg));
+                    if big_endian {
+                        self.sc.buf.emit(rev64(17, 17));
+                    }
+                    let f = self.sc.buf.pos();
+                    self.sc.buf.emit(str64_reg_uxtw(17, 20, store_idx));
+                    f
                 } else {
                     if idx_reg != 25 {
                         self.sc.buf.emit(a64::mov32(25, idx_reg));
                     }
                     self.emit_save_s30_s31();
                     self.load_fp_d_into(30, src);
+                    let f = self.sc.buf.pos();
                     self.sc.buf.emit(str_d_reg_uxtw(30, 20, 25));
                     self.emit_restore_s30_s31();
+                    f
                 }
+            };
+            if is_fault {
+                let resume_word = self.sc.buf.pos();
+                let vmla = self.vmla_scratch.map(|(r0, r1, _)| (r0, r1));
+                self.push_cold_stub(ColdStub {
+                    branch_patch: None,
+                    tbnz_patch: None,
+                    fault_word: Some(fw),
+                    preserve_temps: true,
+                    resume_word,
+                    addr_reg: (fault_idx_reg != 16).then_some(fault_idx_reg),
+                    need_msr_nzcv: !self.hw_nzcv_valid,
+                    entry_vmla: vmla,
+                    resume_vmla: vmla,
+                    kind: ColdKind::WriteFp { src: sloc, double, big_endian },
+                });
             }
             return;
         }
@@ -7228,6 +7782,8 @@ impl IrA64Emitter<'_> {
         self.push_cold_stub(ColdStub {
             branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
             tbnz_patch: Some((tbnz_patch, 17, 12)),
+            fault_word: None,
+            preserve_temps: false,
             resume_word,
             addr_reg: cold_addr_reg,
             need_msr_nzcv: !self.hw_nzcv_valid,
@@ -7355,6 +7911,8 @@ impl IrA64Emitter<'_> {
         self.push_cold_stub(ColdStub {
             branch_patch: Some((cbnz_patch, ColdBranchKind::Cbnz32(16))),
             tbnz_patch: None,
+            fault_word: None,
+            preserve_temps: false,
             resume_word,
             addr_reg: None,
             need_msr_nzcv: !self.hw_nzcv_valid,
@@ -7392,6 +7950,14 @@ impl IrA64Emitter<'_> {
             // --- Guest state ---
             IrOp::ReadGuestGpr { dst, reg } => {
                 if !self.abi.sync_arm32_pins {
+                    let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+                    if let Some(h) = pinned_host_gpr(is_ppc32, reg.0) {
+                        if matches!(self.vloc(dst), VLoc::GuestGpr(g) if g == h) {
+                            return true;
+                        }
+                        self.commit_gpr32(h, dst);
+                        return true;
+                    }
                     debug_assert!(
                         reg.0 < self.abi.num_inline_gprs,
                         "PPC32 backend received GuestReg({}) >= {}",
@@ -7415,6 +7981,21 @@ impl IrA64Emitter<'_> {
             }
             IrOp::WriteGuestGpr { reg, src } => {
                 if !self.abi.sync_arm32_pins {
+                    let is_ppc32 = self.abi.guest_arch == GuestArch::Ppc32;
+                    if let Some(h) = pinned_host_gpr(is_ppc32, reg.0) {
+                        if matches!(self.vloc(src), VLoc::GuestGpr(g) if g == h) {
+                            return true;
+                        }
+                        if let VLoc::Const { val, .. } = self.vloc(src) {
+                            self.sc.buf.mov_imm32(h, val as u32);
+                        } else {
+                            let r = self.read_gpr32(src, 16);
+                            if r != h {
+                                self.sc.buf.emit(a64::mov32(h, r));
+                            }
+                        }
+                        return true;
+                    }
                     debug_assert!(
                         reg.0 < self.abi.num_inline_gprs,
                         "PPC32 backend received GuestReg({}) >= {}",
@@ -8876,6 +9457,8 @@ impl IrA64Emitter<'_> {
                 self.push_cold_stub(ColdStub {
                     branch_patch: None,
                     tbnz_patch: Some((tbnz_patch, 22, 63)),
+                    fault_word: None,
+                    preserve_temps: false,
                     resume_word,
                     addr_reg: None,
                     need_msr_nzcv: !self.hw_nzcv_valid,
@@ -10963,6 +11546,29 @@ impl IrA64Emitter<'_> {
             MemoryMode::Fastmem { mask: None } => {
                 self.sc.buf.emit(a64::ldr32_reg_uxtw(25, 20, addr_r));
             }
+            MemoryMode::FaultFastmem => {
+                let fw = self.sc.buf.pos();
+                self.sc.buf.emit(a64::ldr32_reg_uxtw(25, 20, addr_r));
+                let resume_word = self.sc.buf.pos();
+                let vmla = self.vmla_scratch.map(|(r0, r1, _)| (r0, r1));
+                self.push_cold_stub(ColdStub {
+                    branch_patch: None,
+                    tbnz_patch: None,
+                    fault_word: Some(fw),
+                    preserve_temps: true,
+                    resume_word,
+                    addr_reg: (addr_r != 16).then_some(addr_r),
+                    need_msr_nzcv: !self.hw_nzcv_valid,
+                    entry_vmla: vmla,
+                    resume_vmla: vmla,
+                    kind: ColdKind::Read {
+                        dst: VLoc::TempGpr(25),
+                        width: IrWidth::W32,
+                        signed: false,
+                        big_endian: false,
+                    },
+                });
+            }
             MemoryMode::Fastmem { mask: Some(m) } => {
                 self.emit_mask_addr(25, addr_r, m);
                 self.sc.buf.emit(a64::ldr32_reg_uxtw(25, 20, 25));
@@ -10990,6 +11596,8 @@ impl IrA64Emitter<'_> {
                 self.push_cold_stub(ColdStub {
                     branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(17))),
                     tbnz_patch: Some((tbnz_patch, 26, 12)),
+                    fault_word: None,
+                    preserve_temps: false,
                     resume_word,
                     addr_reg: cold_addr_reg,
                     need_msr_nzcv: !self.hw_nzcv_valid,

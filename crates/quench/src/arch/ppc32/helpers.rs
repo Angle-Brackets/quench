@@ -6,7 +6,9 @@ use crate::arch::ppc32::abi::{
     Ppc32Context, Ppc32ExecContext,
 };
 use crate::arch::ppc32::fp::{round_f64_to_f32_rn, soft_fma_f32_single, soft_fma_f64};
-use crate::runtime::cache::{CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED};
+use crate::runtime::cache::{
+    CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_FAULT, CACHE_FLAG_FASTMEM_MASKED,
+};
 
 macro_rules! aot_helper_fn {
     ($(#[$meta:meta])* $vis:vis unsafe fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
@@ -272,6 +274,7 @@ fn frsqrte_estimate(x: f64) -> f64 {
 #[derive(Clone, Copy)]
 struct MemAccess {
     fastmem: bool,
+    fault_fastmem: bool,
     mask: Option<u32>,
 }
 
@@ -282,17 +285,23 @@ impl MemAccess {
         if loaded_ptr.is_null() {
             return Self {
                 fastmem: false,
+                fault_fastmem: false,
                 mask: None,
             };
         }
         let flags = unsafe { (*loaded_ptr).flags() };
-        let fastmem = (flags & CACHE_FLAG_FASTMEM) != 0;
+        let fault_fastmem = (flags & CACHE_FLAG_FASTMEM_FAULT) != 0;
+        let fastmem = (flags & CACHE_FLAG_FASTMEM) != 0 && !fault_fastmem;
         let mask = if fastmem && (flags & CACHE_FLAG_FASTMEM_MASKED) != 0 {
             unsafe { (*loaded_ptr).fastmem_mask() }
         } else {
             None
         };
-        Self { fastmem, mask }
+        Self {
+            fastmem,
+            fault_fastmem,
+            mask,
+        }
     }
 
     #[inline(always)]
@@ -305,6 +314,9 @@ impl MemAccess {
 
     #[inline]
     unsafe fn read8(self, ctx: &mut Ppc32Context, addr: u32) -> u8 {
+        if self.fault_fastmem {
+            return unsafe { ((*ctx.host).read8)(ctx, addr) };
+        }
         if self.fastmem {
             let base = ctx.read_pages as *const u8;
             if !base.is_null() {
@@ -316,6 +328,9 @@ impl MemAccess {
 
     #[inline]
     unsafe fn read16_be(self, ctx: &mut Ppc32Context, addr: u32) -> u16 {
+        if self.fault_fastmem {
+            return unsafe { ((*ctx.host).read16)(ctx, addr) };
+        }
         if self.fastmem {
             let base = ctx.read_pages as *const u8;
             if !base.is_null() {
@@ -329,6 +344,9 @@ impl MemAccess {
 
     #[inline]
     unsafe fn read32_be(self, ctx: &mut Ppc32Context, addr: u32) -> u32 {
+        if self.fault_fastmem {
+            return unsafe { ((*ctx.host).read32)(ctx, addr) };
+        }
         if self.fastmem {
             let base = ctx.read_pages as *const u8;
             if !base.is_null() {
@@ -342,6 +360,10 @@ impl MemAccess {
 
     #[inline]
     unsafe fn write8(self, ctx: &mut Ppc32Context, addr: u32, val: u8) {
+        if self.fault_fastmem {
+            unsafe { ((*ctx.host).write8)(ctx, addr, val) };
+            return;
+        }
         if self.fastmem {
             let base = ctx.write_pages as *mut u8;
             if !base.is_null() {
@@ -354,6 +376,10 @@ impl MemAccess {
 
     #[inline]
     unsafe fn write16_be(self, ctx: &mut Ppc32Context, addr: u32, val: u16) {
+        if self.fault_fastmem {
+            unsafe { ((*ctx.host).write16)(ctx, addr, val) };
+            return;
+        }
         if self.fastmem {
             let base = ctx.write_pages as *mut u8;
             if !base.is_null() {
@@ -368,6 +394,10 @@ impl MemAccess {
 
     #[inline]
     unsafe fn write32_be(self, ctx: &mut Ppc32Context, addr: u32, val: u32) {
+        if self.fault_fastmem {
+            unsafe { ((*ctx.host).write32)(ctx, addr, val) };
+            return;
+        }
         if self.fastmem {
             let base = ctx.write_pages as *mut u8;
             if !base.is_null() {
@@ -573,7 +603,7 @@ aot_helper_fn!(
             let mem = unsafe { MemAccess::from_ec(ec) };
             let ctx = unsafe { &mut (*ec).ctx };
             let ea = arg0 & !31;
-            if !mem.fastmem && !ctx.write_pages.is_null() {
+            if !mem.fastmem && !mem.fault_fastmem && !ctx.write_pages.is_null() {
                 let page = unsafe { *ctx.write_pages.add((ea >> 12) as usize) };
                 let off = (ea & 0xFFF) as usize;
                 if !page.is_null() && off <= 0xFE0 {

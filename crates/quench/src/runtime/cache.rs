@@ -29,8 +29,11 @@ pub const CACHE_FLAG_NO_STALE: u16 = 1 << 4;
 pub const CACHE_FLAG_X64_FMA3: u16 = 1 << 5;
 /// Cache flag indicating PPC32 code checks `MSR.FP` before executing FP instructions.
 pub const CACHE_FLAG_PPC_MSR_FP: u16 = 1 << 6;
+/// Cache flag indicating unmasked fastmem code uses OS fault-handled slow-path stubs
+/// (requires [`CACHE_FLAG_FASTMEM`] and forbids [`CACHE_FLAG_FASTMEM_MASKED`]).
+pub const CACHE_FLAG_FASTMEM_FAULT: u16 = 1 << 7;
 /// Bitmask of all recognized `QUENCH01` cache header flags.
-pub const CACHE_FLAG_KNOWN_MASK: u16 = 0x007F;
+pub const CACHE_FLAG_KNOWN_MASK: u16 = 0x00FF;
 
 fn check_host_cpu_features(flags: u16) -> Result<(), String> {
     if (flags & CACHE_FLAG_X64_FMA3) != 0 {
@@ -50,6 +53,18 @@ fn validate_cache_flags(flags: u16) -> Result<(), String> {
         return Err(format!(
             "invalid Quench cache flags 0x{flags:04X}: FASTMEM_MASKED requires FASTMEM"
         ));
+    }
+    if (flags & CACHE_FLAG_FASTMEM_FAULT) != 0 {
+        if (flags & CACHE_FLAG_FASTMEM) == 0 {
+            return Err(format!(
+                "invalid Quench cache flags 0x{flags:04X}: FASTMEM_FAULT requires FASTMEM"
+            ));
+        }
+        if (flags & CACHE_FLAG_FASTMEM_MASKED) != 0 {
+            return Err(format!(
+                "invalid Quench cache flags 0x{flags:04X}: FASTMEM_FAULT cannot be combined with FASTMEM_MASKED"
+            ));
+        }
     }
     Ok(())
 }
@@ -78,6 +93,9 @@ pub struct CompiledImage {
     pub origins: OriginData,
     /// Normalized override keys (`key(addr & !1, mode)`) indexed by override slot `0..MAX_OVERRIDES`.
     pub override_keys: Vec<u32>,
+    /// Sorted `(fault_byte_off, cold_byte_off)` table for `MemoryMode::FaultFastmem` images.
+    /// Serialized only when `CACHE_FLAG_FASTMEM_FAULT` is set.
+    pub fault_entries: Vec<(u32, u32)>,
 }
 
 /// Parsed header of a `QUENCH01` cache file.
@@ -207,6 +225,36 @@ pub(crate) fn validate_image_tables(
     Ok(())
 }
 
+pub(crate) fn validate_fault_table(
+    host_arch: HostArch,
+    code_len: usize,
+    fault_entries: &[(u32, u32)],
+) -> Result<(), String> {
+    if fault_entries.windows(2).any(|w| w[0].0 >= w[1].0) {
+        return Err("corrupt Quench image: fault table is not strictly sorted".to_owned());
+    }
+    for &(fault_off, cold_off) in fault_entries {
+        if (fault_off as usize) >= code_len || (cold_off as usize) >= code_len {
+            return Err(format!(
+                "corrupt Quench image: fault entry (0x{fault_off:X}, 0x{cold_off:X}) out of bounds ({code_len})"
+            ));
+        }
+        if fault_off == cold_off {
+            return Err(format!(
+                "corrupt Quench image: fault entry (0x{fault_off:X}, 0x{cold_off:X}) loops to itself"
+            ));
+        }
+        if host_arch == HostArch::AArch64
+            && (!fault_off.is_multiple_of(4) || !cold_off.is_multiple_of(4))
+        {
+            return Err(format!(
+                "corrupt Quench image: AArch64 fault entry (0x{fault_off:X}, 0x{cold_off:X}) is not 4-byte aligned"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl CompiledImage {
     #[inline]
     pub fn code_bytes(&self) -> &[u8] {
@@ -252,6 +300,12 @@ impl CompiledImage {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "run count exceeds u32")
         })?;
         let override_count = self.override_keys.len() as u32;
+        validate_cache_flags(self.flags)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        if (self.flags & CACHE_FLAG_FASTMEM_FAULT) != 0 {
+            validate_fault_table(self.host_arch, self.code.len(), &self.fault_entries)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        }
 
         w.write_all(CACHE_MAGIC)?;
         w.write_all(&FORMAT_VERSION.to_le_bytes())?;
@@ -290,6 +344,16 @@ impl CompiledImage {
         for r in &self.origins.runs {
             w.write_all(&r.first.to_le_bytes())?;
             w.write_all(&r.end.to_le_bytes())?;
+        }
+        if (self.flags & CACHE_FLAG_FASTMEM_FAULT) != 0 {
+            let fault_count = u32::try_from(self.fault_entries.len()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "fault count exceeds u32")
+            })?;
+            w.write_all(&fault_count.to_le_bytes())?;
+            for &(fault_off, cold_off) in &self.fault_entries {
+                w.write_all(&fault_off.to_le_bytes())?;
+                w.write_all(&cold_off.to_le_bytes())?;
+            }
         }
         w.write_all(self.code_bytes())?;
         w.flush()
@@ -370,8 +434,11 @@ impl CompiledImage {
             &self.origins,
             &self.override_keys,
         )?;
+        if (self.flags & CACHE_FLAG_FASTMEM_FAULT) != 0 {
+            validate_fault_table(self.host_arch, self.code.len(), &self.fault_entries)?;
+        }
         let exec = ExecBuffer::exec_copy(self.code_bytes())?;
-        Ok(LoadedModule::new(
+        let module = LoadedModule::new(
             self.guest_arch,
             self.host_arch,
             self.program_id,
@@ -383,7 +450,12 @@ impl CompiledImage {
         )
         .with_flags(self.flags)
         .with_fastmem_mask(self.fastmem_mask)
-        .with_override_keys(self.override_keys))
+        .with_override_keys(self.override_keys);
+        if (self.flags & CACHE_FLAG_FASTMEM_FAULT) != 0 && !self.fault_entries.is_empty() {
+            module.with_fault_entries(&self.fault_entries)
+        } else {
+            Ok(module)
+        }
     }
 
     #[cfg(all(unix, not(target_os = "horizon")))]
@@ -509,6 +581,37 @@ pub(crate) fn read_streaming_module<R: Read>(
     }
     drop(meta);
 
+    let fault_entries = if (hdr.flags & CACHE_FLAG_FASTMEM_FAULT) != 0 {
+        let mut fc_bytes = [0u8; 4];
+        r.read_exact(&mut fc_bytes).map_err(|e| e.to_string())?;
+        let n_faults = u32::from_le_bytes(fc_bytes) as usize;
+        let fault_bytes = n_faults
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| "Quench fault table size overflow".to_owned())?;
+        let total_meta = meta_bytes
+            .checked_add(fault_bytes)
+            .ok_or_else(|| "Quench metadata + fault table size overflow".to_owned())?;
+        if total_meta > MAX_CACHE_META_BYTES {
+            return Err(format!(
+                "Quench cache metadata + fault table ({total_meta} bytes) exceeds limit ({MAX_CACHE_META_BYTES})"
+            ));
+        }
+        let mut fbuf = vec![0u8; n_faults * 8];
+        r.read_exact(&mut fbuf).map_err(|e| e.to_string())?;
+        let mut fcur = 0usize;
+        let mut out = Vec::with_capacity(n_faults);
+        for _ in 0..n_faults {
+            let f_off = next_u32(&fbuf, &mut fcur);
+            let c_off = next_u32(&fbuf, &mut fcur);
+            out.push((f_off, c_off));
+        }
+        validate_fault_table(hdr.host_arch, code_len, &out)?;
+        out
+    } else {
+        Vec::new()
+    };
+
     let origins = OriginData {
         pieces,
         functions,
@@ -542,7 +645,7 @@ pub(crate) fn read_streaming_module<R: Read>(
         return Err("corrupt Quench image: trailing bytes after code payload".to_owned());
     }
 
-    Ok(LoadedModule::new(
+    let module = LoadedModule::new(
         hdr.guest_arch,
         hdr.host_arch,
         hdr.program_id,
@@ -553,5 +656,10 @@ pub(crate) fn read_streaming_module<R: Read>(
         origins,
     )
     .with_flags(hdr.flags)
-    .with_override_keys(override_keys))
+    .with_override_keys(override_keys);
+    if (hdr.flags & CACHE_FLAG_FASTMEM_FAULT) != 0 && !fault_entries.is_empty() {
+        module.with_fault_entries(&fault_entries)
+    } else {
+        Ok(module)
+    }
 }

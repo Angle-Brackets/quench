@@ -128,6 +128,15 @@ flowchart TD
   - Uses `MemoryMode::Fastmem { mask }` backed by `FastmemArena` (`None` = 4 GiB flat reservation + guard tail; `Some(m)` = power-of-two masked window, requiring at least 4 trailing mapped/guard bytes past `m + 1`).
   - Disables budget checks, VFP short-vector checks, return-PC verification, and AOT entry stale checks (`CACHE_FLAG_NO_STALE`). Return CPSR flags and normal-return `r[15]`/`thumb` are unspecified (cross-mode `BLX` still restores `ctx.thumb`).
   - Calling `check()` or `invalidate_code_range()` on a `CACHE_FLAG_NO_STALE` module **fails loudly** (`try_*` returns `Err`; panicking variants panic) if any AOT function is modified or overlaps the range; disjoint lazy overlays can still be invalidated.
+- **`CompileOptions::fault_fastmem()` & `CompileOptions::turbo_fault_fastmem()`** (zero hot-path checks with automatic MMIO/straddle fallback)
+  - Uses `MemoryMode::FaultFastmem` (`CACHE_FLAG_FASTMEM_FAULT`) with unmasked 4 GiB fastmem loads/stores and zero hot-path bounds checks or W→RX backpatching.
+  - On accesses to unmapped pages (MMIO, page-straddling loads/stores, or the PPC32 GX write-gather pipe), an async-signal-safe, lock-free fault registry redirects Linux/Android `SIGSEGV`, macOS `SIGSEGV`/`SIGBUS`, or Windows VEH `EXCEPTION_ACCESS_VIOLATION` to register- and flag-preserving cold slow-path stubs.
+  - Works across both ARM32 and PPC32 on `x86_64` and `aarch64`, in both AOT code and lazy `JitSlab`s, and roundtrips cleanly in `QUENCH01` v1 caches.
+- **Aliased RAM & zero-copy execution**
+  - `FastmemArena::map_ram_aliased(&[u32], usize)` (aligned to `FastmemArena::alias_granularity()`) mirrors one backing store across multiple guest virtual bases (e.g., GameCube/Wii cached/uncached `0x8000_0000` and `0xC000_0000` RAM) via `memfd_create`/`shm_open` on Unix (`memfd_create` on Android) and `VirtualAlloc2`/`MapViewOfFile3` placeholders on Windows.
+  - `LoadedModule::init_arm32_exec` / `enter_exec` and `init_ppc32_exec` / `enter_exec_ppc32` reuse a persistent execution context across calls with zero per-call setup copies.
+- **PPC32 runtime features**
+  - Supports page-indexed live `.rel` overlays, automatic lazy invalidation on `icbi` and `HID0.ICFI` (`mtspr HID0`), an inline GX write-gather pipe (`0xCC00_8000`) fast path in runtime stubs, and AArch64 hot-GPR pinning (`r0..r13 -> w0..w13`, `LR -> w14`, `CTR -> w15`) with `TempGpr(25..27)`.
 
 ### Lazy Fallback & Dynamic Overlays
 
@@ -142,7 +151,7 @@ flowchart TD
 ## Workspace Crates & CLI
 
 - **`crates/quench`** — Core compiler library (`binary`, `ir`, `arch::arm32`, `arch::ppc32`, `backend`, `runtime`). Pure Rust with **zero C/C++/LLVM/GCC and zero git dependencies** (runtime deps: `log`, `rayon`, and `libc` on non-Horizon Unix; `iced-x86` is an `x86_64`-only dev-dependency).
-- **`crates/quench-cli`** — Standalone `quench` CLI for compiling raw ARM32 binaries, inspecting `QUENCH01` headers, and running ARM32/PPC32 compile and execution benchmarks.
+- **`crates/quench-cli`** — Standalone `quench` CLI for compiling raw ARM32 and PPC32 binaries (`--arch <arm32|ppc32>`, `--fault-fastmem`, `--check-msr-fp`, `--no-fma3`), inspecting `QUENCH01` headers and flags, and running ARM32/PPC32 compile and execution benchmarks.
 - **`crates/quench-dynarmic-fuzz`** — Separate ARM32 differential fuzzer crate *excluded* from the root workspace so `crates/quench` remains pure Rust.
 - **`crates/quench-ppc-fuzz`** — Separate PPC32 differential fuzzer crate (Unicorn + pure-Rust Gekko Paired Singles/`psq_*` reference checker), also *excluded* from the root workspace.
 
@@ -159,10 +168,11 @@ cargo run --release -p quench-cli -- bench --size-mb 4 --target both --compare-c
 # Benchmark lazy per-function compile latency & warm steady-state execution
 cargo run --release -p quench-cli -- bench --lazy
 
-# Compile a raw guest binary to a QUENCH01 cache
-cargo run --release -p quench-cli -- compile code.bin -o code.qnc --base 0x00100000 --entry 0x00100000 --target native
+# Compile a raw guest binary (ARM32 or PPC32) to a QUENCH01 cache
+cargo run --release -p quench-cli -- compile code.bin -o code.qnc --arch arm32 --base 0x00100000 --entry 0x00100000 --target native
+cargo run --release -p quench-cli -- compile dol.bin -o dol.qnc --arch ppc32 --base 0x80000000 --fault-fastmem
 
-# Turbo / Fastmem compilation
+# Turbo / Fastmem compilation (optional --check-msr-fp and --no-fma3 for PPC32)
 cargo run --release -p quench-cli -- compile code.bin -o code_turbo.qnc --base 0x00100000 --fastmem --no-budget --no-verify-ret
 
 # Inspect cache header metadata and flags

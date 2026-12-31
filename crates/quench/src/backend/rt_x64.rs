@@ -1285,6 +1285,7 @@ pub(crate) struct UnpatchedX64Fn {
     pub entry_local: u32,
     pub labels: Vec<(u32, u32)>,
     pub spans: Vec<(u32, u32)>,
+    pub fault_entries: Vec<(u32, u32)>,
     pub(crate) relocs: Vec<(u32, RelocKind)>,
 }
 

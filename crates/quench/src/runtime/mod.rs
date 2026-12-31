@@ -27,17 +27,20 @@ use cache::MAX_ORIGIN_SPAN_BYTES;
 pub mod cache;
 pub mod exec_buf;
 pub mod fastmem;
+pub mod fault;
 pub mod jit_slab;
 pub mod lazy;
 
 pub use cache::{
-    CacheHeader, CompiledImage, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_MASKED,
-    CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE, CACHE_FLAG_NO_VERIFY_RET,
-    CACHE_FLAG_PPC_MSR_FP, CACHE_FLAG_X64_FMA3, CACHE_MAGIC, FORMAT_VERSION,
+    CacheHeader, CompiledImage, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_FAULT,
+    CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE,
+    CACHE_FLAG_NO_VERIFY_RET, CACHE_FLAG_PPC_MSR_FP, CACHE_FLAG_X64_FMA3, CACHE_MAGIC,
+    FORMAT_VERSION,
 };
 pub use exec_buf::ExecBuffer;
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 pub use fastmem::FastmemArena;
+pub use fault::FaultEntry;
 pub use jit_slab::{JitSlab, DEFAULT_SLAB_BYTES, MAX_SLAB_BYTES};
 pub use lazy::{
     CodeReader, LazyConfig, LazyStats, DEFAULT_MAX_INSNS_PER_FN, DEFAULT_MAX_SLABS,
@@ -75,6 +78,9 @@ pub enum MemoryMode {
     /// start address and require at least 4 trailing mapped or guard bytes past
     /// `m + 1` (while `LDM`/`STM`/`VLDM`/`VSTM` wrap per-word).
     Fastmem { mask: Option<u32> },
+    /// Unmasked 4 GiB virtual fastmem arena with OS fault-handled slow-path stubs
+    /// for unmapped MMIO, page-straddling accesses, and PPC32 GX gather pipe writes.
+    FaultFastmem,
 }
 
 /// Compilation knobs controlling target backend, optimizations, and threading.
@@ -148,6 +154,9 @@ impl CompileOptions {
                     flags |= CACHE_FLAG_FASTMEM_MASKED;
                 }
             }
+            MemoryMode::FaultFastmem => {
+                flags |= CACHE_FLAG_FASTMEM | CACHE_FLAG_FASTMEM_FAULT;
+            }
         }
         if !self.emit_budget_checks {
             flags |= CACHE_FLAG_NO_BUDGET;
@@ -198,6 +207,25 @@ impl CompileOptions {
             emit_stale_checks: false,
             use_x64_fma3: default_use_x64_fma3(target),
             check_ppc_msr_fp: false,
+        }
+    }
+
+    /// Default configuration using [`MemoryMode::FaultFastmem`] (zero hot-path bounds checks,
+    /// OS signal/VEH fallback for MMIO, page-straddling accesses, and GX gather pipe).
+    pub fn fault_fastmem() -> Self {
+        Self {
+            memory_mode: MemoryMode::FaultFastmem,
+            ..Self::default()
+        }
+    }
+
+    /// Aggressive native-host configuration combining [`MemoryMode::FaultFastmem`] with
+    /// budget checks, return-PC verification, entry stale checks, and VFP short-vector checks
+    /// disabled.
+    pub fn turbo_fault_fastmem() -> Self {
+        Self {
+            memory_mode: MemoryMode::FaultFastmem,
+            ..Self::turbo_fastmem(None)
         }
     }
 }
@@ -349,6 +377,10 @@ pub struct LoadedModule {
     pub program_id: u64,
     pub text_hash: u64,
     enter_offset: u32,
+    // Declared BEFORE `exec` so Rust drops and unregisters the fault region
+    // before `exec` unmaps the executable memory.
+    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+    fault_region: Option<fault::FaultRegionGuard>,
     exec: ExecBuffer,
     pub entries: Vec<(u32, u32)>,
     pub origins: OriginData,
@@ -405,6 +437,8 @@ impl LoadedModule {
             program_id,
             text_hash,
             enter_offset,
+            #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+            fault_region: None,
             exec,
             entries,
             origins,
@@ -440,6 +474,36 @@ impl LoadedModule {
     #[inline]
     pub fn fastmem_mask(&self) -> Option<u32> {
         self.fastmem_mask
+    }
+
+    /// Registers a sorted `(fault_byte_off, cold_byte_off)` table for this module's
+    /// executable code buffer (used by [`MemoryMode::FaultFastmem`]).
+    #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+    pub fn with_fault_entries(mut self, entries: &[(u32, u32)]) -> Result<Self, String> {
+        if entries.is_empty() {
+            self.fault_region = None;
+            return Ok(self);
+        }
+        let table: Vec<FaultEntry> = entries
+            .iter()
+            .map(|&(fault_off, cold_off)| FaultEntry {
+                fault_off,
+                cold_off,
+            })
+            .collect();
+        let guard = fault::register_region(self.exec.rx_ptr() as usize, self.exec.len(), &table)?;
+        self.fault_region = Some(guard);
+        Ok(self)
+    }
+
+    /// Registers a fault table on platforms without `FaultFastmem` support.
+    #[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+    pub fn with_fault_entries(self, entries: &[(u32, u32)]) -> Result<Self, String> {
+        if entries.is_empty() {
+            Ok(self)
+        } else {
+            Err("FaultFastmem is not supported on this platform".to_owned())
+        }
     }
 
     /// Disables built-in lazy on-demand compilation fallback (BYOI opt-out).
@@ -504,7 +568,7 @@ impl LoadedModule {
         let exec = ExecBuffer::exec_copy(&code)?;
         let fastmem_mask = match options.memory_mode {
             MemoryMode::Fastmem { mask } => mask,
-            MemoryMode::PageTable => None,
+            MemoryMode::PageTable | MemoryMode::FaultFastmem => None,
         };
         Self::new(
             guest_arch,
@@ -1264,6 +1328,97 @@ impl LoadedModule {
         *ctx = ec.ctx;
     }
 
+    /// Initializes a reusable [`ExecContext`] bound to this ARM32 module for zero-copy
+    /// dispatch via [`LoadedModule::enter_exec`].
+    ///
+    /// Re-call this method if [`Self::set_overrides`] is called later.
+    pub fn init_arm32_exec(&self, ctx: Arm32Context) -> ExecContext {
+        debug_assert_eq!(self.guest_arch, GuestArch::Arm32);
+        let enter_ptr = unsafe { self.exec.rx_ptr().add(self.enter_offset as usize) };
+        let plugin_state = unsafe { *self.plugin_state.get() };
+        ExecContext {
+            ctx,
+            scratch_fp: [0; 4],
+            icache_ptr: self.icache,
+            aot_enter_ptr: enter_ptr as usize,
+            rx_base: self.exec.rx_ptr(),
+            loaded_ptr: self as *const LoadedModule,
+            fn_slow_read8: slow_read8 as *const () as usize,
+            fn_slow_read16: slow_read16 as *const () as usize,
+            fn_slow_read32: slow_read32 as *const () as usize,
+            fn_slow_write8: slow_write8 as *const () as usize,
+            fn_slow_write16: slow_write16 as *const () as usize,
+            fn_slow_write32: slow_write32 as *const () as usize,
+            fn_lookup_body: lookup_body as *const () as usize,
+            fn_interpret: do_interpret as *const () as usize,
+            fn_media_parallel: media_parallel_helper as *const () as usize,
+            fn_vfp_vector: vfp_vector_helper as *const () as usize,
+            fn_vfp_to_int: vfp_to_int_helper as *const () as usize,
+            overrides: self.overrides,
+            plugin_state,
+            stale_ptr: if self.any_stale {
+                self.stale.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+            ir_spill: [0; 8],
+        }
+    }
+
+    /// Looks up `key` (`guest_pc | thumb`) and executes directly against `ec` in place
+    /// without copying [`Arm32Context`]. Returns `false` if `key` is not mapped.
+    ///
+    /// Re-call [`Self::init_arm32_exec`] if [`Self::set_overrides`] is called after
+    /// initializing `ec`.
+    ///
+    /// # Safety
+    /// `ec` must have been initialized by [`Self::init_arm32_exec`] on this same module,
+    /// and this method must not be called re-entrantly on the same module.
+    pub unsafe fn enter_exec(&self, ec: &mut ExecContext, key: u32) -> bool {
+        debug_assert_eq!(self.guest_arch, GuestArch::Arm32);
+        let Some(rx) = self.lookup_with_ctx(key, &ec.ctx) else {
+            return false;
+        };
+        ec.ctx.r[15] = key & !1;
+        ec.ctx.thumb = (key & 1) as u8;
+        let prev_depth = self.enter_depth.get();
+        debug_assert_eq!(prev_depth, 0, "re-entrant LoadedModule::enter_exec");
+        struct EnterGuard<'a>(&'a LoadedModule);
+        impl Drop for EnterGuard<'_> {
+            fn drop(&mut self) {
+                let depth = self.0.enter_depth.get().saturating_sub(1);
+                self.0.enter_depth.set(depth);
+                if depth == 0 && self.0.lazy.gc_if_pending() {
+                    self.0.clear_icache();
+                }
+            }
+        }
+        let next_depth = prev_depth
+            .checked_add(1)
+            .expect("LoadedModule::enter_exec depth overflow");
+        self.enter_depth.set(next_depth);
+        let _enter_guard = EnterGuard(self);
+
+        let enter_ptr = unsafe { self.exec.rx_ptr().add(self.enter_offset as usize) };
+        debug_assert_eq!(
+            ec.overrides, self.overrides,
+            "re-call init_arm32_exec after set_overrides"
+        );
+        ec.loaded_ptr = self as *const LoadedModule;
+        ec.plugin_state = unsafe { *self.plugin_state.get() };
+        ec.stale_ptr = if self.any_stale {
+            self.stale.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+
+        let enter_fn: OverrideFn = unsafe { std::mem::transmute(enter_ptr) };
+        unsafe { enter_fn(ec, rx) };
+
+        unsafe { *self.plugin_state.get() = ec.plugin_state };
+        true
+    }
+
     /// Initializes a reusable [`Ppc32ExecContext`] bound to this module for zero-copy
     /// dispatch via [`LoadedModule::enter_exec_ppc32`].
     ///
@@ -1469,6 +1624,7 @@ mod tests {
                 owners: vec![0, 0],
             },
             override_keys: vec![0x0010_0011, 0x0010_0000],
+            fault_entries: Vec::new(),
             code: {
                 let mut code = vec![0x90u8; 0x190];
                 let head: Vec<u8> = [0xD503_201Fu32, 0xD65F_03C0u32]
@@ -1582,6 +1738,7 @@ mod tests {
                 owners: vec![NO_ORIGIN],
             },
             override_keys: Vec::new(),
+            fault_entries: Vec::new(),
             code: vec![0x90u8; 8],
         };
         let mut buf = Vec::new();
