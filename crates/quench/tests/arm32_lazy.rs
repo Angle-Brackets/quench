@@ -2640,9 +2640,11 @@ fn arm32_lazy_fault_fastmem_mmio_and_slab_reclaim() {
         assert_eq!(m.ctx.r[0], 0x101);
     }
     let after = fault_stats();
-    assert!(
-        after.handled_faults - mid.handled_faults < 64,
-        "expected ~0 additional signals after lazy slab backpatch"
+    assert_eq!(
+        after.handled_faults - mid.handled_faults,
+        0,
+        "expected 0 additional signals after lazy slab backpatch, got {}",
+        after.handled_faults - mid.handled_faults
     );
 
     // Overwrite overlay in fastmem, invalidate (reclaims slab), and re-run lazily.

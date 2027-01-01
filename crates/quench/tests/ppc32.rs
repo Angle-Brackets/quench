@@ -4747,9 +4747,13 @@ fn ppc32_lazy_yield_pcs() {
 }
 
 #[cfg(target_pointer_width = "64")]
+static FAULT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn ppc32_fault_fastmem_aliased_ram_mmio_gather_pipe_and_cache() {
     use quench::{CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_FAULT};
+    let _fault_guard = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     const CACHED: u32 = 0x8000_0000;
     const UNCACHED: u32 = 0xC000_0000;
@@ -4969,6 +4973,7 @@ fn ppc32_fault_fastmem_aliased_ram_mmio_gather_pipe_and_cache() {
 #[test]
 fn ppc32_lazy_fault_fastmem() {
     use std::sync::Mutex;
+    let _fault_guard = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     const OVL: u32 = 0x8050_0000;
     const MMIO: u32 = 0xCC00_4000;
@@ -5040,6 +5045,7 @@ fn ppc32_lazy_fault_fastmem() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn ppc32_fault_fastmem_helpers_psq_and_dcbz() {
+    let _fault_guard = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Regression test: PPC32 runtime helpers (`psq_l`, `psq_st`, `dcbz`) must never
     // dereference the flat FastmemArena base directly under FaultFastmem; they must
     // route through `(*ctx.host).read*/write*` so unmapped MMIO addresses cannot SIGSEGV.
@@ -5167,6 +5173,7 @@ fn ppc32_fault_fastmem_helpers_psq_and_dcbz() {
 #[test]
 fn ppc32_fault_fastmem_backpatch_mmio_and_gather_pipe() {
     use quench::fault_stats;
+    let _fault_guard = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     const MMIO: u32 = 0xCC00_1000;
     const GP: u32 = 0xCC00_8000;
@@ -5297,8 +5304,8 @@ fn ppc32_fault_fastmem_backpatch_mmio_and_gather_pipe() {
     run(&loaded, 1_000);
     let after = fault_stats();
     let delta = after.handled_faults - mid.handled_faults;
-    assert!(
-        delta < 64,
-        "expected ~0 additional signals across 5,000 backpatched PPC32 MMIO/GP accesses, got {delta}"
+    assert_eq!(
+        delta, 0,
+        "expected 0 additional signals across 5,000 backpatched PPC32 MMIO/GP accesses, got {delta}"
     );
 }

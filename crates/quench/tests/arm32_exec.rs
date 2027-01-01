@@ -1966,9 +1966,13 @@ fn arm32_init_and_enter_exec_zero_copy() {
 }
 
 #[cfg(target_pointer_width = "64")]
+static FAULT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn arm32_fault_fastmem_mmio_straddle_cache_and_concurrent() {
     use quench::CACHE_FLAG_FASTMEM_FAULT;
+    let _fault_guard = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut b = Builder::new(BASE);
     let entry = b.addr();
@@ -2131,6 +2135,7 @@ fn arm32_fault_fastmem_mmio_straddle_cache_and_concurrent() {
 fn arm32_fault_fastmem_backpatch_loop_and_concurrent() {
     use quench::fault_stats;
     use std::io::Cursor;
+    let _fault_guard = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // r0 = iteration count, r1 = SLOW_BASE, r2 = accumulator.
     let mut b = Builder::new(BASE);
@@ -2190,9 +2195,9 @@ fn arm32_fault_fastmem_backpatch_loop_and_concurrent() {
     run_iters(&loaded, 1_000);
     let after = fault_stats();
     let delta = after.handled_faults - mid.handled_faults;
-    assert!(
-        delta < 64,
-        "expected ~0 additional signals across 4,000 backpatched MMIO accesses, got {delta}"
+    assert_eq!(
+        delta, 0,
+        "expected 0 additional signals across 4,000 backpatched MMIO accesses, got {delta}"
     );
 
     // Concurrent 4-thread stress loading and backpatching from the same cache image.
