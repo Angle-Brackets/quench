@@ -220,6 +220,7 @@ pub mod offsets {
     pub const OVERRIDES_BASE: u16 = 280;
     pub const STALE_PTR: u16 = 824;
     pub const IR_SPILL: u16 = 832;
+    pub const FN_FAULT_BACKPATCH: u16 = 896;
 }
 
 #[cfg(target_pointer_width = "64")]

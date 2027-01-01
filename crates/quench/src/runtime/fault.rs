@@ -15,25 +15,43 @@ pub struct FaultEntry {
     pub cold_off: u32,
 }
 
+/// Process-wide counters for [`crate::runtime::MemoryMode::FaultFastmem`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaultStats {
+    pub handled_faults: u64,
+    pub backpatched_sites: u64,
+}
+
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 mod imp {
-    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
     use std::sync::{Mutex, Once};
 
-    use super::FaultEntry;
+    use super::{FaultEntry, FaultStats};
     use crate::runtime::fastmem::ARENA_RESERVE;
 
     const MAX_FAULT_REGIONS: usize = 256;
+    /// Backpatch a faulting site into a direct branch to its cold stub once it
+    /// faults this many times (avoids penalizing one-off straddling RAM reads).
+    const BACKPATCH_THRESHOLD: u8 = 4;
+    const PATCHED_SENTINEL: u8 = u8::MAX;
 
     /// Minimum plausible `FastmemArena` base address (rejects null/small bogus `R12`/`X20`).
     const MIN_ARENA_BASE: usize = 0x1_0000;
 
     /// Immutable single-pointer snapshot published atomically into a `FaultSlot`.
-    /// Storing `rx_start`, `rx_end`, and `entries` together prevents torn reads.
+    /// Storing `rx_start`, `rx_end`, `entries`, `by_cold`, and `patch_state` together
+    /// prevents torn reads inside signal/VEH handlers.
     struct FaultTable {
         rx_start: usize,
         rx_end: usize,
+        rw_start: usize,
         entries: Box<[FaultEntry]>,
+        /// `(cold_off, entry_idx)` sorted by `cold_off` for user-context backpatch lookup.
+        by_cold: Box<[(u32, u32)]>,
+        /// Per-entry fault count, or [`PATCHED_SENTINEL`] once backpatched.
+        /// Guarded by `MUTATE_LOCK` (never read in the signal handler).
+        patch_state: Box<[AtomicU8]>,
     }
 
     struct FaultSlot {
@@ -53,9 +71,19 @@ mod imp {
     /// `SeqCst` slot swaps, guarantees retired `FaultTable`s and dropped RX mappings
     /// are never freed while a signal/VEH handler could still dereference them.
     static IN_FLIGHT_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+    static PATCHABLE_REGIONS: AtomicUsize = AtomicUsize::new(0);
+    static HANDLED_FAULTS: AtomicU64 = AtomicU64::new(0);
+    static BACKPATCHED_SITES: AtomicU64 = AtomicU64::new(0);
     static MUTATE_LOCK: Mutex<()> = Mutex::new(());
     static INSTALL_ONCE: Once = Once::new();
     static mut INSTALL_RESULT: bool = false;
+
+    pub fn fault_stats() -> FaultStats {
+        FaultStats {
+            handled_faults: HANDLED_FAULTS.load(Ordering::Relaxed),
+            backpatched_sites: BACKPATCHED_SITES.load(Ordering::Relaxed),
+        }
+    }
 
     struct InFlightGuard;
 
@@ -73,6 +101,7 @@ mod imp {
     pub struct FaultRegionGuard {
         slot: usize,
         rx_start: usize,
+        rw_start: usize,
         retired_tables: Vec<*mut FaultTable>,
     }
 
@@ -107,6 +136,9 @@ mod imp {
     impl Drop for FaultRegionGuard {
         fn drop(&mut self) {
             let _guard = MUTATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if self.rw_start != 0 {
+                PATCHABLE_REGIONS.fetch_sub(1, Ordering::Relaxed);
+            }
             let old = SLOTS[self.slot]
                 .table
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
@@ -126,6 +158,7 @@ mod imp {
 
     fn build_table(
         rx_start: usize,
+        rw_start: usize,
         rx_len: usize,
         entries: &[FaultEntry],
     ) -> Result<(usize, Box<FaultTable>), String> {
@@ -156,24 +189,39 @@ mod imp {
                 ));
             }
         }
+        let mut by_cold: Vec<(u32, u32)> = owned
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.cold_off, i as u32))
+            .collect();
+        by_cold.sort_unstable_by_key(|&(c, _)| c);
+        if by_cold.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err("duplicate cold_off in fault table".to_owned());
+        }
+        let patch_state: Vec<AtomicU8> = (0..owned.len()).map(|_| AtomicU8::new(0)).collect();
         Ok((
             rx_end,
             Box::new(FaultTable {
                 rx_start,
                 rx_end,
+                rw_start,
                 entries: owned.into_boxed_slice(),
+                by_cold: by_cold.into_boxed_slice(),
+                patch_state: patch_state.into_boxed_slice(),
             }),
         ))
     }
 
-    /// Registers `[rx_start, rx_start + rx_len)` and its sorted `FaultEntry` table,
-    /// lazily installing the OS signal / VEH handler on first use.
+    /// Registers `[rx_start, rx_start + rx_len)` (and optional writable alias `rw_start`
+    /// for cold-stub backpatching) and its sorted `FaultEntry` table, lazily installing
+    /// the OS signal / VEH handler on first use.
     pub fn register_region(
         rx_start: usize,
+        rw_start: usize,
         rx_len: usize,
         entries: &[FaultEntry],
     ) -> Result<FaultRegionGuard, String> {
-        let (_rx_end, table) = build_table(rx_start, rx_len, entries)?;
+        let (_rx_end, table) = build_table(rx_start, rw_start, rx_len, entries)?;
         ensure_handler_installed()?;
 
         let _guard = MUTATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -185,27 +233,179 @@ mod imp {
             })?;
         let new_ptr = Box::into_raw(table);
         SLOTS[slot_idx].table.store(new_ptr, Ordering::SeqCst);
+        if rw_start != 0 {
+            PATCHABLE_REGIONS.fetch_add(1, Ordering::Relaxed);
+        }
 
         Ok(FaultRegionGuard {
             slot: slot_idx,
             rx_start,
+            rw_start,
             retired_tables: Vec::new(),
         })
     }
 
     impl FaultRegionGuard {
-        /// Publishes an expanded sorted table for an append-only `JitSlab`, reclaiming
-        /// retired tables once no signal/VEH handler is actively executing a lookup.
+        /// Publishes an expanded sorted table for an append-only `JitSlab`, preserving
+        /// existing per-site backpatch state and reclaiming retired tables once no
+        /// signal/VEH handler is actively executing a lookup.
         pub fn update_region(&mut self, rx_len: usize, entries: &[FaultEntry]) -> Result<(), String> {
-            let (_rx_end, table) = build_table(self.rx_start, rx_len, entries)?;
-            let new_ptr = Box::into_raw(table);
+            let (_rx_end, table) = build_table(self.rx_start, self.rw_start, rx_len, entries)?;
             let _guard = MUTATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_ptr = SLOTS[self.slot].table.load(Ordering::Relaxed);
+            if !prev_ptr.is_null() {
+                let prev = unsafe { &*prev_ptr };
+                let mut pi = 0usize;
+                let mut ni = 0usize;
+                while pi < prev.entries.len() && ni < table.entries.len() {
+                    let pf = prev.entries[pi].fault_off;
+                    let nf = table.entries[ni].fault_off;
+                    if pf < nf {
+                        pi += 1;
+                    } else if pf > nf {
+                        ni += 1;
+                    } else {
+                        if prev.entries[pi].cold_off == table.entries[ni].cold_off {
+                            let st = prev.patch_state[pi].load(Ordering::Relaxed);
+                            table.patch_state[ni].store(st, Ordering::Relaxed);
+                        }
+                        pi += 1;
+                        ni += 1;
+                    }
+                }
+            }
+            let new_ptr = Box::into_raw(table);
             let old = SLOTS[self.slot].table.swap(new_ptr, Ordering::SeqCst);
             if !old.is_null() {
                 self.retired_tables.push(old);
             }
             self.drain_retired_if_idle();
             Ok(())
+        }
+    }
+
+    /// User-context cold-stub helper that tracks per-site fault counts and atomically
+    /// backpatches hot MMIO / gather-pipe sites to branch straight to `cold_slow_pc`.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) unsafe extern "sysv64" fn fault_backpatch_helper(
+        cold_fault_pc: usize,
+        cold_slow_pc: usize,
+    ) {
+        fault_backpatch_inner(cold_fault_pc, cold_slow_pc);
+    }
+
+    /// User-context cold-stub helper that tracks per-site fault counts and atomically
+    /// backpatches hot MMIO / gather-pipe sites to branch straight to `cold_slow_pc`.
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(crate) unsafe extern "C" fn fault_backpatch_helper(
+        cold_fault_pc: usize,
+        cold_slow_pc: usize,
+    ) {
+        fault_backpatch_inner(cold_fault_pc, cold_slow_pc);
+    }
+
+    fn fault_backpatch_inner(cold_fault_pc: usize, cold_slow_pc: usize) {
+        if PATCHABLE_REGIONS.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let _guard = MUTATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in &SLOTS {
+            let ptr = slot.table.load(Ordering::Relaxed);
+            if ptr.is_null() {
+                continue;
+            }
+            let table = unsafe { &*ptr };
+            if cold_fault_pc < table.rx_start || cold_fault_pc >= table.rx_end {
+                continue;
+            }
+            if cold_slow_pc < table.rx_start || cold_slow_pc >= table.rx_end {
+                return;
+            }
+            if table.rw_start == 0 {
+                return;
+            }
+            let Ok(cold_off) = u32::try_from(cold_fault_pc - table.rx_start) else {
+                return;
+            };
+            let Ok(pos) = table.by_cold.binary_search_by_key(&cold_off, |&(c, _)| c) else {
+                return;
+            };
+            let idx = table.by_cold[pos].1 as usize;
+            let state = table.patch_state[idx].load(Ordering::Relaxed);
+            if state == PATCHED_SENTINEL {
+                return;
+            }
+            let next = state.saturating_add(1);
+            if next < BACKPATCH_THRESHOLD {
+                table.patch_state[idx].store(next, Ordering::Relaxed);
+                return;
+            }
+
+            let fault_off = table.entries[idx].fault_off as usize;
+            let rx_len = table.rx_end - table.rx_start;
+            let fault_pc = table.rx_start + fault_off;
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if fault_off + 5 > rx_len || (fault_off & 7) + 5 > 8 {
+                    table.patch_state[idx].store(PATCHED_SENTINEL, Ordering::Relaxed);
+                    return;
+                }
+                let rel = (cold_slow_pc as i128) - ((fault_pc as i128) + 5);
+                let Ok(rel32) = i32::try_from(rel) else {
+                    table.patch_state[idx].store(PATCHED_SENTINEL, Ordering::Relaxed);
+                    return;
+                };
+                let patched = unsafe {
+                    crate::runtime::exec_buf::patch_code_x64_jmp5(
+                        table.rx_start as *const u8,
+                        table.rw_start as *mut u8,
+                        fault_off,
+                        rel32,
+                    )
+                };
+                if patched {
+                    table.patch_state[idx].store(PATCHED_SENTINEL, Ordering::Relaxed);
+                    BACKPATCHED_SITES.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    table.patch_state[idx]
+                        .store(BACKPATCH_THRESHOLD - 1, Ordering::Relaxed);
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if !fault_off.is_multiple_of(4) || fault_off + 4 > rx_len {
+                    table.patch_state[idx].store(PATCHED_SENTINEL, Ordering::Relaxed);
+                    return;
+                }
+                let delta_bytes = (cold_slow_pc as i128) - (fault_pc as i128);
+                if (delta_bytes & 3) != 0 {
+                    table.patch_state[idx].store(PATCHED_SENTINEL, Ordering::Relaxed);
+                    return;
+                }
+                let imm26 = delta_bytes >> 2;
+                if !(-0x0200_0000..=0x01FF_FFFF).contains(&imm26) {
+                    table.patch_state[idx].store(PATCHED_SENTINEL, Ordering::Relaxed);
+                    return;
+                }
+                let b_insn = 0x1400_0000u32 | ((imm26 as u32) & 0x03FF_FFFF);
+                let patched = unsafe {
+                    crate::runtime::exec_buf::patch_code_u32(
+                        table.rx_start as *const u8,
+                        table.rw_start as *mut u8,
+                        fault_off,
+                        b_insn,
+                    )
+                };
+                if patched {
+                    table.patch_state[idx].store(PATCHED_SENTINEL, Ordering::Relaxed);
+                    BACKPATCHED_SITES.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    table.patch_state[idx]
+                        .store(BACKPATCH_THRESHOLD - 1, Ordering::Relaxed);
+                }
+            }
+            return;
         }
     }
 
@@ -247,6 +447,7 @@ mod imp {
             if target >= table_ref.rx_end {
                 return None;
             }
+            HANDLED_FAULTS.fetch_add(1, Ordering::Relaxed);
             return Some(target);
         }
         None
@@ -649,4 +850,31 @@ mod imp {
 }
 
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
-pub use imp::{register_region, FaultRegionGuard};
+pub(crate) use imp::fault_backpatch_helper;
+#[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
+pub use imp::{fault_stats, register_region, FaultRegionGuard};
+
+#[cfg(not(all(target_pointer_width = "64", not(target_os = "horizon"))))]
+pub fn fault_stats() -> FaultStats {
+    FaultStats::default()
+}
+
+#[cfg(all(
+    not(all(target_pointer_width = "64", not(target_os = "horizon"))),
+    target_arch = "x86_64"
+))]
+pub(crate) unsafe extern "sysv64" fn fault_backpatch_helper(
+    _cold_fault_pc: usize,
+    _cold_slow_pc: usize,
+) {
+}
+
+#[cfg(all(
+    not(all(target_pointer_width = "64", not(target_os = "horizon"))),
+    not(target_arch = "x86_64")
+))]
+pub(crate) unsafe extern "C" fn fault_backpatch_helper(
+    _cold_fault_pc: usize,
+    _cold_slow_pc: usize,
+) {
+}

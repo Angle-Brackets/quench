@@ -122,8 +122,8 @@ fn locate_stubs_for(
             }
         } else if instr.flow_control() == FlowControl::Return {
             post_enter_rets += 1;
-            // ARM32: 11 frame stubs + 9 shift rets + 2 stale_check rets = 22.
-            // PPC32:  9 frame stubs (+ 3 gather-pipe fast-path rets) + 9 shift rets + 2 stale_check rets = 23.
+            // ARM32: 11 frame stubs + 9 shift rets + 2 stale_check rets + 1 fault_backpatch ret = 23.
+            // PPC32:  9 frame stubs (+ 3 gather-pipe fast-path rets) + 9 shift rets + 2 stale_check rets + 1 fault_backpatch ret = 24.
             if post_enter_rets == expected_post_enter_rets {
                 stub_bytes = Some(next_ip as usize);
                 break;
@@ -230,8 +230,10 @@ fn verify_stub_stack_alignment_for(
                 || post_enter_rets == frame_stubs + 6
                 || post_enter_rets == frame_stubs + 8
                 || post_enter_rets == frame_stubs + 9
+                || post_enter_rets == frame_stubs + 11
             {
-                // Entry of shift_lsl_c, shift_lsr_c, shift_asr_c, shift_ror_c, and stale_check.
+                // Entry of shift_lsl_c, shift_lsr_c, shift_asr_c, shift_ror_c, stale_check,
+                // and fault_backpatch.
                 seed_ip(instr.next_ip() as usize, 8);
             }
         }
@@ -275,8 +277,8 @@ fn verify_stub_stack_alignment_for(
 
         let mut next_mod16 = cur_mod16;
         match instr.mnemonic() {
-            Mnemonic::Push => next_mod16 = (next_mod16 + 8) & 15,
-            Mnemonic::Pop => next_mod16 = (next_mod16 + 8) & 15,
+            Mnemonic::Push | Mnemonic::Pushfq => next_mod16 = (next_mod16 + 8) & 15,
+            Mnemonic::Pop | Mnemonic::Popfq => next_mod16 = (next_mod16 + 8) & 15,
             Mnemonic::Sub
                 if instr.op0_kind() == OpKind::Register
                     && instr.op0_register() == Register::RSP
@@ -486,7 +488,7 @@ fn audit_aot_image_for(
         }
     }
 
-    let layout = locate_stubs_for(code, image.enter_offset, min_entry_off, frame_stubs + 11);
+    let layout = locate_stubs_for(code, image.enter_offset, min_entry_off, frame_stubs + 12);
     verify_stub_stack_alignment_for(code, &layout, frame_stubs, pc_disp);
 
     // Pass 2: Register pinning, stack frame integrity, HOST_MXCSR restore, and EFLAGS dataflow.
@@ -532,9 +534,9 @@ fn audit_aot_image_for(
             }
         }
 
-        // EFLAGS read check before updating live_flags.
+        // EFLAGS read check before updating live_flags (`pushfq` snapshots opaque caller flags).
         let rflags_read = instr.rflags_read();
-        if (rflags_read & !live_flags) != 0 {
+        if instr.mnemonic() != Mnemonic::Pushfq && (rflags_read & !live_flags) != 0 {
             panic!(
                 "EFLAGS hazard at {}: reads 0x{rflags_read:X} while live_flags=0x{live_flags:X} (missing=0x{:X})\n{}",
                 fmt_insn(&instr),
@@ -693,15 +695,30 @@ fn audit_aot_image_for(
                             let imm = instr.immediate(1);
                             imm > 0 && imm <= 4096 && (imm & 15) == 0
                         };
+                    let is_fault_stub_rsp = (image.flags & quench::CACHE_FLAG_FASTMEM_FAULT) != 0
+                        && (matches!(instr.mnemonic(), Mnemonic::Pushfq | Mnemonic::Popfq)
+                            || (matches!(instr.mnemonic(), Mnemonic::Sub | Mnemonic::Add)
+                                && instr.op0_kind() == OpKind::Register
+                                && instr.op0_register() == Register::RSP
+                                && matches!(
+                                    instr.op1_kind(),
+                                    OpKind::Immediate8to64 | OpKind::Immediate32to64
+                                )
+                                && matches!(instr.immediate(1), 104 | 136)));
                     let is_ret = instr.flow_control() == FlowControl::Return;
                     let is_call_rsp = matches!(
                         instr.flow_control(),
                         FlowControl::Call | FlowControl::IndirectCall
                     );
 
-                    if is_add_rsp_8 {
+                    if is_add_rsp_8 && !is_fault_stub_rsp {
                         pending_ret_after_add_rsp_8 = true;
-                    } else if !(is_sub_rsp_8 || is_ppc_spill_adj || is_ret || is_call_rsp) {
+                    } else if !(is_sub_rsp_8
+                        || is_ppc_spill_adj
+                        || is_fault_stub_rsp
+                        || is_ret
+                        || is_call_rsp)
+                    {
                         panic!(
                             "compiled instruction illegally writes RSP at {}\n{}",
                             fmt_insn(&instr),
@@ -1456,14 +1473,111 @@ fn audit_ppc32_x64_disassembly_and_abi() {
         ("ppc32_fastmem", CompileOptions { target: HostArch::X86_64, threads: Some(1), memory_mode: MemoryMode::Fastmem { mask: None }, ..CompileOptions::default() }),
         ("ppc32_fastmem_masked", CompileOptions { target: HostArch::X86_64, threads: Some(1), memory_mode: MemoryMode::Fastmem { mask: Some(0x3_FFFF) }, ..CompileOptions::default() }),
         ("ppc32_turbo", CompileOptions { target: HostArch::X86_64, threads: Some(1), ..CompileOptions::turbo_fastmem(None) }),
+        ("ppc32_fault_fastmem", CompileOptions { target: HostArch::X86_64, threads: Some(1), ..CompileOptions::fault_fastmem() }),
     ] {
         let image = compile_ppc32_program(0xCAFE_3200, seg.hash(), &prog, &overrides, opts, |_, _| {});
         let expected_flags =
             opts.cache_flags() | if opts.use_x64_fma3 { CACHE_FLAG_X64_FMA3 } else { 0 };
         assert_eq!(image.flags, expected_flags, "{label} flags");
         let stats = audit_ppc32_x64_image(&image);
+        if opts.memory_mode == MemoryMode::FaultFastmem {
+            assert!(!image.fault_entries.is_empty(), "{label} must emit fault_entries");
+            let code = image.code_bytes();
+            let mut dec = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
+            for &(fault_off, cold_off) in &image.fault_entries {
+                dec.set_ip(fault_off as u64);
+                dec.set_position(fault_off as usize).unwrap();
+                let insn = dec.decode();
+                let len = insn.len();
+                assert!(
+                    (5..=8).contains(&len),
+                    "{label} fault insn at 0x{fault_off:X} has length {len} outside 5..=8"
+                );
+                assert!(
+                    (fault_off as usize & 7) + len <= 8,
+                    "{label} fault insn at 0x{fault_off:X} (len {len}) crosses 8-byte qword boundary"
+                );
+                assert_eq!(
+                    code[cold_off as usize], 0xE8,
+                    "{label} cold stub at 0x{cold_off:X} must begin with 5-byte call rel32 to FaultBackpatch"
+                );
+            }
+        }
         println!("PPC32 x64 audit ({label}) passed: {stats:?}");
         assert!(stats.total_insns > 100);
         assert!(stats.total_host_calls >= 5);
+    }
+}
+
+#[test]
+fn audit_arm32_non_loop_fault_fastmem_alignment() {
+    const BASE: u32 = 0x0010_0000;
+    let mut words: Vec<u32> = Vec::new();
+    let mut emit = |w: u32| -> u32 {
+        let addr = BASE + (words.len() as u32) * 4;
+        words.push(w);
+        addr
+    };
+
+    // Function 1 (non-loop, odd emitted length): integer load + store + return.
+    let f1 = emit(0xE590_1000); // ldr r1, [r0, #0]
+    emit(0xE580_1004); // str r1, [r0, #4]
+    emit(0xE12F_FF1E); // bx lr
+
+    // Function 2 (non-loop): byte/half loads + FP load/store + return.
+    let f2 = emit(0xE5D0_2000); // ldrb r2, [r0, #0]
+    emit(0xE1D0_30B2); // ldrh r3, [r0, #2]
+    emit(0xED90_0A01); // vldr s0, [r0, #4]
+    emit(0xED80_0A02); // vstr s0, [r0, #8]
+    emit(0xE082_2003); // add r2, r2, r3
+    emit(0xE12F_FF1E); // bx lr
+
+    // Function 3 (non-loop): double FP load/store + word store + return.
+    let f3 = emit(0xED90_1B00); // vldr d1, [r0, #0]
+    emit(0xED80_1B02); // vstr d1, [r0, #8]
+    emit(0xE5C0_1010); // strb r1, [r0, #16]
+    emit(0xE1C0_21B2); // strh r2, [r0, #18]
+    emit(0xE12F_FF1E); // bx lr
+
+    let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let seg = Segment::new(BASE, bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![
+            (f1, SeedSource::Entry),
+            (f2, SeedSource::Entry),
+            (f3, SeedSource::Entry),
+        ],
+    );
+    let opts = CompileOptions {
+        target: HostArch::X86_64,
+        threads: Some(1),
+        ..CompileOptions::fault_fastmem()
+    };
+    let image = compile_program(0xCAFE_F402, seg.hash(), &prog, &[], opts, |_, _| {});
+    assert!(
+        image.fault_entries.len() >= 10,
+        "expected >= 10 ARM32 FaultFastmem entries across 3 non-loop functions, got {}",
+        image.fault_entries.len()
+    );
+    let code = image.code_bytes();
+    let mut dec = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
+    for &(fault_off, cold_off) in &image.fault_entries {
+        dec.set_ip(fault_off as u64);
+        dec.set_position(fault_off as usize).unwrap();
+        let insn = dec.decode();
+        let len = insn.len();
+        assert!(
+            (5..=8).contains(&len),
+            "ARM32 fault insn at 0x{fault_off:X} has length {len} outside 5..=8"
+        );
+        assert!(
+            (fault_off as usize & 7) + len <= 8,
+            "ARM32 fault insn at 0x{fault_off:X} (len {len}) crosses 8-byte qword boundary"
+        );
+        assert_eq!(
+            code[cold_off as usize], 0xE8,
+            "ARM32 cold stub at 0x{cold_off:X} must begin with 5-byte call rel32 to FaultBackpatch"
+        );
     }
 }

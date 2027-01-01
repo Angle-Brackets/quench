@@ -270,6 +270,7 @@ pub(crate) enum StubId {
     ShiftLsrC,
     ShiftAsrC,
     ShiftRorC,
+    FaultBackpatch,
 }
 
 pub(crate) struct RuntimeStubs {
@@ -292,6 +293,7 @@ pub(crate) struct RuntimeStubs {
     pub(crate) shift_lsr_c: usize,
     pub(crate) shift_asr_c: usize,
     pub(crate) shift_ror_c: usize,
+    pub(crate) fault_backpatch: usize,
 }
 
 impl RuntimeStubs {
@@ -315,6 +317,7 @@ impl RuntimeStubs {
             StubId::ShiftLsrC => self.shift_lsr_c,
             StubId::ShiftAsrC => self.shift_asr_c,
             StubId::ShiftRorC => self.shift_ror_c,
+            StubId::FaultBackpatch => self.fault_backpatch,
         }
     }
 }
@@ -966,6 +969,48 @@ pub(crate) fn emit_runtime_stubs_for(
     buf.patch(ror_z, a64::cbz32(17, p_ret as i32 - ror_z as i32));
     buf.emit(a64::ret());
 
+    // 11. FaultFastmem cold-stub backpatch trampoline.
+    //     Entry: x30 = cold_slow_pc (= cold_fault_pc + 8), x17 = original caller x30.
+    //     Saves x0..x17, NZCV, FPCR, cold_slow_pc, and q0..q31 (never touches x18),
+    //     restores host FPCR before calling `fault_backpatch_helper(cold_fault_pc, cold_slow_pc)`,
+    //     restores guest state, and branches to cold_slow_pc via x17.
+    let fault_backpatch = buf.pos();
+    buf.emit(a64::sub64_imm(SP, SP, 688, false));
+    for pair in 0..9u8 {
+        let r = pair * 2;
+        buf.emit(a64::stp64_off(r, r + 1, SP, (pair as i16) * 16));
+    }
+    buf.emit(a64::mrs_nzcv(16));
+    buf.emit(a64::stp64_off(30, 16, SP, 144));
+    buf.emit(a64::mrs_fpcr(16));
+    buf.emit(a64::str64_uoff(16, SP, 160));
+    for pair in 0..16u8 {
+        let q = pair * 2;
+        buf.emit(a64::stp_q_off(q, q + 1, SP, 176 + (pair as i16) * 32));
+    }
+    buf.emit(a64::ldr64_uoff(16, 19, abi.host_fpcr));
+    buf.emit(a64::msr_fpcr(16));
+    buf.emit(a64::mov64(1, 30));
+    buf.emit(a64::sub64_imm(0, 30, 8, false));
+    buf.emit(a64::ldr64_uoff(16, 19, abi.fn_fault_backpatch));
+    buf.emit(a64::blr(16));
+    buf.emit(a64::ldr64_uoff(16, SP, 160));
+    buf.emit(a64::msr_fpcr(16));
+    for pair in 0..16u8 {
+        let q = pair * 2;
+        buf.emit(a64::ldp_q_off(q, q + 1, SP, 176 + (pair as i16) * 32));
+    }
+    buf.emit(a64::ldp64_off(17, 16, SP, 144));
+    buf.emit(a64::msr_nzcv(16));
+    buf.emit(a64::ldr64_uoff(30, SP, 136));
+    for pair in 0..8u8 {
+        let r = pair * 2;
+        buf.emit(a64::ldp64_off(r, r + 1, SP, (pair as i16) * 16));
+    }
+    buf.emit(a64::ldr64_uoff(16, SP, 128));
+    buf.emit(a64::add64_imm(SP, SP, 688, false));
+    buf.emit(a64::br(17));
+
     RuntimeStubs {
         enter,
         sync_out,
@@ -986,6 +1031,7 @@ pub(crate) fn emit_runtime_stubs_for(
         shift_lsr_c,
         shift_asr_c,
         shift_ror_c,
+        fault_backpatch,
     }
 }
 

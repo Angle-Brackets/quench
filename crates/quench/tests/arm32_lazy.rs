@@ -2586,6 +2586,8 @@ fn no_stale_check_panics_on_modified_aot() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn arm32_lazy_fault_fastmem_mmio_and_slab_reclaim() {
+    use quench::fault_stats;
+
     let mut ov1 = Builder::new(OVERLAY_BASE);
     // ldr r0, [r1]; str r0, [r1, #4]; add r0, r0, #1; bx lr
     ov1.arm(0xE591_0000);
@@ -2619,11 +2621,29 @@ fn arm32_lazy_fault_fastmem_mmio_and_slab_reclaim() {
         m.ctx.read_pages = a.base_ptr() as *const *mut u8;
         m.ctx.write_pages = a.base_ptr() as *const *mut u8;
     }
-    m.ctx.r[1] = SLOW_BASE;
-    assert!(m.run_pc(&loaded, OVERLAY_BASE, 100_000));
-    assert_eq!(m.ctx.exit, EXIT_NONE);
-    assert_eq!(m.ctx.r[0], 0x101);
-    assert_eq!(&m.host.slow[4..8], &0x100u32.to_le_bytes());
+    let before = fault_stats();
+    for _ in 0..16 {
+        m.ctx.r[1] = SLOW_BASE;
+        assert!(m.run_pc(&loaded, OVERLAY_BASE, 100_000));
+        assert_eq!(m.ctx.exit, EXIT_NONE);
+        assert_eq!(m.ctx.r[0], 0x101);
+        assert_eq!(&m.host.slow[4..8], &0x100u32.to_le_bytes());
+    }
+    let mid = fault_stats();
+    assert!(
+        mid.backpatched_sites > before.backpatched_sites,
+        "expected lazy FaultFastmem slab sites to backpatch: {before:?} -> {mid:?}"
+    );
+    for _ in 0..500 {
+        m.ctx.r[1] = SLOW_BASE;
+        assert!(m.run_pc(&loaded, OVERLAY_BASE, 100_000));
+        assert_eq!(m.ctx.r[0], 0x101);
+    }
+    let after = fault_stats();
+    assert!(
+        after.handled_faults - mid.handled_faults < 64,
+        "expected ~0 additional signals after lazy slab backpatch"
+    );
 
     // Overwrite overlay in fastmem, invalidate (reclaims slab), and re-run lazily.
     arena_shared

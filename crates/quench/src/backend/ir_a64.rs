@@ -5409,7 +5409,7 @@ impl IrA64Emitter<'_> {
             ColdKind::Read { width: IrWidth::W64, .. }
             | ColdKind::ReadFp { double: true, .. } => 16 + vmla_ovh,
             _ => 8 + vmla_ovh,
-        } + if stub.preserve_temps { 6 } else { 0 };
+        } + if stub.preserve_temps { 6 } else { 0 } + if stub.fault_word.is_some() { 2 } else { 0 };
         self.cold_words_est += est;
         self.sc.cold_stubs.push(stub);
     }
@@ -5456,6 +5456,9 @@ impl IrA64Emitter<'_> {
                 self.sc
                     .fault_entries
                     .push(((fw * 4) as u32, (here * 4) as u32));
+                // 8-byte cold-stub head: `FaultBackpatch` receives `cold_slow_pc = cold_fault_pc + 8`.
+                self.sc.buf.emit(a64::mov64(17, 30));
+                self.stub_call_raw(StubId::FaultBackpatch);
             }
             if let Some((br_patch, br_kind)) = stub.branch_patch {
                     let br_delta = here as i32 - br_patch as i32;

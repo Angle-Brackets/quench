@@ -273,6 +273,7 @@ pub(crate) enum StubId {
     ShiftAsrC,
     ShiftRorC,
     StaleCheck,
+    FaultBackpatch,
 }
 
 pub(crate) struct RuntimeStubs {
@@ -297,6 +298,7 @@ pub(crate) struct RuntimeStubs {
     pub(crate) shift_asr_c: usize,
     pub(crate) shift_ror_c: usize,
     pub(crate) stale_check: usize,
+    pub(crate) fault_backpatch: usize,
 }
 
 impl RuntimeStubs {
@@ -322,6 +324,7 @@ impl RuntimeStubs {
             StubId::ShiftAsrC => self.shift_asr_c,
             StubId::ShiftRorC => self.shift_ror_c,
             StubId::StaleCheck => self.stale_check,
+            StubId::FaultBackpatch => self.fault_backpatch,
         }
     }
 }
@@ -1150,6 +1153,47 @@ pub(crate) fn emit_runtime_stubs_for(
     buf.patch_rel8(j_not_stale, buf.pos());
     buf.ret();
 
+    // 12. FaultFastmem cold-stub backpatch trampoline.
+    //     Entered via `call` (5 bytes) at the head of each cold fault stub (`[rsp]` = cold_slow_pc,
+    //     `RSP % 16 == 8`). Saves all caller-saved GPRs, RFLAGS, and XMM0..15, calls
+    //     `fault_backpatch_helper(cold_fault_pc, cold_slow_pc)`, restores everything, and returns
+    //     into `cold_slow_pc`.
+    let fault_backpatch = buf.pos();
+    buf.pushfq();
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 336);
+    buf.str_r64_mem(RAX, RSP, 0);
+    buf.str_r64_mem(RCX, RSP, 8);
+    buf.str_r64_mem(RDX, RSP, 16);
+    buf.str_r64_mem(RDI, RSP, 24);
+    buf.str_r64_mem(RSI, RSP, 32);
+    buf.str_r64_mem(R8, RSP, 40);
+    buf.str_r64_mem(R9, RSP, 48);
+    buf.str_r64_mem(R10, RSP, 56);
+    buf.str_r64_mem(R11, RSP, 64);
+    for xmm in 0..16u8 {
+        buf.movups_store(RSP, 80 + (xmm as i32) * 16, xmm);
+    }
+    buf.ldr_r64_mem(RSI, RSP, 344);
+    buf.lea_r64_mem(RDI, RSI, -5);
+    emit_restore_host_mxcsr_for(buf, abi);
+    buf.call_mem64(RBX, abi.fn_fault_backpatch as i32);
+    emit_sync_mxcsr_from_fpscr_for(buf, abi);
+    for xmm in 0..16u8 {
+        buf.movups_load(xmm, RSP, 80 + (xmm as i32) * 16);
+    }
+    buf.ldr_r64_mem(RAX, RSP, 0);
+    buf.ldr_r64_mem(RCX, RSP, 8);
+    buf.ldr_r64_mem(RDX, RSP, 16);
+    buf.ldr_r64_mem(RDI, RSP, 24);
+    buf.ldr_r64_mem(RSI, RSP, 32);
+    buf.ldr_r64_mem(R8, RSP, 40);
+    buf.ldr_r64_mem(R9, RSP, 48);
+    buf.ldr_r64_mem(R10, RSP, 56);
+    buf.ldr_r64_mem(R11, RSP, 64);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 336);
+    buf.popfq();
+    buf.ret();
+
     RuntimeStubs {
         enter,
         sync_out,
@@ -1172,6 +1216,7 @@ pub(crate) fn emit_runtime_stubs_for(
         shift_asr_c,
         shift_ror_c,
         stale_check,
+        fault_backpatch,
     }
 }
 

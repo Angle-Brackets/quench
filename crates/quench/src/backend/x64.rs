@@ -178,16 +178,21 @@ impl X64Buf {
     }
 
     #[inline(always)]
-    fn disp_encoding(base: u8, disp: i32) -> (u8, u8) {
+    fn disp_encoding_min(base: u8, disp: i32, min_disp_len: u8) -> (u8, u8) {
         // RBP (5) and R13 (13) with mod=00 encode [rip+disp32] / SIB disp32-without-base,
         // so disp == 0 must use mod=01 with disp8=0.
-        if disp == 0 && (base & 7) != 5 {
+        if disp == 0 && (base & 7) != 5 && min_disp_len == 0 {
             (0b00, 0)
-        } else if i8::try_from(disp).is_ok() {
+        } else if i8::try_from(disp).is_ok() && min_disp_len <= 1 {
             (0b01, 1)
         } else {
             (0b10, 4)
         }
+    }
+
+    #[inline(always)]
+    fn disp_encoding(base: u8, disp: i32) -> (u8, u8) {
+        Self::disp_encoding_min(base, disp, 0)
     }
 
     #[inline(always)]
@@ -256,6 +261,30 @@ impl X64Buf {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
+    fn emit_mem_min_disp(
+        &mut self,
+        prefix: Option<u8>,
+        w: bool,
+        op1: u8,
+        op2: Option<u8>,
+        reg: u8,
+        base: u8,
+        disp: i32,
+        force_rex: bool,
+        min_disp_len: u8,
+    ) {
+        self.emit_prefix_and_op(prefix, w, reg, 0, base, force_rex, op1, op2);
+        let (mod_bits, disp_len) = Self::disp_encoding_min(base, disp, min_disp_len);
+        self.bytes.push(Self::modrm(mod_bits, reg, base));
+        if (base & 7) == 4 {
+            // RSP (4) or R12 (12): rm=4 requires SIB 0x24 (index=4 [none], base=4).
+            self.bytes.push(0x24);
+        }
+        self.emit_disp(disp_len, disp);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn emit_mem(
         &mut self,
         prefix: Option<u8>,
@@ -267,13 +296,37 @@ impl X64Buf {
         disp: i32,
         force_rex: bool,
     ) {
-        self.emit_prefix_and_op(prefix, w, reg, 0, base, force_rex, op1, op2);
-        let (mod_bits, disp_len) = Self::disp_encoding(base, disp);
-        self.bytes.push(Self::modrm(mod_bits, reg, base));
-        if (base & 7) == 4 {
-            // RSP (4) or R12 (12): rm=4 requires SIB 0x24 (index=4 [none], base=4).
-            self.bytes.push(0x24);
-        }
+        self.emit_mem_min_disp(prefix, w, op1, op2, reg, base, disp, force_rex, 0);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sib_min_disp(
+        &mut self,
+        prefix: Option<u8>,
+        w: bool,
+        op1: u8,
+        op2: Option<u8>,
+        reg: u8,
+        base: u8,
+        idx: u8,
+        scale: u8,
+        disp: i32,
+        force_rex: bool,
+        min_disp_len: u8,
+    ) {
+        debug_assert_ne!(idx, RSP, "SIB index cannot be RSP (encoding 4 means no index)");
+        let ss = match scale {
+            1 => 0b00,
+            2 => 0b01,
+            4 => 0b10,
+            8 => 0b11,
+            _ => panic!("invalid x86_64 SIB scale {scale} (expected 1, 2, 4, or 8)"),
+        };
+        self.emit_prefix_and_op(prefix, w, reg, idx, base, force_rex, op1, op2);
+        let (mod_bits, disp_len) = Self::disp_encoding_min(base, disp, min_disp_len);
+        self.bytes.push(Self::modrm(mod_bits, reg, 4));
+        self.bytes.push(Self::sib(ss, idx, base));
         self.emit_disp(disp_len, disp);
     }
 
@@ -292,19 +345,7 @@ impl X64Buf {
         disp: i32,
         force_rex: bool,
     ) {
-        debug_assert_ne!(idx, RSP, "SIB index cannot be RSP (encoding 4 means no index)");
-        let ss = match scale {
-            1 => 0b00,
-            2 => 0b01,
-            4 => 0b10,
-            8 => 0b11,
-            _ => panic!("invalid x86_64 SIB scale {scale} (expected 1, 2, 4, or 8)"),
-        };
-        self.emit_prefix_and_op(prefix, w, reg, idx, base, force_rex, op1, op2);
-        let (mod_bits, disp_len) = Self::disp_encoding(base, disp);
-        self.bytes.push(Self::modrm(mod_bits, reg, 4));
-        self.bytes.push(Self::sib(ss, idx, base));
-        self.emit_disp(disp_len, disp);
+        self.emit_sib_min_disp(prefix, w, op1, op2, reg, base, idx, scale, disp, force_rex, 0);
     }
 
     #[inline]
@@ -604,6 +645,51 @@ impl X64Buf {
         self.emit_sib(Some(0x66), false, 0x89, None, src, base, idx, scale, disp, false);
     }
 
+    // Forced-displacement variants (5..=8 bytes when REX is emitted, e.g. base = R12)
+    // for atomic FaultFastmem backpatching.
+    pub fn ldr_r64_mem_d32(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem_min_disp(None, true, 0x8B, None, dst, base, disp, false, 4);
+    }
+    pub fn str_r64_mem_d32(&mut self, src: u8, base: u8, disp: i32) {
+        self.emit_mem_min_disp(None, true, 0x89, None, src, base, disp, false, 4);
+    }
+    pub fn ldr_r32_mem_d32(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_mem_min_disp(None, false, 0x8B, None, dst, base, disp, false, 4);
+    }
+    pub fn str_r32_mem_d32(&mut self, src: u8, base: u8, disp: i32) {
+        self.emit_mem_min_disp(None, false, 0x89, None, src, base, disp, false, 4);
+    }
+    pub fn ldr_r64_sib_d8(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(None, true, 0x8B, None, dst, base, idx, scale, disp, false, 1);
+    }
+    pub fn str_r64_sib_d8(&mut self, src: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(None, true, 0x89, None, src, base, idx, scale, disp, false, 1);
+    }
+    pub fn ldr_r32_sib_d8(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(None, false, 0x8B, None, dst, base, idx, scale, disp, false, 1);
+    }
+    pub fn str_r32_sib_d8(&mut self, src: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(None, false, 0x89, None, src, base, idx, scale, disp, false, 1);
+    }
+    pub fn ldr_u8_sib_d8(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(None, false, 0x0F, Some(0xB6), dst, base, idx, scale, disp, false, 1);
+    }
+    pub fn ldr_s8_sib_d8(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(None, false, 0x0F, Some(0xBE), dst, base, idx, scale, disp, false, 1);
+    }
+    pub fn ldr_u16_sib_d8(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(None, false, 0x0F, Some(0xB7), dst, base, idx, scale, disp, false, 1);
+    }
+    pub fn ldr_s16_sib_d8(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(None, false, 0x0F, Some(0xBF), dst, base, idx, scale, disp, false, 1);
+    }
+    pub fn str_r8_sib_d8(&mut self, src: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(None, false, 0x88, None, src, base, idx, scale, disp, src >= 4, 1);
+    }
+    pub fn str_r16_sib_d8(&mut self, src: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.emit_sib_min_disp(Some(0x66), false, 0x89, None, src, base, idx, scale, disp, false, 1);
+    }
+
     pub fn lea_r64_sib(&mut self, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) {
         self.emit_sib(None, true, 0x8D, None, dst, base, idx, scale, disp, false);
     }
@@ -833,6 +919,22 @@ impl X64Buf {
 
     pub fn movsd_store(&mut self, base: u8, disp: i32, xmm: u8) {
         self.emit_mem(Some(0xF2), false, 0x0F, Some(0x11), xmm, base, disp, false);
+    }
+
+    pub fn movss_load_d8(&mut self, xmm: u8, base: u8, disp: i32) {
+        self.emit_mem_min_disp(Some(0xF3), false, 0x0F, Some(0x10), xmm, base, disp, false, 1);
+    }
+
+    pub fn movss_store_d8(&mut self, base: u8, disp: i32, xmm: u8) {
+        self.emit_mem_min_disp(Some(0xF3), false, 0x0F, Some(0x11), xmm, base, disp, false, 1);
+    }
+
+    pub fn movsd_load_d8(&mut self, xmm: u8, base: u8, disp: i32) {
+        self.emit_mem_min_disp(Some(0xF2), false, 0x0F, Some(0x10), xmm, base, disp, false, 1);
+    }
+
+    pub fn movsd_store_d8(&mut self, base: u8, disp: i32, xmm: u8) {
+        self.emit_mem_min_disp(Some(0xF2), false, 0x0F, Some(0x11), xmm, base, disp, false, 1);
     }
 
     pub fn addss(&mut self, dst: u8, src: u8) {

@@ -330,6 +330,8 @@ pub struct Ppc32ExecContext {
     pub ir_spill: [u64; 8],                // 1544..1608
     pub soft_fma_args: [u64; 6],           // 1608..1656
     pub enter_rsp: usize,                  // 1656..1664 (align(16))
+    pub fn_fault_backpatch: usize,         // 1664..1672
+    pub _pad_fault: usize,                 // 1672..1680 (align(16))
 }
 
 /// Fixed byte offsets inside [`Ppc32ExecContext`] and [`Ppc32Context`] used
@@ -394,6 +396,7 @@ pub mod offsets {
     pub const IR_SPILL: u16 = 1544;
     pub const SOFT_FMA_ARGS: u16 = 1608;
     pub const ENTER_RSP: u16 = 1656;
+    pub const FN_FAULT_BACKPATCH: u16 = 1664;
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -465,7 +468,8 @@ const _: () = {
     assert!(offset_of!(Ppc32ExecContext, ir_spill) == offsets::IR_SPILL as usize);
     assert!(offset_of!(Ppc32ExecContext, soft_fma_args) == offsets::SOFT_FMA_ARGS as usize);
     assert!(offset_of!(Ppc32ExecContext, enter_rsp) == offsets::ENTER_RSP as usize);
-    assert!(std::mem::size_of::<Ppc32ExecContext>() == 1664);
+    assert!(offset_of!(Ppc32ExecContext, fn_fault_backpatch) == offsets::FN_FAULT_BACKPATCH as usize);
+    assert!(std::mem::size_of::<Ppc32ExecContext>() == 1680);
 };
 
 // ---------------------------------------------------------------------------

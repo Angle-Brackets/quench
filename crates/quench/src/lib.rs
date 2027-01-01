@@ -32,9 +32,9 @@ pub use binary::{
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 pub use runtime::FastmemArena;
 pub use runtime::{
-    call_original, call_original_ppc32, CacheHeader, CodeReader, CompileOptions, CompiledImage,
-    ExecBuffer, ExecContext, ICacheSlot, JitSlab, LazyConfig, LazyStats, LoadedModule, MemoryMode,
-    OverrideFn, PluginState, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_FAULT,
+    call_original, call_original_ppc32, fault_stats, CacheHeader, CodeReader, CompileOptions,
+    CompiledImage, ExecBuffer, ExecContext, FaultStats, ICacheSlot, JitSlab, LazyConfig,
+    LazyStats, LoadedModule, MemoryMode, OverrideFn, PluginState, CACHE_FLAG_FASTMEM, CACHE_FLAG_FASTMEM_FAULT,
     CACHE_FLAG_FASTMEM_MASKED, CACHE_FLAG_KNOWN_MASK, CACHE_FLAG_NO_BUDGET, CACHE_FLAG_NO_STALE,
     CACHE_FLAG_NO_VERIFY_RET, CACHE_FLAG_PPC_MSR_FP, CACHE_FLAG_X64_FMA3, CACHE_MAGIC,
     DEFAULT_MAX_INSNS_PER_FN, DEFAULT_MAX_SLABS, DEFAULT_MAX_SPAN_BYTES, DEFAULT_SLAB_BYTES,

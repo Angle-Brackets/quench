@@ -5162,3 +5162,143 @@ fn ppc32_fault_fastmem_helpers_psq_and_dcbz() {
     assert!(mmio.reads >= 4);
     assert!(mmio.writes >= 12);
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn ppc32_fault_fastmem_backpatch_mmio_and_gather_pipe() {
+    use quench::fault_stats;
+
+    const MMIO: u32 = 0xCC00_1000;
+    const GP: u32 = 0xCC00_8000;
+    let mut b = PpcBuilder::new(BASE);
+    // r3 = iters, r4 = MMIO, r5 = GP, r6 = acc
+    b.emit(d_form(14, 6, 0, 0)); // li r6, 0
+    b.emit(mtspr(SPR_CTR, 3)); // mtctr r3
+    let top = b.addr();
+    b.emit(d_form(40, 7, 4, 0x0E)); // lhz r7, 0x0E(r4)
+    b.emit(x_form(31, 6, 6, 7, 266, false)); // add r6, r6, r7
+    b.emit(d_form(36, 6, 4, 0x10)); // stw r6, 0x10(r4)
+    b.emit(d_form(48, 1, 4, 0x14)); // lfs f1, 0x14(r4)
+    b.emit(d_form(52, 1, 4, 0x18)); // stfs f1, 0x18(r4)
+    b.emit(d_form(36, 7, 5, 0)); // stw r7, 0(r5) -> gather pipe
+    let j_bdnz = b.emit(0);
+    b.patch(j_bdnz, b_form(16, 0, j_bdnz, top, false, false)); // bdnz top
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(seg.clone(), vec![(BASE, SeedSource::Entry)]);
+    let image = compile_ppc32_program(
+        0x55AA_9999,
+        seg.hash(),
+        &prog,
+        &[],
+        CompileOptions::fault_fastmem(),
+        |_, _| {},
+    );
+    let loaded = image.into_loaded_exec().expect("into_loaded_exec");
+
+    struct State {
+        mmio: [u8; 0x40],
+        gp_buf: [u8; 64],
+        gp_ptr: *mut u8,
+        gp_base: *mut u8,
+        gp_words: u32,
+        reads: usize,
+        writes: usize,
+    }
+    unsafe extern "C" fn r16(ctx: *mut Ppc32Context, addr: u32) -> u16 {
+        let s = unsafe { &mut *((*ctx).user as *mut State) };
+        s.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 2 <= s.mmio.len())
+            .map_or(0, |o| u16::from_be_bytes([s.mmio[o as usize], s.mmio[o as usize + 1]]))
+    }
+    unsafe extern "C" fn r32(ctx: *mut Ppc32Context, addr: u32) -> u32 {
+        let s = unsafe { &mut *((*ctx).user as *mut State) };
+        s.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 4 <= s.mmio.len())
+            .map_or(0, |o| u32::from_be_bytes(s.mmio[o as usize..o as usize + 4].try_into().unwrap()))
+    }
+    unsafe extern "C" fn w32(ctx: *mut Ppc32Context, addr: u32, v: u32) {
+        let s = unsafe { &mut *((*ctx).user as *mut State) };
+        s.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 4 <= s.mmio.len()) {
+            s.mmio[o as usize..o as usize + 4].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    unsafe extern "C" fn flush_gp(user: *mut c_void) {
+        let s = unsafe { &mut *(user as *mut State) };
+        let used = unsafe { s.gp_ptr.offset_from(s.gp_base) as usize };
+        s.gp_words += (used / 4) as u32;
+        s.gp_ptr = s.gp_base;
+    }
+    static H: Ppc32Host = Ppc32Host {
+        read8: cb_read8,
+        read16: r16,
+        read32: r32,
+        write8: cb_write8,
+        write16: cb_write16,
+        write32: w32,
+        interpret: cb_interpret,
+        lookup: cb_lookup,
+    };
+
+    let run = |module: &LoadedModule, iters: u32| {
+        let arena = FastmemArena::new_4gb().unwrap();
+        let mut st = Box::new(State {
+            mmio: [0u8; 0x40],
+            gp_buf: [0u8; 64],
+            gp_ptr: null_mut(),
+            gp_base: null_mut(),
+            gp_words: 0,
+            reads: 0,
+            writes: 0,
+        });
+        st.gp_base = st.gp_buf.as_mut_ptr();
+        st.gp_ptr = st.gp_base;
+        st.mmio[0x0E..0x10].copy_from_slice(&5u16.to_be_bytes());
+        st.mmio[0x14..0x18].copy_from_slice(&2.25f32.to_bits().to_be_bytes());
+
+        let mut ctx = Ppc32Context::gekko_default();
+        ctx.r[3] = iters;
+        ctx.r[4] = MMIO;
+        ctx.r[5] = GP;
+        ctx.lr = RETURN;
+        ctx.budget = 1_000_000;
+        ctx.read_pages = arena.base_ptr() as *const *mut u8;
+        ctx.write_pages = arena.base_ptr() as *const *mut u8;
+        ctx.gather_pipe_ptr = &mut st.gp_ptr;
+        ctx.gather_pipe_base = &mut st.gp_base;
+        ctx.gather_pipe_flush = Some(flush_gp);
+        ctx.gather_pipe_user = (&mut *st as *mut State).cast::<c_void>();
+        ctx.host = &H;
+        ctx.user = (&mut *st as *mut State).cast::<c_void>();
+        assert!(unsafe { module.enter_pc_ppc32(&mut ctx, BASE) });
+        assert_eq!(ctx.exit, EXIT_NONE);
+        assert_eq!(ctx.r[6], iters * 5);
+        assert_eq!(u32::from_be_bytes(st.mmio[0x10..0x14].try_into().unwrap()), iters * 5);
+        assert_eq!(
+            u32::from_be_bytes(st.mmio[0x18..0x1C].try_into().unwrap()),
+            2.25f32.to_bits()
+        );
+        let tail_words = unsafe { st.gp_ptr.offset_from(st.gp_base) as usize } / 4;
+        assert_eq!(st.gp_words + tail_words as u32, iters);
+        assert_eq!(st.reads, iters as usize * 2);
+        assert_eq!(st.writes, iters as usize * 2);
+    };
+
+    let before = fault_stats();
+    run(&loaded, 100);
+    let mid = fault_stats();
+    assert!(mid.handled_faults > before.handled_faults);
+    assert!(mid.backpatched_sites > before.backpatched_sites);
+
+    run(&loaded, 1_000);
+    let after = fault_stats();
+    let delta = after.handled_faults - mid.handled_faults;
+    assert!(
+        delta < 64,
+        "expected ~0 additional signals across 5,000 backpatched PPC32 MMIO/GP accesses, got {delta}"
+    );
+}

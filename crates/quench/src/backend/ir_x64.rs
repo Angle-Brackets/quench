@@ -1401,8 +1401,15 @@ fn compile_ir_into_chunk(
         reg_alloc,
         cg,
     );
-    if has_loop {
-        let pad = (32 - (chunk.code.len() & 31)) & 31;
+    let align = if has_loop {
+        32
+    } else if !cg.fault_entries.is_empty() {
+        8
+    } else {
+        0
+    };
+    if align != 0 {
+        let pad = (align - (chunk.code.len() & (align - 1))) & (align - 1);
         if pad != 0 {
             chunk.code.resize(chunk.code.len() + pad, 0x90);
         }
@@ -8516,14 +8523,30 @@ impl<'a> FnEmitter<'a> {
                 (base_r, b_own)
             };
             let fault_pos = self.buf.pos();
-            match (width, signed) {
-                (IrWidth::W8, true) => self.buf.ldr_s8_sib(dst_r, R12, ea.0, 1, 0),
-                (IrWidth::W8, false) => self.buf.ldr_u8_sib(dst_r, R12, ea.0, 1, 0),
-                (IrWidth::W16, true) => self.buf.ldr_s16_sib(dst_r, R12, ea.0, 1, 0),
-                (IrWidth::W16, false) => self.buf.ldr_u16_sib(dst_r, R12, ea.0, 1, 0),
-                (IrWidth::W32, _) => self.buf.ldr_r32_sib(dst_r, R12, ea.0, 1, 0),
-                (IrWidth::W64, _) => self.buf.ldr_r64_sib(dst_r, R12, ea.0, 1, 0),
+            if is_fault {
+                match (width, signed) {
+                    (IrWidth::W8, true) => self.buf.ldr_s8_sib_d8(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W8, false) => self.buf.ldr_u8_sib_d8(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W16, true) => self.buf.ldr_s16_sib_d8(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W16, false) => self.buf.ldr_u16_sib_d8(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W32, _) => self.buf.ldr_r32_sib_d8(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W64, _) => self.buf.ldr_r64_sib_d8(dst_r, R12, ea.0, 1, 0),
+                }
+            } else {
+                match (width, signed) {
+                    (IrWidth::W8, true) => self.buf.ldr_s8_sib(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W8, false) => self.buf.ldr_u8_sib(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W16, true) => self.buf.ldr_s16_sib(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W16, false) => self.buf.ldr_u16_sib(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W32, _) => self.buf.ldr_r32_sib(dst_r, R12, ea.0, 1, 0),
+                    (IrWidth::W64, _) => self.buf.ldr_r64_sib(dst_r, R12, ea.0, 1, 0),
+                }
             }
+            let fault_pos = if is_fault {
+                align_fault_insn_8b(&mut self.buf, fault_pos)
+            } else {
+                fault_pos
+            };
             if ea.1 && ea.0 != dst_r {
                 self.free_temp_gpr(ea.0);
             }
@@ -8735,12 +8758,26 @@ impl<'a> FnEmitter<'a> {
                 self.read_vreg(src, width, 1 << ea.0, cg)
             };
             let fault_pos = self.buf.pos();
-            match width {
-                IrWidth::W8 => self.buf.str_r8_sib(val_r, R12, ea.0, 1, 0),
-                IrWidth::W16 => self.buf.str_r16_sib(val_r, R12, ea.0, 1, 0),
-                IrWidth::W32 => self.buf.str_r32_sib(val_r, R12, ea.0, 1, 0),
-                IrWidth::W64 => self.buf.str_r64_sib(val_r, R12, ea.0, 1, 0),
+            if is_fault {
+                match width {
+                    IrWidth::W8 => self.buf.str_r8_sib_d8(val_r, R12, ea.0, 1, 0),
+                    IrWidth::W16 => self.buf.str_r16_sib_d8(val_r, R12, ea.0, 1, 0),
+                    IrWidth::W32 => self.buf.str_r32_sib_d8(val_r, R12, ea.0, 1, 0),
+                    IrWidth::W64 => self.buf.str_r64_sib_d8(val_r, R12, ea.0, 1, 0),
+                }
+            } else {
+                match width {
+                    IrWidth::W8 => self.buf.str_r8_sib(val_r, R12, ea.0, 1, 0),
+                    IrWidth::W16 => self.buf.str_r16_sib(val_r, R12, ea.0, 1, 0),
+                    IrWidth::W32 => self.buf.str_r32_sib(val_r, R12, ea.0, 1, 0),
+                    IrWidth::W64 => self.buf.str_r64_sib(val_r, R12, ea.0, 1, 0),
+                }
             }
+            let fault_pos = if is_fault {
+                align_fault_insn_8b(&mut self.buf, fault_pos)
+            } else {
+                fault_pos
+            };
             if is_fault {
                 self.cold_fault.push(ColdFaultMem {
                     fault_pos,
@@ -8847,8 +8884,37 @@ impl<'a> FnEmitter<'a> {
                 self.free_temp_gpr(base_r);
             }
             self.buf.alu_r64_r64(X64Alu::Add, t, R12);
-            let fault_pos = self.buf.pos();
-            emit_fp_load_from_ptr(&mut self.buf, XMM0, t, 0, double, big_endian, t);
+            let fault_pos = if is_fault {
+                if big_endian {
+                    if double {
+                        let fp = self.buf.pos();
+                        self.buf.ldr_r64_mem_d32(t, t, 0);
+                        let fp = align_fault_insn_8b(&mut self.buf, fp);
+                        self.buf.bswap_r64(t);
+                        self.buf.movq_xmm_r64(XMM0, t);
+                        fp
+                    } else {
+                        let fp = self.buf.pos();
+                        self.buf.ldr_r32_mem_d32(t, t, 0);
+                        let fp = align_fault_insn_8b(&mut self.buf, fp);
+                        self.buf.bswap_r32(t);
+                        self.buf.movd_xmm_r32(XMM0, t);
+                        fp
+                    }
+                } else {
+                    let fp = self.buf.pos();
+                    if double {
+                        self.buf.movsd_load_d8(XMM0, t, 0);
+                    } else {
+                        self.buf.movss_load_d8(XMM0, t, 0);
+                    }
+                    align_fault_insn_8b(&mut self.buf, fp)
+                }
+            } else {
+                let fp = self.buf.pos();
+                emit_fp_load_from_ptr(&mut self.buf, XMM0, t, 0, double, big_endian, t);
+                fp
+            };
             if is_fault {
                 self.cold_fault.push(ColdFaultMem {
                     fault_pos,
@@ -8947,21 +9013,48 @@ impl<'a> FnEmitter<'a> {
                     self.buf.movq_r64_xmm(scratch, xmm);
                     self.buf.bswap_r64(scratch);
                     let fp = self.buf.pos();
-                    self.buf.str_r64_mem(scratch, t, 0);
+                    if is_fault {
+                        self.buf.str_r64_mem_d32(scratch, t, 0);
+                    } else {
+                        self.buf.str_r64_mem(scratch, t, 0);
+                    }
+                    let fp = if is_fault {
+                        align_fault_insn_8b(&mut self.buf, fp)
+                    } else {
+                        fp
+                    };
                     self.free_temp_gpr(scratch);
                     fp
                 } else {
                     self.buf.movd_r32_xmm(scratch, xmm);
                     self.buf.bswap_r32(scratch);
                     let fp = self.buf.pos();
-                    self.buf.str_r32_mem(scratch, t, 0);
+                    if is_fault {
+                        self.buf.str_r32_mem_d32(scratch, t, 0);
+                    } else {
+                        self.buf.str_r32_mem(scratch, t, 0);
+                    }
+                    let fp = if is_fault {
+                        align_fault_insn_8b(&mut self.buf, fp)
+                    } else {
+                        fp
+                    };
                     self.free_temp_gpr(scratch);
                     fp
                 }
             } else {
                 let fp = self.buf.pos();
-                emit_fp_store_to_ptr(&mut self.buf, t, 0, xmm, double, false, t);
-                fp
+                if is_fault {
+                    if double {
+                        self.buf.movsd_store_d8(t, 0, xmm);
+                    } else {
+                        self.buf.movss_store_d8(t, 0, xmm);
+                    }
+                    align_fault_insn_8b(&mut self.buf, fp)
+                } else {
+                    emit_fp_store_to_ptr(&mut self.buf, t, 0, xmm, double, false, t);
+                    fp
+                }
             };
             if is_fault {
                 self.cold_fault.push(ColdFaultMem {
@@ -9688,6 +9781,8 @@ impl<'a> FnEmitter<'a> {
             let cold_pos = self.buf.pos();
             self.fault_entries
                 .push((cf.fault_pos as u32, cold_pos as u32));
+            // 5-byte `call rel32`: return address is `cold_pos + 5` = `cold_slow_entry`.
+            self.stub_call(StubId::FaultBackpatch);
             let saved_slot = |reg: u8| -> Option<i32> {
                 match reg {
                     RAX => Some(0),
@@ -10469,6 +10564,25 @@ fn emit_mem_store(
         IrWidth::W32 => buf.str_r32_mem(val, base, disp),
         IrWidth::W64 => buf.str_r64_mem(val, base, disp),
     }
+}
+
+fn align_fault_insn_8b(buf: &mut X64Buf, fault_pos: usize) -> usize {
+    let end = buf.pos();
+    let len = end - fault_pos;
+    debug_assert!(
+        (5..=8).contains(&len),
+        "FaultFastmem instruction length {len} outside 5..=8 bytes"
+    );
+    let in_q = fault_pos & 7;
+    if in_q + len <= 8 {
+        return fault_pos;
+    }
+    let pad = 8 - in_q;
+    let new_pos = fault_pos + pad;
+    buf.bytes.resize(new_pos + len, 0);
+    buf.bytes.copy_within(fault_pos..end, new_pos);
+    buf.bytes[fault_pos..new_pos].fill(0x90);
+    new_pos
 }
 
 fn emit_fp_load_from_ptr(

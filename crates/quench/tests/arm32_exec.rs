@@ -2125,3 +2125,116 @@ fn arm32_fault_fastmem_mmio_straddle_cache_and_concurrent() {
     h1.join().expect("thread 1 panicked");
     h2.join().expect("thread 2 panicked");
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn arm32_fault_fastmem_backpatch_loop_and_concurrent() {
+    use quench::fault_stats;
+    use std::io::Cursor;
+
+    // r0 = iteration count, r1 = SLOW_BASE, r2 = accumulator.
+    let mut b = Builder::new(BASE);
+    let entry = b.addr();
+    b.arm(dp_imm(AL, OP_MOV, false, 0, 2, 0, 0)); // mov r2, #0
+    let loop_top = b.addr();
+    b.arm(0xE591_3000); // ldr r3, [r1, #0]
+    b.arm(dp_reg_imm(AL, OP_ADD, false, 2, 2, 3, LSL, 0)); // add r2, r2, r3
+    b.arm(0xE581_2004); // str r2, [r1, #4]
+    b.arm(0xED91_0A02); // vldr s0, [r1, #8]
+    b.arm(0xED81_0A03); // vstr s0, [r1, #12]
+    b.arm(dp_imm(AL, OP_SUB, true, 0, 0, 1, 0)); // subs r0, r0, #1
+    let j_back = b.arm(0);
+    b.patch_arm(j_back, b_cond(NE, j_back, loop_top));
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let (_image, loaded) = compile_loaded_with_opts(
+        b.bytes,
+        &[(entry, SeedSource::Entry)],
+        &[],
+        CompileOptions::fault_fastmem(),
+    );
+
+    let run_iters = |module: &LoadedModule, iters: u32| -> u32 {
+        let arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb");
+        let mut m = Machine::new();
+        m.host.slow[0..4].copy_from_slice(&7u32.to_le_bytes());
+        m.host.slow[8..12].copy_from_slice(&1.5f32.to_bits().to_le_bytes());
+        m.ctx.read_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.write_pages = arena.base_ptr() as *const *mut u8;
+        m.ctx.r[0] = iters;
+        m.ctx.r[1] = SLOW_BASE;
+        m.run(module, entry, 1_000_000);
+        assert_eq!(m.ctx.exit, EXIT_NONE);
+        assert_eq!(m.ctx.r[2], iters * 7);
+        assert_eq!(&m.host.slow[4..8], &(iters * 7).to_le_bytes());
+        assert_eq!(&m.host.slow[12..16], &1.5f32.to_bits().to_le_bytes());
+        assert_eq!(m.host.slow_reads, iters as u64 * 2);
+        assert_eq!(m.host.slow_writes, iters as u64 * 2);
+        m.ctx.r[2]
+    };
+
+    let before = fault_stats();
+    // 100 iterations x 4 MMIO sites = 400 accesses; each site backpatches on fault #4.
+    run_iters(&loaded, 100);
+    let mid = fault_stats();
+    assert!(
+        mid.handled_faults > before.handled_faults,
+        "expected initial FaultFastmem signals: {before:?} -> {mid:?}"
+    );
+    assert!(
+        mid.backpatched_sites > before.backpatched_sites,
+        "expected hot MMIO sites to be backpatched: {before:?} -> {mid:?}"
+    );
+
+    // Next 1,000 iterations = 4,000 MMIO accesses; all 4 sites are now direct branches.
+    run_iters(&loaded, 1_000);
+    let after = fault_stats();
+    let delta = after.handled_faults - mid.handled_faults;
+    assert!(
+        delta < 64,
+        "expected ~0 additional signals across 4,000 backpatched MMIO accesses, got {delta}"
+    );
+
+    // Concurrent 4-thread stress loading and backpatching from the same cache image.
+    let (img2, _m2) = compile_loaded_with_opts(
+        {
+            let mut b2 = Builder::new(BASE);
+            b2.arm(dp_imm(AL, OP_MOV, false, 0, 2, 0, 0));
+            let lt = b2.addr();
+            b2.arm(0xE591_3000);
+            b2.arm(dp_reg_imm(AL, OP_ADD, false, 2, 2, 3, LSL, 0));
+            b2.arm(0xE581_2004);
+            b2.arm(dp_imm(AL, OP_SUB, true, 0, 0, 1, 0));
+            let jb = b2.arm(0);
+            b2.patch_arm(jb, b_cond(NE, jb, lt));
+            b2.arm(0xE12F_FF1E);
+            b2.bytes
+        },
+        &[(BASE, SeedSource::Entry)],
+        &[],
+        CompileOptions::fault_fastmem(),
+    );
+    let mut cache_bytes = Vec::new();
+    img2.write_to(&mut cache_bytes).expect("write_to");
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let bytes = cache_bytes.clone();
+            std::thread::spawn(move || {
+                let loaded_t = LoadedModule::read_exec(Cursor::new(&bytes)).expect("read_exec");
+                let arena = FastmemArena::new_4gb().unwrap();
+                let mut m = Machine::new();
+                m.host.slow[0..4].copy_from_slice(&3u32.to_le_bytes());
+                m.ctx.read_pages = arena.base_ptr() as *const *mut u8;
+                m.ctx.write_pages = arena.base_ptr() as *const *mut u8;
+                m.ctx.r[0] = 200;
+                m.ctx.r[1] = SLOW_BASE;
+                m.run(&loaded_t, BASE, 1_000_000);
+                assert_eq!(m.ctx.exit, EXIT_NONE);
+                assert_eq!(m.ctx.r[2], 600);
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("concurrent backpatch thread panicked");
+    }
+}

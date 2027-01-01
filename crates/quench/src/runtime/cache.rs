@@ -252,6 +252,11 @@ pub(crate) fn validate_fault_table(
             ));
         }
     }
+    let mut cold_offs: Vec<u32> = fault_entries.iter().map(|&(_, c)| c).collect();
+    cold_offs.sort_unstable();
+    if cold_offs.windows(2).any(|w| w[0] == w[1]) {
+        return Err("corrupt Quench image: duplicate cold_off in fault table".to_owned());
+    }
     Ok(())
 }
 
@@ -437,7 +442,11 @@ impl CompiledImage {
         if (self.flags & CACHE_FLAG_FASTMEM_FAULT) != 0 {
             validate_fault_table(self.host_arch, self.code.len(), &self.fault_entries)?;
         }
-        let exec = ExecBuffer::exec_copy(self.code_bytes())?;
+        let exec = if (self.flags & CACHE_FLAG_FASTMEM_FAULT) != 0 {
+            ExecBuffer::exec_copy_patchable(self.code_bytes())?
+        } else {
+            ExecBuffer::exec_copy(self.code_bytes())?
+        };
         let module = LoadedModule::new(
             self.guest_arch,
             self.host_arch,
@@ -465,13 +474,31 @@ impl CompiledImage {
 }
 
 /// Reads and strictly validates a `QUENCH01` stream into a caller-provided executable allocator.
+type StreamingAllocFn =
+    fn(usize, &mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Result<ExecBuffer, String>;
+
+#[cfg(not(target_os = "horizon"))]
+pub(crate) fn read_exec_module<R: Read>(r: R) -> Result<LoadedModule, String> {
+    read_streaming_module_inner::<R, StreamingAllocFn>(r, None)
+}
+
 pub(crate) fn read_streaming_module<R: Read>(
-    mut r: R,
+    r: R,
     alloc_exec: impl FnOnce(
         usize,
         &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
     ) -> Result<ExecBuffer, String>,
 ) -> Result<LoadedModule, String> {
+    read_streaming_module_inner(r, Some(alloc_exec))
+}
+
+fn read_streaming_module_inner<R: Read, F>(
+    mut r: R,
+    custom_alloc: Option<F>,
+) -> Result<LoadedModule, String>
+where
+    F: FnOnce(usize, &mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Result<ExecBuffer, String>,
+{
     let hdr = CompiledImage::read_header(&mut r)?;
     validate_cache_flags(hdr.flags)?;
     let native = HostArch::native()
@@ -627,13 +654,29 @@ pub(crate) fn read_streaming_module<R: Read>(
         &override_keys,
     )?;
 
-    let exec = alloc_exec(code_len, &mut |dst| {
+    let mut fill = |dst: &mut [u8]| {
         if cfg!(target_os = "macos") {
             read_exact_staged(&mut r, dst).map_err(|e| e.to_string())
         } else {
             r.read_exact(dst).map_err(|e| e.to_string())
         }
-    })?;
+    };
+    let exec = if let Some(alloc_exec) = custom_alloc {
+        alloc_exec(code_len, &mut fill)?
+    } else {
+        #[cfg(not(target_os = "horizon"))]
+        {
+            if (hdr.flags & CACHE_FLAG_FASTMEM_FAULT) != 0 {
+                ExecBuffer::exec_stream_patchable(code_len, fill)?
+            } else {
+                ExecBuffer::exec_stream(code_len, fill)?
+            }
+        }
+        #[cfg(target_os = "horizon")]
+        {
+            return Err("read_exec is not supported on Horizon".to_owned());
+        }
+    };
     if exec.len() < code_len {
         return Err(format!(
             "executable buffer too small: got {} bytes, need {code_len}",

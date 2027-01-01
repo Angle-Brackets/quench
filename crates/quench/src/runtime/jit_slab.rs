@@ -73,6 +73,7 @@ pub struct JitSlab {
     #[allow(dead_code)]
     page_size: usize,
     dual_external: bool,
+    patchable: bool,
     sync_fn: Option<Box<dyn Fn(usize, usize) + Send>>,
     drop_fn: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -151,6 +152,7 @@ impl JitSlab {
                 committed: alloc_cap,
                 page_size,
                 dual_external: false,
+                patchable: false,
                 sync_fn: None,
                 drop_fn: Some(drop_fn),
             })
@@ -186,6 +188,7 @@ impl JitSlab {
                 committed: 0,
                 page_size,
                 dual_external: false,
+                patchable: false,
                 sync_fn: None,
                 drop_fn: Some(drop_fn),
             })
@@ -219,6 +222,7 @@ impl JitSlab {
                 committed: 0,
                 page_size,
                 dual_external: false,
+                patchable: false,
                 sync_fn: None,
                 drop_fn: Some(drop_fn),
             })
@@ -264,8 +268,74 @@ impl JitSlab {
             committed: capacity,
             page_size,
             dual_external: true,
+            patchable: false,
             sync_fn,
             drop_fn,
+        }
+    }
+
+    /// Reserves a slab that supports concurrent cold-stub backpatching: dual
+    /// RW+RX shared mapping on Linux/Android (falling back to non-patchable
+    /// W^X [`Self::new`] if dual mapping is denied), `MAP_JIT` on macOS (APRR
+    /// toggle on Apple Silicon; RWX on Intel macOS), and `VirtualAlloc` on
+    /// Windows (transient `PAGE_EXECUTE_READWRITE` under `MUTATE_LOCK`).
+    #[cfg(not(target_os = "horizon"))]
+    pub fn new_patchable(capacity: usize) -> Result<Self, String> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let page_size = crate::runtime::exec_buf::unix_page_size();
+            if page_size == 0 || !page_size.is_power_of_two() {
+                return Err(format!("invalid host page size for JitSlab: {page_size}"));
+            }
+            if capacity == 0 {
+                return Err("JitSlab capacity must be greater than zero".to_owned());
+            }
+            if capacity > MAX_SLAB_BYTES {
+                return Err(format!(
+                    "JitSlab capacity {capacity} exceeds MAX_SLAB_BYTES ({MAX_SLAB_BYTES})"
+                ));
+            }
+            let alloc_cap = capacity.checked_next_multiple_of(page_size).ok_or_else(|| {
+                format!("JitSlab capacity {capacity} overflows page alignment {page_size}")
+            })?;
+            if alloc_cap > MAX_SLAB_BYTES {
+                return Err(format!(
+                    "JitSlab page-aligned capacity {alloc_cap} exceeds MAX_SLAB_BYTES ({MAX_SLAB_BYTES})"
+                ));
+            }
+            let Ok((rw_ptr, rx_ptr)) =
+                crate::runtime::exec_buf::create_dual_shared_mapping(alloc_cap)
+            else {
+                return Self::new(capacity);
+            };
+            let rw_addr = rw_ptr as usize;
+            let rx_addr = rx_ptr as usize;
+            #[cfg(target_arch = "aarch64")]
+            let sync_fn: Option<Box<dyn Fn(usize, usize) + Send>> =
+                Some(Box::new(move |off, len| unsafe {
+                    crate::runtime::exec_buf::clear_icache_dual(
+                        (rw_addr as *const u8).add(off),
+                        (rx_addr as *const u8).add(off),
+                        len,
+                    );
+                }));
+            #[cfg(not(target_arch = "aarch64"))]
+            let sync_fn: Option<Box<dyn Fn(usize, usize) + Send>> = None;
+            let drop_fn: Box<dyn FnOnce() + Send> = Box::new(move || unsafe {
+                libc::munmap(rx_addr as *mut libc::c_void, alloc_cap);
+                libc::munmap(rw_addr as *mut libc::c_void, alloc_cap);
+            });
+            let mut slab = unsafe {
+                Self::from_dual_external(rw_ptr, rx_ptr, alloc_cap, sync_fn, Some(drop_fn))
+            };
+            slab.patchable = true;
+            Ok(slab)
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let mut slab = Self::new(capacity)?;
+            slab.patchable = true;
+            Ok(slab)
         }
     }
 
@@ -341,6 +411,17 @@ impl JitSlab {
     #[inline(always)]
     pub fn rx_ptr(&self) -> *const u8 {
         self.rx_base
+    }
+
+    /// Returns the writable alias pointer for backpatching, or null if this slab
+    /// was not created with [`Self::new_patchable`].
+    #[inline(always)]
+    pub fn patch_rw_ptr(&self) -> *mut u8 {
+        if self.patchable {
+            self.rw_base
+        } else {
+            core::ptr::null_mut()
+        }
     }
 
     /// Returns the number of bytes currently allocated from the slab.

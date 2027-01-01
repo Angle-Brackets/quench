@@ -310,7 +310,11 @@ impl ActiveSlab {
         host_arch: HostArch,
         options: CompileOptions,
     ) -> Result<Self, String> {
-        let mut slab = JitSlab::new(capacity)?;
+        let mut slab = if options.memory_mode == MemoryMode::FaultFastmem {
+            JitSlab::new_patchable(capacity)?
+        } else {
+            JitSlab::new(capacity)?
+        };
         let stubs = Self::emit_header_into(&mut slab, guest_arch, host_arch, options)?;
         Ok(Self {
             #[cfg(target_pointer_width = "64")]
@@ -1193,6 +1197,7 @@ impl LazyRuntime {
                 Some(guard) => guard.update_region(active.slab.capacity(), &candidate),
                 None => fault::register_region(
                     active.slab.rx_ptr() as usize,
+                    active.slab.patch_rw_ptr() as usize,
                     active.slab.capacity(),
                     &candidate,
                 )

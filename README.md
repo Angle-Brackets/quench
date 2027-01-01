@@ -129,8 +129,9 @@ flowchart TD
   - Disables budget checks, VFP short-vector checks, return-PC verification, and AOT entry stale checks (`CACHE_FLAG_NO_STALE`). Return CPSR flags and normal-return `r[15]`/`thumb` are unspecified (cross-mode `BLX` still restores `ctx.thumb`).
   - Calling `check()` or `invalidate_code_range()` on a `CACHE_FLAG_NO_STALE` module **fails loudly** (`try_*` returns `Err`; panicking variants panic) if any AOT function is modified or overlaps the range; disjoint lazy overlays can still be invalidated.
 - **`CompileOptions::fault_fastmem()` & `CompileOptions::turbo_fault_fastmem()`** (zero hot-path checks with automatic MMIO/straddle fallback)
-  - Uses `MemoryMode::FaultFastmem` (`CACHE_FLAG_FASTMEM_FAULT`) with unmasked 4 GiB fastmem loads/stores and zero hot-path bounds checks or W→RX backpatching.
+  - Uses `MemoryMode::FaultFastmem` (`CACHE_FLAG_FASTMEM_FAULT`) with unmasked 4 GiB fastmem loads/stores and zero hot-path bounds checks.
   - On accesses to unmapped pages (MMIO, page-straddling loads/stores, or the PPC32 GX write-gather pipe), an async-signal-safe, lock-free fault registry redirects Linux/Android `SIGSEGV`, macOS `SIGSEGV`/`SIGBUS`, or Windows VEH `EXCEPTION_ACCESS_VIOLATION` to register- and flag-preserving cold slow-path stubs.
+  - Once a site faults 4 times, Quench automatically backpatches that instruction into a direct branch to its cold slow stub (dual RW+RX shared mapping on Linux/Android, `MAP_JIT` on macOS, transient `PAGE_EXECUTE_READWRITE` under lock on Windows) so hot MMIO loops avoid repeated OS signal round-trips. Expose counts via `fault_stats()`.
   - Works across both ARM32 and PPC32 on `x86_64` and `aarch64`, in both AOT code and lazy `JitSlab`s, and roundtrips cleanly in `QUENCH01` v1 caches.
 - **Aliased RAM & zero-copy execution**
   - `FastmemArena::map_ram_aliased(&[u32], usize)` (aligned to `FastmemArena::alias_granularity()`) mirrors one backing store across multiple guest virtual bases (e.g., GameCube/Wii cached/uncached `0x8000_0000` and `0xC000_0000` RAM) via `memfd_create`/`shm_open` on Unix (`memfd_create` on Android) and `VirtualAlloc2`/`MapViewOfFile3` placeholders on Windows.

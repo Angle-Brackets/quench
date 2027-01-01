@@ -1058,6 +1058,16 @@ pub const fn stp_d_off(dt1: u8, dt2: u8, xn: u8, byte_off: i16) -> u32 {
     debug_assert!(byte_off % 8 == 0);
     ldp_stp(0b01, 1, 0b010, 0, dt1, dt2, xn, (byte_off / 8) as i32)
 }
+#[inline(always)]
+pub const fn ldp_q_off(qt1: u8, qt2: u8, xn: u8, byte_off: i16) -> u32 {
+    debug_assert!(byte_off % 16 == 0 && byte_off >= -1024 && byte_off <= 1008);
+    ldp_stp(0b10, 1, 0b010, 1, qt1, qt2, xn, (byte_off / 16) as i32)
+}
+#[inline(always)]
+pub const fn stp_q_off(qt1: u8, qt2: u8, xn: u8, byte_off: i16) -> u32 {
+    debug_assert!(byte_off % 16 == 0 && byte_off >= -1024 && byte_off <= 1008);
+    ldp_stp(0b10, 1, 0b010, 0, qt1, qt2, xn, (byte_off / 16) as i32)
+}
 
 // ---------------------------------------------------------------------------
 // Scalar Floating-Point & ASIMD

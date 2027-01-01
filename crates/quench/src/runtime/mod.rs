@@ -40,7 +40,8 @@ pub use cache::{
 pub use exec_buf::ExecBuffer;
 #[cfg(all(target_pointer_width = "64", not(target_os = "horizon")))]
 pub use fastmem::FastmemArena;
-pub use fault::FaultEntry;
+use fault::fault_backpatch_helper;
+pub use fault::{fault_stats, FaultEntry, FaultStats};
 pub use jit_slab::{JitSlab, DEFAULT_SLAB_BYTES, MAX_SLAB_BYTES};
 pub use lazy::{
     CodeReader, LazyConfig, LazyStats, DEFAULT_MAX_INSNS_PER_FN, DEFAULT_MAX_SLABS,
@@ -277,6 +278,7 @@ pub struct ExecContext {
     pub plugin_state: PluginState,         // 792..824
     pub stale_ptr: *const u8,              // 824..832
     pub ir_spill: [u64; 8],                // 832..896
+    pub fn_fault_backpatch: usize,         // 896..904
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -303,6 +305,7 @@ const _: () = {
     assert!(offset_of!(ExecContext, overrides) == offsets::OVERRIDES_BASE as usize);
     assert!(offset_of!(ExecContext, stale_ptr) == offsets::STALE_PTR as usize);
     assert!(offset_of!(ExecContext, ir_spill) == offsets::IR_SPILL as usize);
+    assert!(offset_of!(ExecContext, fn_fault_backpatch) == offsets::FN_FAULT_BACKPATCH as usize);
 };
 
 /// Invokes the original compiled guest function body from inside a native Rust
@@ -491,7 +494,12 @@ impl LoadedModule {
                 cold_off,
             })
             .collect();
-        let guard = fault::register_region(self.exec.rx_ptr() as usize, self.exec.len(), &table)?;
+        let guard = fault::register_region(
+            self.exec.rx_ptr() as usize,
+            self.exec.rw_ptr() as usize,
+            self.exec.len(),
+            &table,
+        )?;
         self.fault_region = Some(guard);
         Ok(self)
     }
@@ -705,7 +713,7 @@ impl LoadedModule {
 
     #[cfg(not(target_os = "horizon"))]
     pub fn read_exec<R: Read>(r: R) -> Result<Self, String> {
-        Self::read_streaming(r, |len, fill| ExecBuffer::exec_stream(len, fill))
+        cache::read_exec_module(r)
     }
 
     #[cfg(all(unix, not(target_os = "horizon")))]
@@ -1319,6 +1327,7 @@ impl LoadedModule {
                 std::ptr::null()
             },
             ir_spill: [0; 8],
+            fn_fault_backpatch: fault_backpatch_helper as *const () as usize,
         };
 
         let enter_fn: OverrideFn = unsafe { std::mem::transmute(enter_ptr) };
@@ -1362,6 +1371,7 @@ impl LoadedModule {
                 std::ptr::null()
             },
             ir_spill: [0; 8],
+            fn_fault_backpatch: fault_backpatch_helper as *const () as usize,
         }
     }
 
@@ -1454,6 +1464,8 @@ impl LoadedModule {
             ir_spill: [0; 8],
             soft_fma_args: [0; 6],
             enter_rsp: 0,
+            fn_fault_backpatch: fault_backpatch_helper as *const () as usize,
+            _pad_fault: 0,
         };
         ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
         ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;
@@ -1577,6 +1589,8 @@ impl LoadedModule {
             ir_spill: [0; 8],
             soft_fma_args: [0; 6],
             enter_rsp: 0,
+            fn_fault_backpatch: fault_backpatch_helper as *const () as usize,
+            _pad_fault: 0,
         };
         ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
         ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;

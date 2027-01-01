@@ -662,3 +662,55 @@ fn audit_ppc32_a64_hot_gpr_pinning_in_mem_stride_loop() {
     assert!(saw_fastmem_ldr, "expected fastmem ldr w*, [x20, w3, uxtw]");
     assert!(saw_ctr_sub, "expected pinned CTR decrement on w15");
 }
+
+#[test]
+fn audit_ppc32_a64_fault_fastmem_backpatch_stub() {
+    const PPC_BASE: u32 = 0x8000_0000;
+    let mut bytes = Vec::new();
+    let emit = |buf: &mut Vec<u8>, w: u32| buf.extend_from_slice(&w.to_be_bytes());
+    emit(&mut bytes, (32 << 26) | (5 << 21) | (4 << 16)); // lwz r5, 0(r4)
+    emit(&mut bytes, (36 << 26) | (5 << 21) | (4 << 16) | 4); // stw r5, 4(r4)
+    emit(&mut bytes, (48 << 26) | (1 << 21) | (4 << 16) | 8); // lfs f1, 8(r4)
+    emit(&mut bytes, (52 << 26) | (1 << 21) | (4 << 16) | 12); // stfs f1, 12(r4)
+    emit(&mut bytes, 0x4E80_0020); // blr
+
+    let seg = Segment::new(PPC_BASE, bytes);
+    let prog = Program::new(seg.clone(), vec![(PPC_BASE, SeedSource::Entry)]);
+    let opts = CompileOptions {
+        target: HostArch::AArch64,
+        threads: Some(1),
+        ..CompileOptions::fault_fastmem()
+    };
+    let image = compile_ppc32_program(0xCAFE_F401, seg.hash(), &prog, &[], opts, |_, _| {});
+    assert!(!image.fault_entries.is_empty());
+    verify_a64_structure_for(&image, GuestArch::Ppc32);
+
+    let code = image.code_bytes();
+    for &(fault_off, cold_off) in &image.fault_entries {
+        assert_eq!(fault_off % 4, 0);
+        assert_eq!(cold_off % 4, 0);
+        // First word of cold stub must be `mov x17, x30` (`0xAA1E_03F1`), second must be `bl` (`0x94..`).
+        let w0 = u32::from_le_bytes(code[cold_off as usize..cold_off as usize + 4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(code[cold_off as usize + 4..cold_off as usize + 8].try_into().unwrap());
+        assert_eq!(w0, 0xAA1E_03F1, "expected mov x17, x30 at cold stub head");
+        assert_eq!(w1 & 0xFC00_0000, 0x9400_0000, "expected bl FaultBackpatch at cold_off + 4");
+    }
+
+    if let Some(ref objdump) = find_a64_objdump() {
+        verify_a64_objdump("ppc32_a64_fault_backpatch", &image, objdump);
+        let path = std::env::temp_dir().join(format!(
+            "quench_audit_a64_{}_ppc32_fp_q.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, code).unwrap();
+        let output = Command::new(objdump)
+            .args(["-D", "-b", "binary", "-m", "aarch64"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let dis = String::from_utf8_lossy(&output.stdout);
+        assert!(dis.contains("stp\tq0, q1"), "expected stp q0, q1 in FaultBackpatch stub");
+        assert!(dis.contains("ldp\tq0, q1"), "expected ldp q0, q1 in FaultBackpatch stub");
+    }
+}
