@@ -540,6 +540,29 @@ pub enum IrOp {
         big_endian: bool,
         page_group: u16,
     },
+    /// PowerPC paired-single load (`psq_l`/`psq_lu`/`psq_lx`/`psq_lux`).
+    /// Fast path executes inline when `GQR[gqr_idx].LD_TYPE == 0` (float);
+    /// non-zero types invoke the shared `PsqLoadQuant` runtime stub.
+    PpcPsqLoad {
+        dst0: VReg,
+        dst1: VReg,
+        base: VReg,
+        disp: i32,
+        w: bool,
+        gqr_idx: u8,
+    },
+    /// PowerPC paired-single store (`psq_st`/`psq_stu`/`psq_stx`/`psq_stux`).
+    /// Fast path executes inline when `GQR[gqr_idx].ST_TYPE == 0` (float);
+    /// non-zero types invoke the shared `PsqStoreQuant` runtime stub.
+    /// `src1` is `VReg::NONE` when `w == true`.
+    PpcPsqStore {
+        src0: VReg,
+        src1: VReg,
+        base: VReg,
+        disp: i32,
+        w: bool,
+        gqr_idx: u8,
+    },
 
     // --- Floating-point ---
     FpBin { dst: VReg, op: FpBinOp, lhs: VReg, rhs: VReg, double: bool },
@@ -640,6 +663,7 @@ impl IrOp {
             IrOp::MulWide { dst_lo, dst_hi, .. } => [dst_lo, dst_hi],
             IrOp::Div { dst_q, dst_r, .. } => [dst_q, dst_r],
             IrOp::GprFromFp { dst_lo, dst_hi, .. } => [dst_lo, dst_hi],
+            IrOp::PpcPsqLoad { dst0, dst1, .. } => [dst0, dst1],
             IrOp::WriteGuestGpr { .. }
             | IrOp::WriteGuestFp { .. }
             | IrOp::WriteGuestFlags { .. }
@@ -650,6 +674,7 @@ impl IrOp {
             | IrOp::SetCarry { .. }
             | IrOp::Store { .. }
             | IrOp::StoreFp { .. }
+            | IrOp::PpcPsqStore { .. }
             | IrOp::FpCmp { .. }
             | IrOp::BudgetCheck { .. }
             | IrOp::StaleCheck { .. }
@@ -698,9 +723,9 @@ impl IrOp {
             | IrOp::FpCvt { src, .. }
             | IrOp::GprFromFp { src, .. } => [src, VReg::NONE, VReg::NONE, VReg::NONE],
             IrOp::AluImm { lhs, .. } => [lhs, VReg::NONE, VReg::NONE, VReg::NONE],
-            IrOp::Load { base, .. } | IrOp::LoadFp { base, .. } => {
-                [base, VReg::NONE, VReg::NONE, VReg::NONE]
-            }
+            IrOp::Load { base, .. }
+            | IrOp::LoadFp { base, .. }
+            | IrOp::PpcPsqLoad { base, .. } => [base, VReg::NONE, VReg::NONE, VReg::NONE],
             IrOp::CallIndirect { target, .. }
             | IrOp::JumpIndirect { target }
             | IrOp::ResetJumpIndirect { target }
@@ -726,6 +751,7 @@ impl IrOp {
             IrOp::Store { base, src, .. } | IrOp::StoreFp { base, src, .. } => {
                 [base, src, VReg::NONE, VReg::NONE]
             }
+            IrOp::PpcPsqStore { base, src0, src1, .. } => [base, src0, src1, VReg::NONE],
             IrOp::LoadFusedAlu { acc, base, .. } => [acc, base, VReg::NONE, VReg::NONE],
             IrOp::FpFromGpr { src_lo, src_hi, .. } => [src_lo, src_hi, VReg::NONE, VReg::NONE],
             IrOp::FpMla { acc, lhs, rhs, .. } => [acc, lhs, rhs, VReg::NONE],
@@ -785,7 +811,9 @@ impl IrOp {
             | IrOp::FpCvt { src, .. }
             | IrOp::GprFromFp { src, .. } => remap(src, &mut f),
             IrOp::AluImm { lhs, .. } => remap(lhs, &mut f),
-            IrOp::Load { base, .. } | IrOp::LoadFp { base, .. } => remap(base, &mut f),
+            IrOp::Load { base, .. }
+            | IrOp::LoadFp { base, .. }
+            | IrOp::PpcPsqLoad { base, .. } => remap(base, &mut f),
             IrOp::CallIndirect { target, .. }
             | IrOp::JumpIndirect { target }
             | IrOp::ResetJumpIndirect { target }
@@ -822,6 +850,11 @@ impl IrOp {
             IrOp::Store { base, src, .. } | IrOp::StoreFp { base, src, .. } => {
                 remap(base, &mut f);
                 remap(src, &mut f);
+            }
+            IrOp::PpcPsqStore { base, src0, src1, .. } => {
+                remap(base, &mut f);
+                remap(src0, &mut f);
+                remap(src1, &mut f);
             }
             IrOp::LoadFusedAlu { acc, base, .. } => {
                 remap(acc, &mut f);
@@ -961,8 +994,10 @@ impl IrOp {
             IrOp::Load { .. }
             | IrOp::LoadFp { .. }
             | IrOp::LoadFusedAlu { .. }
+            | IrOp::PpcPsqLoad { .. }
             | IrOp::Store { .. }
             | IrOp::StoreFp { .. }
+            | IrOp::PpcPsqStore { .. }
             | IrOp::Saturate { .. }
             | IrOp::WriteGuestGpr { .. }
             | IrOp::WriteGuestFp { .. }
@@ -1004,6 +1039,7 @@ impl IrOp {
             self,
             IrOp::Store { .. }
                 | IrOp::StoreFp { .. }
+                | IrOp::PpcPsqStore { .. }
                 | IrOp::WriteGuestFpscr { .. }
                 | IrOp::BudgetCheck { .. }
                 | IrOp::StaleCheck { .. }
@@ -1392,6 +1428,13 @@ pub fn verify_ir(func: &IrFunction) -> Result<(), String> {
                 IrOp::LoadFusedAlu { width, .. } if width != IrWidth::W32 => {
                     return Err(format!(
                         "block {idx} op {rel} LoadFusedAlu requires W32, got {width:?}"
+                    ));
+                }
+                IrOp::PpcPsqLoad { gqr_idx, .. } | IrOp::PpcPsqStore { gqr_idx, .. }
+                    if gqr_idx >= 8 =>
+                {
+                    return Err(format!(
+                        "block {idx} op {rel} references invalid GQR index {gqr_idx}"
                     ));
                 }
                 IrOp::Branch { target_block } if target_block as usize >= n_blocks => {

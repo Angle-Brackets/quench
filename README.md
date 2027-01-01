@@ -132,6 +132,8 @@ flowchart TD
   - Uses `MemoryMode::FaultFastmem` (`CACHE_FLAG_FASTMEM_FAULT`) with unmasked 4 GiB fastmem loads/stores and zero hot-path bounds checks.
   - On accesses to unmapped pages (MMIO, page-straddling loads/stores, or the PPC32 GX write-gather pipe), an async-signal-safe, lock-free fault registry redirects Linux/Android `SIGSEGV`, macOS `SIGSEGV`/`SIGBUS`, or Windows VEH `EXCEPTION_ACCESS_VIOLATION` to register- and flag-preserving cold slow-path stubs.
   - Once a site faults 4 times, Quench automatically backpatches that instruction into a direct branch to its cold slow stub (dual RW+RX shared mapping on Linux/Android, `MAP_JIT` on macOS, transient `PAGE_EXECUTE_READWRITE` under lock on Windows) so hot MMIO loops avoid repeated OS signal round-trips. Expose counts via `fault_stats()`.
+  - On `x86_64`, cold stubs live in a separate tail after all hot code at 20 bytes per site (`call FaultBackpatch; push desc; call FaultSlowMem; jmp resume`), sharing one descriptor-driven slow-path trampoline instead of duplicating it per load/store.
+  - Call `loaded.set_fastmem_ram_ranges(&arena.ram_ranges())` (up to 4 `(base, len)` RAM windows) so a backpatched site that sees both RAM and MMIO (e.g. a `memcpy` used on both) serves RAM accesses inline from the arena instead of round-tripping through the host callbacks.
   - Works across both ARM32 and PPC32 on `x86_64` and `aarch64`, in both AOT code and lazy `JitSlab`s, and roundtrips cleanly in `QUENCH01` v1 caches.
 - **Aliased RAM & zero-copy execution**
   - `FastmemArena::map_ram_aliased(&[u32], usize)` (aligned to `FastmemArena::alias_granularity()`) mirrors one backing store across multiple guest virtual bases (e.g., GameCube/Wii cached/uncached `0x8000_0000` and `0xC000_0000` RAM) via `memfd_create`/`shm_open` on Unix (`memfd_create` on Android) and `VirtualAlloc2`/`MapViewOfFile3` placeholders on Windows.
@@ -288,7 +290,7 @@ Shared GitHub-hosted ARM64 VMs (`macos-latest` Apple Silicon and `ubuntu-24.04-a
 - **Supported today:**
   - **Guest ISAs:**
     - ARMv6K + Thumb-1 + VFPv2
-    - PowerPC 32-bit (GameCube / Wii Gekko & Broadway, big-endian, Paired Singles, `GQR0`–`GQR7` quantized loads/stores, single-rounding FMA via `x86_64` FMA3 + software fallback / `aarch64` `fmadd`/`fnmsub`)
+    - PowerPC 32-bit (GameCube / Wii Gekko & Broadway, big-endian, Paired Singles, `GQR0`–`GQR7` quantized loads/stores with an inline unquantized-float fast path and shared quantize/dequantize stubs, single-rounding FMA via `x86_64` FMA3 + software fallback / `aarch64` `fmadd`/`fnmsub`)
   - **Host backends:** `x86_64` and `aarch64` (via the unified micro-IR pipeline)
   - **Runtime platforms:** Linux, macOS (`MAP_JIT`), Windows (`VirtualAlloc`), Android, and Horizon/Nintendo Switch (untested on hardware)
 - **Planned (reusing the shared micro-IR & backends):**

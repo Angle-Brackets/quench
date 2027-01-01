@@ -2243,3 +2243,99 @@ fn arm32_fault_fastmem_backpatch_loop_and_concurrent() {
         h.join().expect("concurrent backpatch thread panicked");
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn arm32_fault_fastmem_mixed_ram_and_mmio_ranges() {
+    use quench::fault_stats;
+    let _fault_guard = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const RAM_BASE: u32 = 0x2000_0000;
+    const RAM_SIZE: usize = 0x1_0000;
+
+    // r0 = src, r1 = dst, r2 = iterations; loops over the exact same load/store sites.
+    let mut b = Builder::new(BASE);
+    let entry = b.addr();
+    let loop_top = b.addr();
+    b.arm(0xE5D0_3000); // ldrb r3, [r0, #0]
+    b.arm(0xE1D0_40B0); // ldrh r4, [r0, #0]
+    b.arm(0xE590_5000); // ldr  r5, [r0, #0]
+    b.arm(0xE5C1_3000); // strb r3, [r1, #0]
+    b.arm(0xE1C1_40B0); // strh r4, [r1, #0]
+    b.arm(0xE581_5000); // str  r5, [r1, #0]
+    b.arm(dp_imm(AL, OP_SUB, true, 2, 2, 1, 0)); // subs r2, r2, #1
+    let j_back = b.arm(0);
+    b.patch_arm(j_back, b_cond(NE, j_back, loop_top));
+    b.arm(0xE12F_FF1E); // bx lr
+
+    let (_image, mut loaded) = compile_loaded_with_opts(
+        b.bytes,
+        &[(entry, SeedSource::Entry)],
+        &[],
+        CompileOptions::fault_fastmem(),
+    );
+    let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb");
+    arena.map_ram(RAM_BASE, RAM_SIZE).expect("map_ram");
+    loaded.set_fastmem_ram_ranges(&arena.ram_ranges());
+
+    let mut m = Machine::new();
+    m.ctx.read_pages = arena.base_ptr() as *const *mut u8;
+    m.ctx.write_pages = arena.base_ptr() as *const *mut u8;
+    m.host.slow[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    arena.write_slice(RAM_BASE, &0xA1B2_C3D4u32.to_le_bytes()).unwrap();
+
+    // 1. Trigger backpatch on all 6 sites via MMIO.
+    let before = fault_stats();
+    m.ctx.r[0] = SLOW_BASE;
+    m.ctx.r[1] = SLOW_BASE + 4;
+    m.ctx.r[2] = 16;
+    m.run(&loaded, entry, 1_000_000);
+    assert_eq!(m.ctx.exit, EXIT_NONE);
+    assert_eq!((m.ctx.r[3], m.ctx.r[4], m.ctx.r[5]), (0x44, 0x3344, 0x1122_3344));
+    assert_eq!(m.host.slow_reads, 48);
+    assert_eq!(m.host.slow_writes, 48);
+    let mid = fault_stats();
+    assert!(mid.handled_faults > before.handled_faults);
+    assert!(mid.backpatched_sites > before.backpatched_sites);
+
+    // 2. Run 500 RAM iterations through the backpatched sites: 0 signals AND 0 host FFI calls.
+    m.host.slow_reads = 0;
+    m.host.slow_writes = 0;
+    m.ctx.r[0] = RAM_BASE;
+    m.ctx.r[1] = RAM_BASE + 16;
+    m.ctx.r[2] = 500;
+    m.run(&loaded, entry, 1_000_000);
+    let after = fault_stats();
+    assert_eq!(m.ctx.exit, EXIT_NONE);
+    assert_eq!((m.ctx.r[3], m.ctx.r[4], m.ctx.r[5]), (0xD4, 0xC3D4, 0xA1B2_C3D4));
+    assert_eq!(after.handled_faults - mid.handled_faults, 0);
+    assert_eq!(m.host.slow_reads, 0);
+    assert_eq!(m.host.slow_writes, 0);
+    let mut out = [0u8; 4];
+    arena.read_slice(RAM_BASE + 16, &mut out).unwrap();
+    assert_eq!(u32::from_le_bytes(out), 0xA1B2_C3D4);
+
+    // 3. Boundary: end-4 hits RAM (0 host calls), end-3 falls back to host FFI for W32.
+    let end_m4 = RAM_BASE + (RAM_SIZE as u32) - 4;
+    arena.write_slice(end_m4, &0x5566_7788u32.to_le_bytes()).unwrap();
+    m.host.slow_reads = 0;
+    m.host.slow_writes = 0;
+    m.ctx.r[0] = end_m4;
+    m.ctx.r[1] = RAM_BASE + 32;
+    m.ctx.r[2] = 1;
+    m.run(&loaded, entry, 1_000_000);
+    assert_eq!((m.ctx.r[3], m.ctx.r[4], m.ctx.r[5]), (0x88, 0x7788, 0x5566_7788));
+    assert_eq!(m.host.slow_reads, 0);
+    assert_eq!(m.host.slow_writes, 0);
+
+    let end_m3 = RAM_BASE + (RAM_SIZE as u32) - 3;
+    m.host.slow_reads = 0;
+    m.host.slow_writes = 0;
+    m.ctx.r[0] = end_m3;
+    m.ctx.r[1] = RAM_BASE + 32;
+    m.ctx.r[2] = 1;
+    m.run(&loaded, entry, 1_000_000);
+    assert_eq!((m.ctx.r[3], m.ctx.r[4]), (0x77, 0x6677));
+    assert_eq!(m.host.slow_reads, 1);
+    assert_eq!(m.host.slow_writes, 0);
+}

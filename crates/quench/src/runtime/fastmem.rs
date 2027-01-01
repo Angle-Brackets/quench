@@ -372,6 +372,31 @@ mod imp {
             }
         }
 
+        /// Returns up to 4 coalesced `(base, len)` mapped RAM intervals inside the
+        /// 4 GiB guest space (zero-filled for unused slots), suitable for passing to
+        /// [`crate::LoadedModule::set_fastmem_ram_ranges`].
+        pub fn ram_ranges(&self) -> [(u32, u32); 4] {
+            let mut out = [(0u32, 0u32); 4];
+            let mut idx = 0usize;
+            for &(start, end) in &self.mapped {
+                if idx >= out.len() {
+                    break;
+                }
+                if start >= 0x1_0000_0000 || end <= start {
+                    continue;
+                }
+                let clamped_end = end.min(0x1_0000_0000);
+                let len = clamped_end - start;
+                if let Ok(len_u32) = u32::try_from(len) {
+                    if len_u32 > 0 {
+                        out[idx] = (start as u32, len_u32);
+                        idx += 1;
+                    }
+                }
+            }
+            out
+        }
+
         #[cfg(windows)]
         fn split_placeholder(&mut self, start: u64, end: u64) -> Result<usize, String> {
             let idx = self

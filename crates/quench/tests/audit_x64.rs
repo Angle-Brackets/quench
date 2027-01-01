@@ -122,8 +122,8 @@ fn locate_stubs_for(
             }
         } else if instr.flow_control() == FlowControl::Return {
             post_enter_rets += 1;
-            // ARM32: 11 frame stubs + 9 shift rets + 2 stale_check rets + 1 fault_backpatch ret = 23.
-            // PPC32:  9 frame stubs (+ 3 gather-pipe fast-path rets) + 9 shift rets + 2 stale_check rets + 1 fault_backpatch ret = 24.
+            // ARM32: 11 frame stubs (+6 RAM-range fast-hit rets in FaultFastmem) + 9 shift rets + 2 stale_check rets + 1 fault_backpatch ret + 1 fault_slow_mem ret.
+            // PPC32: 12..18 frame stubs + 9 shift rets + 2 stale_check rets + 1 fault_backpatch ret + 1 fault_slow_mem ret + 2 psq quant rets.
             if post_enter_rets == expected_post_enter_rets {
                 stub_bytes = Some(next_ip as usize);
                 break;
@@ -177,6 +177,7 @@ fn verify_stub_stack_alignment_for(
     code: &[u8],
     layout: &StubLayout,
     frame_stubs: usize,
+    expected_post_enter_rets: usize,
     pc_disp: u64,
 ) {
     // Decode all stub instructions into a compact offset-indexed table so we can
@@ -234,6 +235,14 @@ fn verify_stub_stack_alignment_for(
             {
                 // Entry of shift_lsl_c, shift_lsr_c, shift_asr_c, shift_ror_c, stale_check,
                 // and fault_backpatch.
+                seed_ip(instr.next_ip() as usize, 8);
+            } else if post_enter_rets == frame_stubs + 12 {
+                // Entry of fault_slow_mem (called after `push imm32(desc)` -> RSP % 16 == 0).
+                seed_ip(instr.next_ip() as usize, 0);
+            } else if expected_post_enter_rets == frame_stubs + 15
+                && (post_enter_rets == frame_stubs + 13 || post_enter_rets == frame_stubs + 14)
+            {
+                // Entry of PPC32 PsqLoadQuant and PsqStoreQuant (normal `call` -> RSP % 16 == 8).
                 seed_ip(instr.next_ip() as usize, 8);
             }
         }
@@ -300,9 +309,11 @@ fn verify_stub_stack_alignment_for(
 
         match instr.flow_control() {
             FlowControl::Return => {
+                let is_ret_8 = instr.op_count() == 1 && instr.immediate(0) == 8;
+                let expected_mod16 = if is_ret_8 { 0 } else { 8 };
                 assert_eq!(
-                    cur_mod16, 8,
-                    "stub return with unaligned RSP%16={cur_mod16} at {}",
+                    cur_mod16, expected_mod16,
+                    "stub return with unaligned RSP%16={cur_mod16} (expected {expected_mod16}) at {}",
                     fmt_insn(instr)
                 );
             }
@@ -352,18 +363,26 @@ fn verify_stub_stack_alignment_for(
 }
 
 fn audit_aot_image(image: &CompiledImage) -> AuditStats {
+    let frame_stubs = if (image.flags & quench::CACHE_FLAG_FASTMEM_FAULT) != 0 {
+        17
+    } else {
+        11
+    };
     audit_aot_image_for(
         image,
         GuestArch::Arm32,
         offsets::HOST_MXCSR as u64,
-        11,
+        frame_stubs,
+        13,
         (offsets::CTX_R0 + 15 * 4) as u64,
         Some(offsets::FN_VFP_VECTOR as u64),
     )
 }
 
 fn audit_ppc32_x64_image(image: &CompiledImage) -> AuditStats {
-    let frame_stubs = if (image.flags & quench::CACHE_FLAG_FASTMEM) == 0 {
+    let frame_stubs = if (image.flags & quench::CACHE_FLAG_FASTMEM_FAULT) != 0 {
+        18
+    } else if (image.flags & quench::CACHE_FLAG_FASTMEM) == 0 {
         15
     } else {
         12
@@ -373,6 +392,7 @@ fn audit_ppc32_x64_image(image: &CompiledImage) -> AuditStats {
         GuestArch::Ppc32,
         ppc32_offsets::HOST_MXCSR as u64,
         frame_stubs,
+        15,
         ppc32_offsets::CTX_PC as u64,
         None,
     )
@@ -383,6 +403,7 @@ fn audit_aot_image_for(
     expected_guest: GuestArch,
     host_mxcsr_off: u64,
     frame_stubs: usize,
+    extra_post_enter_rets: usize,
     pc_disp: u64,
     vfp_vector_off: Option<u64>,
 ) -> AuditStats {
@@ -488,8 +509,9 @@ fn audit_aot_image_for(
         }
     }
 
-    let layout = locate_stubs_for(code, image.enter_offset, min_entry_off, frame_stubs + 12);
-    verify_stub_stack_alignment_for(code, &layout, frame_stubs, pc_disp);
+    let expected_post_enter_rets = frame_stubs + extra_post_enter_rets;
+    let layout = locate_stubs_for(code, image.enter_offset, min_entry_off, expected_post_enter_rets);
+    verify_stub_stack_alignment_for(code, &layout, frame_stubs, expected_post_enter_rets, pc_disp);
 
     // Pass 2: Register pinning, stack frame integrity, HOST_MXCSR restore, and EFLAGS dataflow.
     let mut total_host_calls = 0u64;
@@ -696,15 +718,11 @@ fn audit_aot_image_for(
                             imm > 0 && imm <= 4096 && (imm & 15) == 0
                         };
                     let is_fault_stub_rsp = (image.flags & quench::CACHE_FLAG_FASTMEM_FAULT) != 0
-                        && (matches!(instr.mnemonic(), Mnemonic::Pushfq | Mnemonic::Popfq)
-                            || (matches!(instr.mnemonic(), Mnemonic::Sub | Mnemonic::Add)
-                                && instr.op0_kind() == OpKind::Register
-                                && instr.op0_register() == Register::RSP
-                                && matches!(
-                                    instr.op1_kind(),
-                                    OpKind::Immediate8to64 | OpKind::Immediate32to64
-                                )
-                                && matches!(instr.immediate(1), 104 | 136)));
+                        && instr.mnemonic() == Mnemonic::Push
+                        && matches!(
+                            instr.op0_kind(),
+                            OpKind::Immediate8to64 | OpKind::Immediate32to64
+                        );
                     let is_ret = instr.flow_control() == FlowControl::Return;
                     let is_call_rsp = matches!(
                         instr.flow_control(),
@@ -1483,6 +1501,7 @@ fn audit_ppc32_x64_disassembly_and_abi() {
         if opts.memory_mode == MemoryMode::FaultFastmem {
             assert!(!image.fault_entries.is_empty(), "{label} must emit fault_entries");
             let code = image.code_bytes();
+            let max_entry_off = image.entries.iter().map(|&(_, o)| o).max().unwrap_or(0);
             let mut dec = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
             for &(fault_off, cold_off) in &image.fault_entries {
                 dec.set_ip(fault_off as u64);
@@ -1497,10 +1516,16 @@ fn audit_ppc32_x64_disassembly_and_abi() {
                     (fault_off as usize & 7) + len <= 8,
                     "{label} fault insn at 0x{fault_off:X} (len {len}) crosses 8-byte qword boundary"
                 );
-                assert_eq!(
-                    code[cold_off as usize], 0xE8,
-                    "{label} cold stub at 0x{cold_off:X} must begin with 5-byte call rel32 to FaultBackpatch"
+                let c = cold_off as usize;
+                assert!(
+                    cold_off > max_entry_off,
+                    "{label} cold stub at 0x{cold_off:X} must follow all hot entries (max=0x{max_entry_off:X})"
                 );
+                assert!(c + 20 <= code.len(), "{label} cold stub truncated at 0x{cold_off:X}");
+                assert_eq!(code[c], 0xE8, "{label} cold stub +0 must be call FaultBackpatch");
+                assert_eq!(code[c + 5], 0x68, "{label} cold stub +5 must be push imm32");
+                assert_eq!(code[c + 10], 0xE8, "{label} cold stub +10 must be call FaultSlowMem");
+                assert_eq!(code[c + 15], 0xE9, "{label} cold stub +15 must be jmp resume");
             }
         }
         println!("PPC32 x64 audit ({label}) passed: {stats:?}");
@@ -1561,6 +1586,7 @@ fn audit_arm32_non_loop_fault_fastmem_alignment() {
         image.fault_entries.len()
     );
     let code = image.code_bytes();
+    let max_entry_off = image.entries.iter().map(|&(_, o)| o).max().unwrap_or(0);
     let mut dec = Decoder::with_ip(64, code, 0, DecoderOptions::NONE);
     for &(fault_off, cold_off) in &image.fault_entries {
         dec.set_ip(fault_off as u64);
@@ -1575,9 +1601,15 @@ fn audit_arm32_non_loop_fault_fastmem_alignment() {
             (fault_off as usize & 7) + len <= 8,
             "ARM32 fault insn at 0x{fault_off:X} (len {len}) crosses 8-byte qword boundary"
         );
-        assert_eq!(
-            code[cold_off as usize], 0xE8,
-            "ARM32 cold stub at 0x{cold_off:X} must begin with 5-byte call rel32 to FaultBackpatch"
+        let c = cold_off as usize;
+        assert!(
+            cold_off > max_entry_off,
+            "ARM32 cold stub at 0x{cold_off:X} must follow all hot entries (max=0x{max_entry_off:X})"
         );
+        assert!(c + 20 <= code.len(), "ARM32 cold stub truncated at 0x{cold_off:X}");
+        assert_eq!(code[c], 0xE8, "ARM32 cold stub +0 must be call FaultBackpatch");
+        assert_eq!(code[c + 5], 0x68, "ARM32 cold stub +5 must be push imm32");
+        assert_eq!(code[c + 10], 0xE8, "ARM32 cold stub +10 must be call FaultSlowMem");
+        assert_eq!(code[c + 15], 0xE9, "ARM32 cold stub +15 must be jmp resume");
     }
 }

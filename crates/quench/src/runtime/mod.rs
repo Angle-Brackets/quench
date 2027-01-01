@@ -279,6 +279,7 @@ pub struct ExecContext {
     pub stale_ptr: *const u8,              // 824..832
     pub ir_spill: [u64; 8],                // 832..896
     pub fn_fault_backpatch: usize,         // 896..904
+    pub fastmem_ram_ranges: [(u32, u32); 4], // 904..936
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -306,6 +307,7 @@ const _: () = {
     assert!(offset_of!(ExecContext, stale_ptr) == offsets::STALE_PTR as usize);
     assert!(offset_of!(ExecContext, ir_spill) == offsets::IR_SPILL as usize);
     assert!(offset_of!(ExecContext, fn_fault_backpatch) == offsets::FN_FAULT_BACKPATCH as usize);
+    assert!(offset_of!(ExecContext, fastmem_ram_ranges) == offsets::FASTMEM_RAM_RANGES as usize);
 };
 
 /// Invokes the original compiled guest function body from inside a native Rust
@@ -377,6 +379,7 @@ pub struct LoadedModule {
     host_arch: HostArch,
     flags: u16,
     fastmem_mask: Option<u32>,
+    fastmem_ram_ranges: [(u32, u32); 4],
     pub program_id: u64,
     pub text_hash: u64,
     enter_offset: u32,
@@ -437,6 +440,7 @@ impl LoadedModule {
             host_arch,
             flags: 0,
             fastmem_mask: None,
+            fastmem_ram_ranges: [(0, 0); 4],
             program_id,
             text_hash,
             enter_offset,
@@ -477,6 +481,32 @@ impl LoadedModule {
     #[inline]
     pub fn fastmem_mask(&self) -> Option<u32> {
         self.fastmem_mask
+    }
+
+    /// Registers up to 4 guest `(base, len)` RAM intervals mapped inside the host's
+    /// `FastmemArena` so backpatched `FaultFastmem` cold stubs and runtime helpers
+    /// can serve RAM accesses inline without calling host MMIO callbacks.
+    ///
+    /// Zero-length entries are skipped, and lengths are clamped so
+    /// `u64::from(base) + u64::from(len) <= 0x1_0000_0000`.
+    pub fn set_fastmem_ram_ranges(&mut self, ranges: &[(u32, u32)]) {
+        let mut table = [(0u32, 0u32); 4];
+        let mut idx = 0usize;
+        for &(base, len) in ranges {
+            if idx >= table.len() {
+                break;
+            }
+            if len == 0 {
+                continue;
+            }
+            let max_len = (0x1_0000_0000u64.saturating_sub(u64::from(base))).min(u32::MAX as u64) as u32;
+            let clamped = len.min(max_len);
+            if clamped > 0 {
+                table[idx] = (base, clamped);
+                idx += 1;
+            }
+        }
+        self.fastmem_ram_ranges = table;
     }
 
     /// Registers a sorted `(fault_byte_off, cold_byte_off)` table for this module's
@@ -1328,6 +1358,7 @@ impl LoadedModule {
             },
             ir_spill: [0; 8],
             fn_fault_backpatch: fault_backpatch_helper as *const () as usize,
+            fastmem_ram_ranges: self.fastmem_ram_ranges,
         };
 
         let enter_fn: OverrideFn = unsafe { std::mem::transmute(enter_ptr) };
@@ -1372,6 +1403,7 @@ impl LoadedModule {
             },
             ir_spill: [0; 8],
             fn_fault_backpatch: fault_backpatch_helper as *const () as usize,
+            fastmem_ram_ranges: self.fastmem_ram_ranges,
         }
     }
 
@@ -1416,6 +1448,7 @@ impl LoadedModule {
         );
         ec.loaded_ptr = self as *const LoadedModule;
         ec.plugin_state = unsafe { *self.plugin_state.get() };
+        ec.fastmem_ram_ranges = self.fastmem_ram_ranges;
         ec.stale_ptr = if self.any_stale {
             self.stale.as_ptr()
         } else {
@@ -1466,6 +1499,7 @@ impl LoadedModule {
             enter_rsp: 0,
             fn_fault_backpatch: fault_backpatch_helper as *const () as usize,
             _pad_fault: 0,
+            fastmem_ram_ranges: self.fastmem_ram_ranges,
         };
         ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
         ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;
@@ -1513,6 +1547,7 @@ impl LoadedModule {
         );
         ec.loaded_ptr = self as *const LoadedModule;
         ec.plugin_state = unsafe { *self.plugin_state.get() };
+        ec.fastmem_ram_ranges = self.fastmem_ram_ranges;
         ec.stale_ptr = if self.any_stale {
             self.stale.as_ptr()
         } else {
@@ -1591,6 +1626,7 @@ impl LoadedModule {
             enter_rsp: 0,
             fn_fault_backpatch: fault_backpatch_helper as *const () as usize,
             _pad_fault: 0,
+            fastmem_ram_ranges: self.fastmem_ram_ranges,
         };
         ec.ctx.fpr_ptr = ec.ctx.fpr.as_mut_ptr() as *mut f64;
         ec.ctx.fpscr_ptr = &mut ec.ctx.fpscr;

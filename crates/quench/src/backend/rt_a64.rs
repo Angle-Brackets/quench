@@ -271,6 +271,8 @@ pub(crate) enum StubId {
     ShiftAsrC,
     ShiftRorC,
     FaultBackpatch,
+    PsqLoadQuant,
+    PsqStoreQuant,
 }
 
 pub(crate) struct RuntimeStubs {
@@ -294,6 +296,8 @@ pub(crate) struct RuntimeStubs {
     pub(crate) shift_asr_c: usize,
     pub(crate) shift_ror_c: usize,
     pub(crate) fault_backpatch: usize,
+    pub(crate) psq_load_quant: usize,
+    pub(crate) psq_store_quant: usize,
 }
 
 impl RuntimeStubs {
@@ -318,6 +322,8 @@ impl RuntimeStubs {
             StubId::ShiftAsrC => self.shift_asr_c,
             StubId::ShiftRorC => self.shift_ror_c,
             StubId::FaultBackpatch => self.fault_backpatch,
+            StubId::PsqLoadQuant => self.psq_load_quant,
+            StubId::PsqStoreQuant => self.psq_store_quant,
         }
     }
 }
@@ -385,6 +391,7 @@ pub(crate) fn entries_and_origins(
     (entries, origins)
 }
 
+#[allow(dead_code)]
 pub(crate) fn emit_runtime_stubs(buf: &mut CodeBuf) -> RuntimeStubs {
     emit_runtime_stubs_for(buf, ContextOffsets::ARM32, MemoryMode::PageTable)
 }
@@ -612,6 +619,74 @@ pub(crate) fn emit_runtime_stubs_for(
                 buf.emit(a64::msr_nzcv(23));
             }
         }
+        if memory_mode == MemoryMode::FaultFastmem {
+            if let Some(w) = width {
+                // Inline RAM-range fast hit so backpatched mixed RAM+MMIO sites
+                // serve normal RAM directly without a host FFI round-trip.
+                // Preserves `x0..x3`, `x27`, and `NZCV` (uses `w23` as NZCV scratch).
+                buf.emit(a64::mrs_nzcv(23));
+                buf.emit(a64::stp64_pre(0, 1, SP, -32));
+                buf.emit(a64::stp64_off(2, 3, SP, 16));
+                let j_null = buf.emit(a64::nop());
+                let mut hit_jumps = Vec::with_capacity(4);
+                let mut end_jumps = Vec::with_capacity(4);
+                for slot in 0..4usize {
+                    let off = abi.fastmem_ram_ranges + (slot as u16) * 8;
+                    buf.emit(a64::ldr32_uoff(0, 19, off));
+                    buf.emit(a64::ldr32_uoff(1, 19, off + 4));
+                    end_jumps.push(buf.emit(a64::nop()));
+                    let j_skip = if w > 1 {
+                        buf.emit(a64::cmp32_imm(1, (w - 1) as u16));
+                        let j = buf.emit(a64::nop());
+                        buf.emit(a64::sub32_imm(1, 1, (w - 1) as u16, false));
+                        Some(j)
+                    } else {
+                        None
+                    };
+                    buf.emit(a64::sub32_reg(2, 16, 0, Shift::Lsl, 0));
+                    buf.emit(a64::cmp32_reg(2, 1));
+                    hit_jumps.push(buf.emit(a64::nop()));
+                    if let Some(j) = j_skip {
+                        let next = buf.pos();
+                        buf.patch(j, a64::b_cond(cond::LS, next as i32 - j as i32));
+                    }
+                }
+                let j_miss = buf.emit(a64::nop());
+                let hit_pos = buf.pos();
+                for j in hit_jumps {
+                    buf.patch(j, a64::b_cond(cond::LO, hit_pos as i32 - j as i32));
+                }
+                buf.emit(a64::mov32(2, 16));
+                buf.emit(a64::add64_reg(2, 20, 2, Shift::Lsl, 0));
+                match (w, abi.guest_arch == GuestArch::Ppc32) {
+                    (1, _) => buf.emit(a64::ldrb_uoff(26, 2, 0)),
+                    (2, true) => {
+                        buf.emit(a64::ldrh_uoff(26, 2, 0));
+                        buf.emit(a64::rev16_32(26, 26))
+                    }
+                    (2, false) => buf.emit(a64::ldrh_uoff(26, 2, 0)),
+                    (4, true) => {
+                        buf.emit(a64::ldr32_uoff(26, 2, 0));
+                        buf.emit(a64::rev32(26, 26))
+                    }
+                    (4, false) => buf.emit(a64::ldr32_uoff(26, 2, 0)),
+                    _ => unreachable!(),
+                };
+                buf.emit(a64::ldp64_off(2, 3, SP, 16));
+                buf.emit(a64::ldp64_post(0, 1, SP, 32));
+                buf.emit(a64::msr_nzcv(23));
+                buf.emit(a64::ret());
+                let slow_pos = buf.pos();
+                buf.patch(j_null, a64::cbz64(20, slow_pos as i32 - j_null as i32));
+                for j in end_jumps {
+                    buf.patch(j, a64::cbz32(1, slow_pos as i32 - j as i32));
+                }
+                buf.patch(j_miss, a64::b_rel(slow_pos as i32 - j_miss as i32));
+                buf.emit(a64::ldp64_off(2, 3, SP, 16));
+                buf.emit(a64::ldp64_post(0, 1, SP, 32));
+                buf.emit(a64::msr_nzcv(23));
+            }
+        }
         buf.emit(a64::stp64_pre(29, 30, SP, -32));
         buf.emit(a64::mov_sp(29, SP));
         buf.emit(a64::str32_uoff(16, SP, 16));
@@ -750,6 +825,78 @@ pub(crate) fn emit_runtime_stubs_for(
                     }
                     buf.patch(j_pt_page, a64::cbz64(2, slow_pos as i32 - j_pt_page as i32));
                 }
+                buf.emit(a64::ldp64_off(2, 3, SP, 16));
+                buf.emit(a64::ldp64_post(0, 1, SP, 32));
+                buf.emit(a64::msr_nzcv(23));
+            }
+        }
+        if memory_mode == MemoryMode::FaultFastmem {
+            if let Some(width) = gp_width {
+                // Inline RAM-range fast hit for backpatched mixed RAM+MMIO writes.
+                buf.emit(a64::mrs_nzcv(23));
+                buf.emit(a64::stp64_pre(0, 1, SP, -32));
+                buf.emit(a64::stp64_off(2, 3, SP, 16));
+                let j_null = buf.emit(a64::nop());
+                let mut hit_jumps = Vec::with_capacity(4);
+                let mut end_jumps = Vec::with_capacity(4);
+                for slot in 0..4usize {
+                    let off = abi.fastmem_ram_ranges + (slot as u16) * 8;
+                    buf.emit(a64::ldr32_uoff(0, 19, off));
+                    buf.emit(a64::ldr32_uoff(1, 19, off + 4));
+                    end_jumps.push(buf.emit(a64::nop()));
+                    let j_skip = if width > 1 {
+                        buf.emit(a64::cmp32_imm(1, (width - 1) as u16));
+                        let j = buf.emit(a64::nop());
+                        buf.emit(a64::sub32_imm(1, 1, (width - 1) as u16, false));
+                        Some(j)
+                    } else {
+                        None
+                    };
+                    buf.emit(a64::sub32_reg(2, 16, 0, Shift::Lsl, 0));
+                    buf.emit(a64::cmp32_reg(2, 1));
+                    hit_jumps.push(buf.emit(a64::nop()));
+                    if let Some(j) = j_skip {
+                        let next = buf.pos();
+                        buf.patch(j, a64::b_cond(cond::LS, next as i32 - j as i32));
+                    }
+                }
+                let j_miss = buf.emit(a64::nop());
+                let hit_pos = buf.pos();
+                for j in hit_jumps {
+                    buf.patch(j, a64::b_cond(cond::LO, hit_pos as i32 - j as i32));
+                }
+                buf.emit(a64::mov32(2, 16));
+                buf.emit(a64::add64_reg(2, 21, 2, Shift::Lsl, 0));
+                match (width, abi.guest_arch == GuestArch::Ppc32) {
+                    (1, _) => {
+                        buf.emit(a64::strb_uoff(26, 2, 0));
+                    }
+                    (2, true) => {
+                        buf.emit(a64::rev16_32(3, 26));
+                        buf.emit(a64::strh_uoff(3, 2, 0));
+                    }
+                    (2, false) => {
+                        buf.emit(a64::strh_uoff(26, 2, 0));
+                    }
+                    (4, true) => {
+                        buf.emit(a64::rev32(3, 26));
+                        buf.emit(a64::str32_uoff(3, 2, 0));
+                    }
+                    (4, false) => {
+                        buf.emit(a64::str32_uoff(26, 2, 0));
+                    }
+                    _ => unreachable!(),
+                }
+                buf.emit(a64::ldp64_off(2, 3, SP, 16));
+                buf.emit(a64::ldp64_post(0, 1, SP, 32));
+                buf.emit(a64::msr_nzcv(23));
+                buf.emit(a64::ret());
+                let slow_pos = buf.pos();
+                buf.patch(j_null, a64::cbz64(21, slow_pos as i32 - j_null as i32));
+                for j in end_jumps {
+                    buf.patch(j, a64::cbz32(1, slow_pos as i32 - j as i32));
+                }
+                buf.patch(j_miss, a64::b_rel(slow_pos as i32 - j_miss as i32));
                 buf.emit(a64::ldp64_off(2, 3, SP, 16));
                 buf.emit(a64::ldp64_post(0, 1, SP, 32));
                 buf.emit(a64::msr_nzcv(23));
@@ -1011,6 +1158,290 @@ pub(crate) fn emit_runtime_stubs_for(
     buf.emit(a64::add64_imm(SP, SP, 688, false));
     buf.emit(a64::br(17));
 
+    // 12. PPC32 quantized paired-single stubs (`PsqLoadQuant` / `PsqStoreQuant`).
+    //     ABI: w16 = ea, w17 = gqr, w26 = w(0|1); d30 = ps0, d31 = ps1.
+    //     Preserves x0..x15, x19..x29 (including x23), d0..d29, NZCV. Never touches x18.
+    let (psq_load_quant, psq_store_quant) = if abi.guest_arch == GuestArch::Ppc32 {
+        let emit_psq_read_elem = |buf: &mut CodeBuf, elem_w: u8, signed: bool| {
+            if let MemoryMode::Fastmem { mask } = memory_mode {
+                if let Some(m) = mask {
+                    buf.mov_imm32(17, m);
+                    buf.emit(a64::and32_reg(16, 16, 17, Shift::Lsl, 0));
+                }
+                match (elem_w, signed) {
+                    (1, false) => {
+                        buf.emit(a64::ldrb_reg_uxtw(26, 20, 16));
+                    }
+                    (1, true) => {
+                        buf.emit(a64::ldrsb32_reg_uxtw(26, 20, 16));
+                    }
+                    (2, false) => {
+                        buf.emit(a64::ldrh_reg_uxtw(26, 20, 16));
+                        buf.emit(a64::rev16_32(26, 26));
+                        buf.emit(a64::uxth32(26, 26));
+                    }
+                    (2, true) => {
+                        buf.emit(a64::ldrh_reg_uxtw(26, 20, 16));
+                        buf.emit(a64::rev16_32(26, 26));
+                        buf.emit(a64::sxth32(26, 26));
+                    }
+                    (4, _) => {
+                        buf.emit(a64::ldr32_reg_uxtw(26, 20, 16));
+                        buf.emit(a64::rev32(26, 26));
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                match (elem_w, signed) {
+                    (1, false) => bl_to(buf, slow_read8),
+                    (1, true) => {
+                        bl_to(buf, slow_read8);
+                        buf.emit(a64::sxtb32(26, 26));
+                    }
+                    (2, false) => {
+                        bl_to(buf, slow_read16);
+                        buf.emit(a64::uxth32(26, 26));
+                    }
+                    (2, true) => {
+                        bl_to(buf, slow_read16);
+                        buf.emit(a64::sxth32(26, 26));
+                    }
+                    (4, _) => {
+                        bl_to(buf, slow_read32);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        };
+
+        // Frame (64B, 16B-aligned):
+        //   [sp+16]: w, [sp+20]: ea, [sp+24]: gqr, [sp+28]: nzcv,
+        //   [sp+32]: dequant/scale (f64), [sp+40]: ps0 (f64), [sp+48]: ps1 (f64).
+        let load_start = buf.pos();
+        buf.emit(a64::stp64_pre(29, 30, SP, -64));
+        buf.emit(a64::mov_sp(29, SP));
+        buf.emit(a64::mrs_nzcv(23));
+        buf.emit(a64::str32_uoff(26, SP, 16));
+        buf.emit(a64::str32_uoff(16, SP, 20));
+        buf.emit(a64::str32_uoff(17, SP, 24));
+        buf.emit(a64::str32_uoff(23, SP, 28));
+        // dequant = f64::from_bits(((1023 - ld_scale) as u64) << 52)
+        buf.emit(a64::ubfx32(16, 17, 24, 6));
+        buf.emit(a64::lsl32_imm(16, 16, 26));
+        buf.emit(a64::asr32_imm(16, 16, 26));
+        buf.mov_imm32(17, 1023);
+        buf.emit(a64::sub32_reg(16, 17, 16, Shift::Lsl, 0));
+        buf.emit(a64::lsl64_imm(16, 16, 52));
+        buf.emit(a64::str64_uoff(16, SP, 32));
+        buf.emit(a64::ldr32_uoff(17, SP, 24));
+        buf.emit(a64::ubfx32(17, 17, 16, 3));
+
+        let mut j_ld_done = Vec::with_capacity(5);
+        for &(ty, elem_w, signed) in &[
+            (0u16, 4u8, false),
+            (4, 1, false),
+            (5, 2, false),
+            (6, 1, true),
+            (7, 2, true),
+        ] {
+            buf.emit(a64::cmp32_imm(17, ty));
+            let j_skip = buf.emit(a64::nop());
+            buf.emit(a64::ldr32_uoff(16, SP, 20));
+            emit_psq_read_elem(buf, elem_w, signed);
+            if ty == 0 {
+                buf.emit(a64::fmov_s_from_w(30, 26));
+                buf.emit(a64::fcvt_d_from_s(30, 30));
+            } else {
+                if signed {
+                    buf.emit(a64::scvtf_d_from_w(30, 26));
+                } else {
+                    buf.emit(a64::ucvtf_d_from_w(30, 26));
+                }
+                buf.emit(a64::ldr64_uoff(16, SP, 32));
+                buf.emit(a64::fmov_d_from_x(31, 16));
+                buf.emit(a64::fmul_d(30, 30, 31));
+                buf.emit(a64::fcvt_s_from_d(30, 30));
+                buf.emit(a64::fcvt_d_from_s(30, 30));
+            }
+            buf.emit(a64::fmov_x_from_d(16, 30));
+            buf.emit(a64::str64_uoff(16, SP, 40));
+            buf.emit(a64::ldr32_uoff(16, SP, 16));
+            let j_w1 = buf.emit(a64::nop());
+            buf.emit(a64::ldr32_uoff(16, SP, 20));
+            buf.emit(a64::add32_imm(16, 16, elem_w as u16, false));
+            emit_psq_read_elem(buf, elem_w, signed);
+            if ty == 0 {
+                buf.emit(a64::fmov_s_from_w(31, 26));
+                buf.emit(a64::fcvt_d_from_s(31, 31));
+            } else {
+                if signed {
+                    buf.emit(a64::scvtf_d_from_w(31, 26));
+                } else {
+                    buf.emit(a64::ucvtf_d_from_w(31, 26));
+                }
+                buf.emit(a64::ldr64_uoff(16, SP, 32));
+                buf.emit(a64::fmov_d_from_x(30, 16));
+                buf.emit(a64::fmul_d(31, 31, 30));
+                buf.emit(a64::fcvt_s_from_d(31, 31));
+                buf.emit(a64::fcvt_d_from_s(31, 31));
+            }
+            buf.emit(a64::ldr64_uoff(16, SP, 40));
+            buf.emit(a64::fmov_d_from_x(30, 16));
+            let j_w_done = buf.emit(a64::nop());
+            let w1_pos = buf.pos();
+            buf.patch(j_w1, a64::cbnz32(16, w1_pos as i32 - j_w1 as i32));
+            buf.mov_imm64(16, 0x3FF0_0000_0000_0000);
+            buf.emit(a64::fmov_d_from_x(31, 16));
+            let w_done_pos = buf.pos();
+            buf.patch(j_w_done, a64::b_rel(w_done_pos as i32 - j_w_done as i32));
+            j_ld_done.push(buf.emit(a64::nop()));
+            let skip_pos = buf.pos();
+            buf.patch(j_skip, a64::b_cond(cond::NE, skip_pos as i32 - j_skip as i32));
+        }
+        // Types 1, 2, 3 -> (0.0, if w { 1.0 } else { 0.0 })
+        buf.emit(a64::fmov_d_from_x(30, ZR));
+        buf.emit(a64::fmov_d_from_x(31, ZR));
+        buf.emit(a64::ldr32_uoff(16, SP, 16));
+        let j_ld_z = buf.emit(a64::nop());
+        buf.mov_imm64(16, 0x3FF0_0000_0000_0000);
+        buf.emit(a64::fmov_d_from_x(31, 16));
+        let ld_end = buf.pos();
+        buf.patch(j_ld_z, a64::cbz32(16, ld_end as i32 - j_ld_z as i32));
+        for j in j_ld_done {
+            buf.patch(j, a64::b_rel(ld_end as i32 - j as i32));
+        }
+        buf.emit(a64::ldr32_uoff(23, SP, 28));
+        buf.emit(a64::msr_nzcv(23));
+        buf.emit(a64::ldp64_post(29, 30, SP, 64));
+        buf.emit(a64::ret());
+
+        let emit_psq_write_elem = |buf: &mut CodeBuf, elem_w: u8| {
+            if let MemoryMode::Fastmem { mask } = memory_mode {
+                if let Some(m) = mask {
+                    buf.mov_imm32(17, m);
+                    buf.emit(a64::and32_reg(16, 16, 17, Shift::Lsl, 0));
+                }
+                match elem_w {
+                    // Fastmem hot paths address the flat arena through x20 for both loads and stores.
+                    1 => {
+                        buf.emit(a64::strb_reg_uxtw(26, 20, 16));
+                    }
+                    2 => {
+                        buf.emit(a64::rev16_32(17, 26));
+                        buf.emit(a64::strh_reg_uxtw(17, 20, 16));
+                    }
+                    4 => {
+                        buf.emit(a64::rev32(17, 26));
+                        buf.emit(a64::str32_reg_uxtw(17, 20, 16));
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                match elem_w {
+                    1 => bl_to(buf, slow_write8),
+                    2 => bl_to(buf, slow_write16),
+                    4 => bl_to(buf, slow_write32),
+                    _ => unreachable!(),
+                }
+            }
+        };
+        let emit_quant_clamp = |buf: &mut CodeBuf, d_val: u8, d_tmp: u8, min_i: i32, max_i: i32| {
+            buf.emit(a64::ldr64_uoff(16, SP, 32));
+            buf.emit(a64::fmov_d_from_x(d_tmp, 16));
+            buf.emit(a64::fmul_d(d_val, d_val, d_tmp));
+            // ARMv8 `fcvtzs w, d` converts NaN->0 and saturates ±Inf/overflow to i32::MIN/MAX.
+            buf.emit(a64::fcvtzs_w_from_d(26, d_val));
+            buf.mov_imm32(17, min_i as u32);
+            buf.emit(a64::cmp32_reg(26, 17));
+            buf.emit(a64::csel32(26, 26, 17, cond::GE));
+            buf.mov_imm32(17, max_i as u32);
+            buf.emit(a64::cmp32_reg(26, 17));
+            buf.emit(a64::csel32(26, 26, 17, cond::LE));
+        };
+
+        let store_start = buf.pos();
+        buf.emit(a64::stp64_pre(29, 30, SP, -64));
+        buf.emit(a64::mov_sp(29, SP));
+        buf.emit(a64::mrs_nzcv(23));
+        buf.emit(a64::str32_uoff(26, SP, 16));
+        buf.emit(a64::str32_uoff(16, SP, 20));
+        buf.emit(a64::str32_uoff(17, SP, 24));
+        buf.emit(a64::str32_uoff(23, SP, 28));
+        buf.emit(a64::stp_d_off(30, 31, SP, 40));
+        // scale = f64::from_bits(((1023 + st_scale) as u64) << 52)
+        buf.emit(a64::ubfx32(16, 17, 8, 6));
+        buf.emit(a64::lsl32_imm(16, 16, 26));
+        buf.emit(a64::asr32_imm(16, 16, 26));
+        buf.mov_imm32(17, 1023);
+        buf.emit(a64::add32_reg(16, 17, 16, Shift::Lsl, 0));
+        buf.emit(a64::lsl64_imm(16, 16, 52));
+        buf.emit(a64::str64_uoff(16, SP, 32));
+        buf.emit(a64::ldr32_uoff(17, SP, 24));
+        buf.emit(a64::and32_imm(17, 17, 7).unwrap());
+
+        let mut j_st_done = Vec::with_capacity(5);
+        // Type 0 (defensive: f64->f32 + write32_be).
+        buf.emit(a64::cmp32_imm(17, 0));
+        let j_st0_skip = buf.emit(a64::nop());
+        buf.emit(a64::fcvt_s_from_d(30, 30));
+        buf.emit(a64::fmov_w_from_s(26, 30));
+        buf.emit(a64::ldr32_uoff(16, SP, 20));
+        emit_psq_write_elem(buf, 4);
+        buf.emit(a64::ldr32_uoff(16, SP, 16));
+        let j_st0_w1 = buf.emit(a64::nop());
+        buf.emit(a64::ldr64_uoff(16, SP, 48));
+        buf.emit(a64::fmov_d_from_x(31, 16));
+        buf.emit(a64::fcvt_s_from_d(31, 31));
+        buf.emit(a64::fmov_w_from_s(26, 31));
+        buf.emit(a64::ldr32_uoff(16, SP, 20));
+        buf.emit(a64::add32_imm(16, 16, 4, false));
+        emit_psq_write_elem(buf, 4);
+        let st0_w1_pos = buf.pos();
+        buf.patch(j_st0_w1, a64::cbnz32(16, st0_w1_pos as i32 - j_st0_w1 as i32));
+        j_st_done.push(buf.emit(a64::nop()));
+        let st0_skip_pos = buf.pos();
+        buf.patch(j_st0_skip, a64::b_cond(cond::NE, st0_skip_pos as i32 - j_st0_skip as i32));
+
+        for &(ty, elem_w, min_i, max_i) in &[
+            (4u16, 1u8, 0i32, 255i32),
+            (5, 2, 0, 65535),
+            (6, 1, -128, 127),
+            (7, 2, -32768, 32767),
+        ] {
+            buf.emit(a64::cmp32_imm(17, ty));
+            let j_skip = buf.emit(a64::nop());
+            emit_quant_clamp(buf, 30, 31, min_i, max_i);
+            buf.emit(a64::ldr32_uoff(16, SP, 20));
+            emit_psq_write_elem(buf, elem_w);
+            buf.emit(a64::ldr32_uoff(16, SP, 16));
+            let j_w1 = buf.emit(a64::nop());
+            buf.emit(a64::ldr64_uoff(16, SP, 48));
+            buf.emit(a64::fmov_d_from_x(31, 16));
+            emit_quant_clamp(buf, 31, 30, min_i, max_i);
+            buf.emit(a64::ldr32_uoff(16, SP, 20));
+            buf.emit(a64::add32_imm(16, 16, elem_w as u16, false));
+            emit_psq_write_elem(buf, elem_w);
+            let w1_pos = buf.pos();
+            buf.patch(j_w1, a64::cbnz32(16, w1_pos as i32 - j_w1 as i32));
+            j_st_done.push(buf.emit(a64::nop()));
+            let skip_pos = buf.pos();
+            buf.patch(j_skip, a64::b_cond(cond::NE, skip_pos as i32 - j_skip as i32));
+        }
+
+        let st_end = buf.pos();
+        for j in j_st_done {
+            buf.patch(j, a64::b_rel(st_end as i32 - j as i32));
+        }
+        buf.emit(a64::ldr32_uoff(23, SP, 28));
+        buf.emit(a64::msr_nzcv(23));
+        buf.emit(a64::ldp64_post(29, 30, SP, 64));
+        buf.emit(a64::ret());
+
+        (load_start, store_start)
+    } else {
+        (0, 0)
+    };
+
     RuntimeStubs {
         enter,
         sync_out,
@@ -1032,6 +1463,8 @@ pub(crate) fn emit_runtime_stubs_for(
         shift_asr_c,
         shift_ror_c,
         fault_backpatch,
+        psq_load_quant,
+        psq_store_quant,
     }
 }
 

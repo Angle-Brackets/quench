@@ -60,6 +60,7 @@ pub(crate) struct ContextOffsets {
     pub fn_ppc_helper: u16,
     pub fn_gather_pipe_flush: u16,
     pub fn_fault_backpatch: u16,
+    pub fastmem_ram_ranges: u16,
 }
 
 impl ContextOffsets {
@@ -115,6 +116,7 @@ impl ContextOffsets {
         fn_ppc_helper: 0,
         fn_gather_pipe_flush: 0,
         fn_fault_backpatch: arm32_offsets::FN_FAULT_BACKPATCH,
+        fastmem_ram_ranges: arm32_offsets::FASTMEM_RAM_RANGES,
     };
 
     pub(crate) const PPC32: ContextOffsets = ContextOffsets {
@@ -169,5 +171,6 @@ impl ContextOffsets {
         fn_ppc_helper: ppc32_offsets::FN_PPC_HELPER,
         fn_gather_pipe_flush: ppc32_offsets::FN_GATHER_PIPE_FLUSH,
         fn_fault_backpatch: ppc32_offsets::FN_FAULT_BACKPATCH,
+        fastmem_ram_ranges: ppc32_offsets::FASTMEM_RAM_RANGES,
     };
 }

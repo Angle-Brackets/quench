@@ -276,6 +276,7 @@ struct MemAccess {
     fastmem: bool,
     fault_fastmem: bool,
     mask: Option<u32>,
+    ram_ranges: [(u32, u32); 4],
 }
 
 impl MemAccess {
@@ -287,6 +288,7 @@ impl MemAccess {
                 fastmem: false,
                 fault_fastmem: false,
                 mask: None,
+                ram_ranges: [(0, 0); 4],
             };
         }
         let flags = unsafe { (*loaded_ptr).flags() };
@@ -297,11 +299,30 @@ impl MemAccess {
         } else {
             None
         };
+        let ram_ranges = if fault_fastmem {
+            unsafe { (*ec).fastmem_ram_ranges }
+        } else {
+            [(0, 0); 4]
+        };
         Self {
             fastmem,
             fault_fastmem,
             mask,
+            ram_ranges,
         }
+    }
+
+    #[inline(always)]
+    fn in_ram(self, addr: u32, width: u32) -> bool {
+        for &(base, len) in &self.ram_ranges {
+            if len == 0 {
+                break;
+            }
+            if len >= width && addr.wrapping_sub(base) <= len - width {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline(always)]
@@ -315,6 +336,10 @@ impl MemAccess {
     #[inline]
     unsafe fn read8(self, ctx: &mut Ppc32Context, addr: u32) -> u8 {
         if self.fault_fastmem {
+            let base = ctx.read_pages as *const u8;
+            if !base.is_null() && self.in_ram(addr, 1) {
+                return unsafe { *base.add(addr as usize) };
+            }
             return unsafe { ((*ctx.host).read8)(ctx, addr) };
         }
         if self.fastmem {
@@ -329,6 +354,12 @@ impl MemAccess {
     #[inline]
     unsafe fn read16_be(self, ctx: &mut Ppc32Context, addr: u32) -> u16 {
         if self.fault_fastmem {
+            let base = ctx.read_pages as *const u8;
+            if !base.is_null() && self.in_ram(addr, 2) {
+                return u16::from_be(unsafe {
+                    (base.add(addr as usize) as *const u16).read_unaligned()
+                });
+            }
             return unsafe { ((*ctx.host).read16)(ctx, addr) };
         }
         if self.fastmem {
@@ -345,6 +376,12 @@ impl MemAccess {
     #[inline]
     unsafe fn read32_be(self, ctx: &mut Ppc32Context, addr: u32) -> u32 {
         if self.fault_fastmem {
+            let base = ctx.read_pages as *const u8;
+            if !base.is_null() && self.in_ram(addr, 4) {
+                return u32::from_be(unsafe {
+                    (base.add(addr as usize) as *const u32).read_unaligned()
+                });
+            }
             return unsafe { ((*ctx.host).read32)(ctx, addr) };
         }
         if self.fastmem {
@@ -361,6 +398,11 @@ impl MemAccess {
     #[inline]
     unsafe fn write8(self, ctx: &mut Ppc32Context, addr: u32, val: u8) {
         if self.fault_fastmem {
+            let base = ctx.write_pages as *mut u8;
+            if !base.is_null() && self.in_ram(addr, 1) {
+                unsafe { *base.add(addr as usize) = val };
+                return;
+            }
             unsafe { ((*ctx.host).write8)(ctx, addr, val) };
             return;
         }
@@ -377,6 +419,11 @@ impl MemAccess {
     #[inline]
     unsafe fn write16_be(self, ctx: &mut Ppc32Context, addr: u32, val: u16) {
         if self.fault_fastmem {
+            let base = ctx.write_pages as *mut u8;
+            if !base.is_null() && self.in_ram(addr, 2) {
+                unsafe { (base.add(addr as usize) as *mut u16).write_unaligned(val.to_be()) };
+                return;
+            }
             unsafe { ((*ctx.host).write16)(ctx, addr, val) };
             return;
         }
@@ -395,6 +442,11 @@ impl MemAccess {
     #[inline]
     unsafe fn write32_be(self, ctx: &mut Ppc32Context, addr: u32, val: u32) {
         if self.fault_fastmem {
+            let base = ctx.write_pages as *mut u8;
+            if !base.is_null() && self.in_ram(addr, 4) {
+                unsafe { (base.add(addr as usize) as *mut u32).write_unaligned(val.to_be()) };
+                return;
+            }
             unsafe { ((*ctx.host).write32)(ctx, addr, val) };
             return;
         }
@@ -603,6 +655,10 @@ aot_helper_fn!(
             let mem = unsafe { MemAccess::from_ec(ec) };
             let ctx = unsafe { &mut (*ec).ctx };
             let ea = arg0 & !31;
+            if mem.fault_fastmem && !ctx.write_pages.is_null() && mem.in_ram(ea, 32) {
+                unsafe { std::ptr::write_bytes((ctx.write_pages as *mut u8).add(ea as usize), 0, 32) };
+                return;
+            }
             if !mem.fastmem && !mem.fault_fastmem && !ctx.write_pages.is_null() {
                 let page = unsafe { *ctx.write_pages.add((ea >> 12) as usize) };
                 let off = (ea & 0xFFF) as usize;

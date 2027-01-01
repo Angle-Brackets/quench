@@ -221,6 +221,7 @@ pub mod offsets {
     pub const STALE_PTR: u16 = 824;
     pub const IR_SPILL: u16 = 832;
     pub const FN_FAULT_BACKPATCH: u16 = 896;
+    pub const FASTMEM_RAM_RANGES: u16 = 904;
 }
 
 #[cfg(target_pointer_width = "64")]

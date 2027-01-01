@@ -274,6 +274,9 @@ pub(crate) enum StubId {
     ShiftRorC,
     StaleCheck,
     FaultBackpatch,
+    FaultSlowMem,
+    PsqLoadQuant,
+    PsqStoreQuant,
 }
 
 pub(crate) struct RuntimeStubs {
@@ -299,6 +302,9 @@ pub(crate) struct RuntimeStubs {
     pub(crate) shift_ror_c: usize,
     pub(crate) stale_check: usize,
     pub(crate) fault_backpatch: usize,
+    pub(crate) fault_slow_mem: usize,
+    pub(crate) psq_load_quant: usize,
+    pub(crate) psq_store_quant: usize,
 }
 
 impl RuntimeStubs {
@@ -325,6 +331,9 @@ impl RuntimeStubs {
             StubId::ShiftRorC => self.shift_ror_c,
             StubId::StaleCheck => self.stale_check,
             StubId::FaultBackpatch => self.fault_backpatch,
+            StubId::FaultSlowMem => self.fault_slow_mem,
+            StubId::PsqLoadQuant => self.psq_load_quant,
+            StubId::PsqStoreQuant => self.psq_store_quant,
         }
     }
 }
@@ -563,13 +572,14 @@ pub(crate) fn emit_runtime_stubs_with_pins(
     buf: &mut X64Buf,
     emit_budget_checks: bool,
     sync_arm32_pins: bool,
+    memory_mode: MemoryMode,
 ) -> RuntimeStubs {
     emit_runtime_stubs_for(
         buf,
         emit_budget_checks,
         sync_arm32_pins,
         ContextOffsets::ARM32,
-        MemoryMode::PageTable,
+        memory_mode,
     )
 }
 
@@ -751,6 +761,62 @@ pub(crate) fn emit_runtime_stubs_for(
                 }
             }
         }
+        if memory_mode == MemoryMode::FaultFastmem {
+            if let Some(w) = width {
+                // Inline RAM-range fast hit so backpatched mixed RAM+MMIO sites
+                // serve normal RAM directly without a host FFI round-trip.
+                let mut miss_jumps = Vec::with_capacity(5);
+                buf.test_r64_r64(R12, R12);
+                miss_jumps.push(buf.jcc_rel32(cc::Z));
+                let mut hit_jumps = Vec::with_capacity(4);
+                for slot in 0..4usize {
+                    let off = abi.fastmem_ram_ranges as i32 + (slot as i32) * 8;
+                    buf.ldr_r32_mem(RCX, RBX, off + 4);
+                    buf.test_r32_r32(RCX, RCX);
+                    miss_jumps.push(buf.jcc_rel32(cc::Z));
+                    let skip_slot = if w > 1 {
+                        buf.alu_r32_imm32(AluOp::Sub, RCX, (w - 1) as i32);
+                        Some(buf.jcc_rel32(cc::BE))
+                    } else {
+                        None
+                    };
+                    buf.mov_r32_r32(RAX, R10);
+                    buf.alu_r32_mem(AluOp::Sub, RAX, RBX, off);
+                    buf.alu_r32_r32(AluOp::Cmp, RAX, RCX);
+                    hit_jumps.push(buf.jcc_rel32(cc::B));
+                    if let Some(j_skip) = skip_slot {
+                        let next = buf.pos();
+                        buf.patch_rel32(j_skip, next);
+                    }
+                }
+                miss_jumps.push(buf.jmp_rel32());
+                let hit_pos = buf.pos();
+                for j in hit_jumps {
+                    buf.patch_rel32(j, hit_pos);
+                }
+                buf.mov_r32_r32(R10, R10);
+                match (w, abi.guest_arch == GuestArch::Ppc32) {
+                    (1, _) => buf.ldr_u8_sib(RAX, R12, R10, 1, 0),
+                    (2, true) => {
+                        buf.ldr_u16_sib(RAX, R12, R10, 1, 0);
+                        buf.bswap_r32(RAX);
+                        buf.shift_r32_imm(ShiftOp::Shr, RAX, 16);
+                    }
+                    (2, false) => buf.ldr_u16_sib(RAX, R12, R10, 1, 0),
+                    (4, true) => {
+                        buf.ldr_r32_sib(RAX, R12, R10, 1, 0);
+                        buf.bswap_r32(RAX);
+                    }
+                    (4, false) => buf.ldr_r32_sib(RAX, R12, R10, 1, 0),
+                    _ => unreachable!(),
+                }
+                buf.ret();
+                let slow_pos = buf.pos();
+                for j in miss_jumps {
+                    buf.patch_rel32(j, slow_pos);
+                }
+            }
+        }
         buf.alu_r64_imm32(AluOp::Sub, RSP, 8);
         buf.alu_r64_imm32(AluOp::Sub, RSP, 144);
         buf.str_r64_mem(R10, RSP, 0);
@@ -898,6 +964,62 @@ pub(crate) fn emit_runtime_stubs_for(
                         for j in pt_slow_jumps {
                             buf.patch_rel32(j, slow_pos);
                         }
+                    }
+                }
+            }
+            if memory_mode == MemoryMode::FaultFastmem {
+                if let Some(width) = gp_width {
+                    // Inline RAM-range fast hit for backpatched mixed RAM+MMIO writes.
+                    let mut miss_jumps = Vec::with_capacity(5);
+                    buf.test_r64_r64(R12, R12);
+                    miss_jumps.push(buf.jcc_rel32(cc::Z));
+                    let mut hit_jumps = Vec::with_capacity(4);
+                    for slot in 0..4usize {
+                        let off = abi.fastmem_ram_ranges as i32 + (slot as i32) * 8;
+                        buf.ldr_r32_mem(RCX, RBX, off + 4);
+                        buf.test_r32_r32(RCX, RCX);
+                        miss_jumps.push(buf.jcc_rel32(cc::Z));
+                        let skip_slot = if width > 1 {
+                            buf.alu_r32_imm32(AluOp::Sub, RCX, (width - 1) as i32);
+                            Some(buf.jcc_rel32(cc::BE))
+                        } else {
+                            None
+                        };
+                        buf.mov_r32_r32(RAX, R10);
+                        buf.alu_r32_mem(AluOp::Sub, RAX, RBX, off);
+                        buf.alu_r32_r32(AluOp::Cmp, RAX, RCX);
+                        hit_jumps.push(buf.jcc_rel32(cc::B));
+                        if let Some(j_skip) = skip_slot {
+                            let next = buf.pos();
+                            buf.patch_rel32(j_skip, next);
+                        }
+                    }
+                    miss_jumps.push(buf.jmp_rel32());
+                    let hit_pos = buf.pos();
+                    for j in hit_jumps {
+                        buf.patch_rel32(j, hit_pos);
+                    }
+                    buf.mov_r32_r32(R10, R10);
+                    buf.mov_r32_r32(RDX, R11);
+                    match (width, abi.guest_arch == GuestArch::Ppc32) {
+                        (1, _) => buf.str_r8_sib(RDX, R12, R10, 1, 0),
+                        (2, true) => {
+                            buf.bswap_r32(RDX);
+                            buf.shift_r32_imm(ShiftOp::Shr, RDX, 16);
+                            buf.str_r16_sib(RDX, R12, R10, 1, 0);
+                        }
+                        (2, false) => buf.str_r16_sib(RDX, R12, R10, 1, 0),
+                        (4, true) => {
+                            buf.bswap_r32(RDX);
+                            buf.str_r32_sib(RDX, R12, R10, 1, 0);
+                        }
+                        (4, false) => buf.str_r32_sib(RDX, R12, R10, 1, 0),
+                        _ => unreachable!(),
+                    }
+                    buf.ret();
+                    let slow_pos = buf.pos();
+                    for j in miss_jumps {
+                        buf.patch_rel32(j, slow_pos);
                     }
                 }
             }
@@ -1194,6 +1316,528 @@ pub(crate) fn emit_runtime_stubs_for(
     buf.popfq();
     buf.ret();
 
+    // 13. Shared FaultFastmem slow-memory trampoline (shrinks each cold fault stub to 20 bytes).
+    //     Entered from `.cold` tail via:
+    //       call FaultBackpatch; push imm32(packed_desc); call FaultSlowMem; jmp resume_pos
+    //     Entry: RSP % 16 == 0, [rsp+0] = ret_addr, [rsp+8] = packed_desc.
+    let fault_slow_mem = buf.pos();
+    buf.pushfq();
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 200); // RSP % 16 == 0
+    for &(reg, off) in &[
+        (RAX, 0),
+        (RCX, 8),
+        (RDX, 16),
+        (RBP, 40),
+        (RSI, 48),
+        (RDI, 56),
+        (R8, 64),
+        (R9, 72),
+        (R10, 80),
+        (R11, 88),
+        (R13, 104),
+    ] {
+        buf.str_r64_mem(reg, RSP, off);
+    }
+    buf.movups_store(RSP, 128, 0);
+    buf.movups_store(RSP, 144, 1);
+    buf.movups_store(RSP, 160, 2);
+
+    buf.ldr_r32_mem(RDX, RSP, 216);
+    buf.str_r32_mem(RDX, RSP, 176);
+
+    // Stage exact original 32-bit guest address into R10d.
+    buf.mov_r32_r32(RCX, RDX);
+    buf.alu_r32_imm32(AluOp::And, RCX, 15);
+    buf.ldr_r64_sib(R10, RSP, RCX, 8, 0);
+    buf.test_r32_imm32(RDX, 1 << 14);
+    let j_no_r12 = buf.jcc_rel8(cc::Z);
+    buf.alu_r64_r64(AluOp::Sub, R10, R12);
+    buf.patch_rel8(j_no_r12, buf.pos());
+    buf.mov_r32_r32(R10, R10);
+
+    // Dispatch read vs write.
+    buf.test_r32_imm32(RDX, 1 << 10);
+    let j_is_write = buf.jcc_rel32(cc::NZ);
+
+    // --- READ PATH ---
+    buf.mov_r32_r32(RCX, RDX);
+    buf.shift_r32_imm(ShiftOp::Shr, RCX, 8);
+    buf.alu_r32_imm32(AluOp::And, RCX, 3);
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 0);
+    let j_r8 = buf.jcc_rel32(cc::E);
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 1);
+    let j_r16 = buf.jcc_rel32(cc::E);
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 2);
+    let j_r32 = buf.jcc_rel32(cc::E);
+
+    // W64 read (GPR or f64).
+    buf.call_to(slow_read32);
+    buf.str_r32_mem(RAX, RSP, 184);
+    buf.alu_r32_imm32(AluOp::Add, R10, 4);
+    buf.call_to(slow_read32);
+    buf.ldr_r32_mem(RCX, RSP, 184);
+    buf.ldr_r32_mem(RDX, RSP, 176);
+    buf.test_r32_imm32(RDX, 1 << 15);
+    let j_r64_arm = buf.jcc_rel8(cc::Z);
+    buf.shift_r64_imm(ShiftOp::Shl, RCX, 32);
+    let j_r64_join = buf.jmp_rel8();
+    buf.patch_rel8(j_r64_arm, buf.pos());
+    buf.shift_r64_imm(ShiftOp::Shl, RAX, 32);
+    buf.patch_rel8(j_r64_join, buf.pos());
+    buf.alu_r64_r64(AluOp::Or, RAX, RCX);
+    buf.test_r32_imm32(RDX, 1 << 13);
+    let j_r64_noswap = buf.jcc_rel8(cc::Z);
+    buf.bswap_r64(RAX);
+    buf.patch_rel8(j_r64_noswap, buf.pos());
+    let j_read_done_64 = buf.jmp_rel32();
+
+    // W8 read (always GPR).
+    buf.patch_rel32(j_r8, buf.pos());
+    buf.call_to(slow_read8);
+    buf.ldr_r32_mem(RDX, RSP, 176);
+    buf.test_r32_imm32(RDX, 1 << 12);
+    let j_r8_done = buf.jcc_rel8(cc::Z);
+    buf.movsx_r32_r8(RAX, RAX);
+    buf.patch_rel8(j_r8_done, buf.pos());
+    let j_read_done_8 = buf.jmp_rel32();
+
+    // W16 read (always GPR).
+    buf.patch_rel32(j_r16, buf.pos());
+    buf.call_to(slow_read16);
+    buf.ldr_r32_mem(RDX, RSP, 176);
+    buf.test_r32_imm32(RDX, 1 << 13);
+    let j_r16_noswap = buf.jcc_rel8(cc::Z);
+    buf.bswap_r32(RAX);
+    buf.shift_r32_imm(ShiftOp::Shr, RAX, 16);
+    buf.patch_rel8(j_r16_noswap, buf.pos());
+    buf.test_r32_imm32(RDX, 1 << 12);
+    let j_r16_done = buf.jcc_rel8(cc::Z);
+    buf.movsx_r32_r16(RAX, RAX);
+    buf.patch_rel8(j_r16_done, buf.pos());
+    let j_read_done_16 = buf.jmp_rel32();
+
+    // W32 read (GPR or f32).
+    buf.patch_rel32(j_r32, buf.pos());
+    buf.call_to(slow_read32);
+    buf.ldr_r32_mem(RDX, RSP, 176);
+    buf.test_r32_imm32(RDX, 1 << 13);
+    let j_r32_noswap = buf.jcc_rel8(cc::Z);
+    buf.bswap_r32(RAX);
+    buf.patch_rel8(j_r32_noswap, buf.pos());
+
+    let read_store_pos = buf.pos();
+    buf.patch_rel32(j_read_done_64, read_store_pos);
+    buf.patch_rel32(j_read_done_8, read_store_pos);
+    buf.patch_rel32(j_read_done_16, read_store_pos);
+    buf.test_r32_imm32(RDX, 1 << 11);
+    let j_read_fp = buf.jcc_rel8(cc::NZ);
+    buf.mov_r32_r32(RCX, RDX);
+    buf.shift_r32_imm(ShiftOp::Shr, RCX, 4);
+    buf.alu_r32_imm32(AluOp::And, RCX, 15);
+    buf.str_r64_sib(RAX, RSP, RCX, 8, 0);
+    let j_restore_r = buf.jmp_rel32();
+
+    buf.patch_rel8(j_read_fp, buf.pos());
+    buf.str_r64_mem(RAX, RSP, 128);
+    buf.str_imm32_mem(RSP, 136, 0);
+    buf.str_imm32_mem(RSP, 140, 0);
+    let j_restore_rfp = buf.jmp_rel32();
+
+    // --- WRITE PATH ---
+    buf.patch_rel32(j_is_write, buf.pos());
+    buf.mov_r32_r32(RCX, RDX);
+    buf.shift_r32_imm(ShiftOp::Shr, RCX, 4);
+    buf.alu_r32_imm32(AluOp::And, RCX, 15);
+    buf.test_r32_imm32(RDX, 1 << 11);
+    let j_w_fp = buf.jcc_rel8(cc::NZ);
+    buf.ldr_r64_sib(R11, RSP, RCX, 8, 0);
+    let j_w_val_ready = buf.jmp_rel32();
+
+    buf.patch_rel8(j_w_fp, buf.pos());
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 3);
+    let j_w_xmm_hi = buf.jcc_rel8(cc::AE);
+    buf.shift_r32_imm(ShiftOp::Shl, RCX, 4);
+    buf.ldr_r64_sib(R11, RSP, RCX, 1, 128);
+    let j_w_fp_ready = buf.jmp_rel32();
+
+    buf.patch_rel8(j_w_xmm_hi, buf.pos());
+    buf.alu_r64_imm32(AluOp::Sub, RSP, 208);
+    for x in 3..16u8 {
+        buf.movups_store(RSP, ((x - 3) as i32) * 16, x);
+    }
+    buf.alu_r32_imm32(AluOp::Sub, RCX, 3);
+    buf.shift_r32_imm(ShiftOp::Shl, RCX, 4);
+    buf.ldr_r64_sib(R11, RSP, RCX, 1, 0);
+    buf.alu_r64_imm32(AluOp::Add, RSP, 208);
+
+    let w_val_ready_pos = buf.pos();
+    buf.patch_rel32(j_w_val_ready, w_val_ready_pos);
+    buf.patch_rel32(j_w_fp_ready, w_val_ready_pos);
+
+    buf.mov_r32_r32(RCX, RDX);
+    buf.shift_r32_imm(ShiftOp::Shr, RCX, 8);
+    buf.alu_r32_imm32(AluOp::And, RCX, 3);
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 0);
+    let j_w8 = buf.jcc_rel32(cc::E);
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 1);
+    let j_w16 = buf.jcc_rel32(cc::E);
+    buf.alu_r32_imm32(AluOp::Cmp, RCX, 2);
+    let j_w32 = buf.jcc_rel32(cc::E);
+
+    // W64 write (GPR or f64).
+    buf.test_r32_imm32(RDX, 1 << 16);
+    let j_w64_pre = buf.jcc_rel8(cc::NZ);
+    buf.test_r32_imm32(RDX, 1 << 13);
+    let j_w64_noswap = buf.jcc_rel8(cc::Z);
+    buf.bswap_r64(R11);
+    buf.patch_rel8(j_w64_noswap, buf.pos());
+    let j_w64_order = buf.jmp_rel8();
+    buf.patch_rel8(j_w64_pre, buf.pos());
+    buf.test_r32_imm32(RDX, 1 << 15);
+    let j_w64_arm = buf.jcc_rel8(cc::Z);
+    buf.bswap_r64(R11);
+    buf.patch_rel8(j_w64_arm, buf.pos());
+    buf.patch_rel8(j_w64_order, buf.pos());
+    buf.test_r32_imm32(RDX, 1 << 15);
+    let j_w64_no_ror = buf.jcc_rel8(cc::Z);
+    buf.shift_r64_imm(ShiftOp::Ror, R11, 32);
+    buf.patch_rel8(j_w64_no_ror, buf.pos());
+    buf.call_to(slow_write32);
+    buf.alu_r32_imm32(AluOp::Add, R10, 4);
+    buf.shift_r64_imm(ShiftOp::Shr, R11, 32);
+    buf.call_to(slow_write32);
+    let j_restore_w64 = buf.jmp_rel32();
+
+    // W8 write.
+    buf.patch_rel32(j_w8, buf.pos());
+    buf.call_to(slow_write8);
+    let j_restore_w8 = buf.jmp_rel32();
+
+    // W16 write.
+    buf.patch_rel32(j_w16, buf.pos());
+    buf.test_r32_imm32(RDX, 1 << 16);
+    let j_w16_pre = buf.jcc_rel8(cc::NZ);
+    buf.test_r32_imm32(RDX, 1 << 13);
+    let j_w16_noswap = buf.jcc_rel8(cc::Z);
+    buf.bswap_r32(R11);
+    buf.shift_r32_imm(ShiftOp::Shr, R11, 16);
+    buf.patch_rel8(j_w16_noswap, buf.pos());
+    let j_w16_call = buf.jmp_rel8();
+    buf.patch_rel8(j_w16_pre, buf.pos());
+    buf.test_r32_imm32(RDX, 1 << 15);
+    let j_w16_arm = buf.jcc_rel8(cc::Z);
+    buf.bswap_r32(R11);
+    buf.shift_r32_imm(ShiftOp::Shr, R11, 16);
+    buf.patch_rel8(j_w16_arm, buf.pos());
+    buf.patch_rel8(j_w16_call, buf.pos());
+    buf.call_to(slow_write16);
+    let j_restore_w16 = buf.jmp_rel32();
+
+    // W32 write (GPR or f32).
+    buf.patch_rel32(j_w32, buf.pos());
+    buf.test_r32_imm32(RDX, 1 << 16);
+    let j_w32_pre = buf.jcc_rel8(cc::NZ);
+    buf.test_r32_imm32(RDX, 1 << 13);
+    let j_w32_noswap = buf.jcc_rel8(cc::Z);
+    buf.bswap_r32(R11);
+    buf.patch_rel8(j_w32_noswap, buf.pos());
+    let j_w32_call = buf.jmp_rel8();
+    buf.patch_rel8(j_w32_pre, buf.pos());
+    buf.test_r32_imm32(RDX, 1 << 15);
+    let j_w32_arm = buf.jcc_rel8(cc::Z);
+    buf.bswap_r32(R11);
+    buf.patch_rel8(j_w32_arm, buf.pos());
+    buf.patch_rel8(j_w32_call, buf.pos());
+    buf.call_to(slow_write32);
+
+    let restore_pos = buf.pos();
+    for j in [
+        j_restore_r,
+        j_restore_rfp,
+        j_restore_w64,
+        j_restore_w8,
+        j_restore_w16,
+    ] {
+        buf.patch_rel32(j, restore_pos);
+    }
+    buf.movups_load(0, RSP, 128);
+    buf.movups_load(1, RSP, 144);
+    buf.movups_load(2, RSP, 160);
+    for &(reg, off) in &[
+        (RAX, 0),
+        (RCX, 8),
+        (RDX, 16),
+        (RSI, 48),
+        (RDI, 56),
+        (R8, 64),
+        (R9, 72),
+        (R10, 80),
+        (R11, 88),
+    ] {
+        buf.ldr_r64_mem(reg, RSP, off);
+    }
+    // 32-bit loads preserve ARM32 audit invariant on pinned EBP / R13D;
+    // PPC32 / generic modes restore full 64-bit registers.
+    if abi.guest_arch == GuestArch::Arm32 {
+        buf.ldr_r32_mem(RBP, RSP, 40);
+        buf.ldr_r32_mem(R13, RSP, 104);
+    } else {
+        buf.ldr_r64_mem(RBP, RSP, 40);
+        buf.ldr_r64_mem(R13, RSP, 104);
+    }
+    buf.alu_r64_imm32(AluOp::Add, RSP, 200);
+    buf.popfq();
+    buf.ret_imm16(8);
+
+    // 14. PPC32 quantized paired-single stubs (`PsqLoadQuant` / `PsqStoreQuant`).
+    //     Only emitted for PPC32 so ARM32 stub layout stays unchanged.
+    let (psq_load_quant, psq_store_quant) = if abi.guest_arch == GuestArch::Ppc32 {
+        let emit_psq_read_elem = |buf: &mut X64Buf, elem_w: u8, signed: bool| {
+            if let MemoryMode::Fastmem { mask } = memory_mode {
+                buf.mov_r32_r32(RAX, R10);
+                if let Some(m) = mask {
+                    buf.alu_r32_imm32(AluOp::And, RAX, m as i32);
+                }
+                match (elem_w, signed) {
+                    (1, false) => buf.ldr_u8_sib(RAX, R12, RAX, 1, 0),
+                    (1, true) => buf.ldr_s8_sib(RAX, R12, RAX, 1, 0),
+                    (2, false) => {
+                        buf.ldr_u16_sib(RAX, R12, RAX, 1, 0);
+                        buf.bswap_r32(RAX);
+                        buf.shift_r32_imm(ShiftOp::Shr, RAX, 16);
+                    }
+                    (2, true) => {
+                        buf.ldr_u16_sib(RAX, R12, RAX, 1, 0);
+                        buf.bswap_r32(RAX);
+                        buf.shift_r32_imm(ShiftOp::Sar, RAX, 16);
+                    }
+                    (4, _) => {
+                        buf.ldr_r32_sib(RAX, R12, RAX, 1, 0);
+                        buf.bswap_r32(RAX);
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                match (elem_w, signed) {
+                    (1, false) => buf.call_to(slow_read8),
+                    (1, true) => {
+                        buf.call_to(slow_read8);
+                        buf.movsx_r32_r8(RAX, RAX);
+                    }
+                    (2, false) => {
+                        buf.call_to(slow_read16);
+                    }
+                    (2, true) => {
+                        buf.call_to(slow_read16);
+                        buf.movsx_r32_r16(RAX, RAX);
+                    }
+                    (4, _) => {
+                        buf.call_to(slow_read32);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        };
+
+        // PsqLoadQuant: in r10d=ea, r11d=gqr, eax=w(0|1); out xmm0=ps0(f64), xmm1=ps1(f64).
+        // Frame: entry RSP%16==8 -> sub 24 -> RSP%16==0.
+        //   [rsp+0]: w (u32), [rsp+4]: saved ea (u32), [rsp+8]: ps0 (f64), [rsp+16]: dequant (f64).
+        let load_start = buf.pos();
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 24);
+        buf.str_r32_mem(RAX, RSP, 0);
+        buf.str_r32_mem(R10, RSP, 4);
+        buf.mov_r32_r32(RCX, R11);
+        buf.shift_r32_imm(ShiftOp::Shr, RCX, 24);
+        buf.shift_r32_imm(ShiftOp::Shl, RCX, 26);
+        buf.shift_r32_imm(ShiftOp::Sar, RCX, 26);
+        buf.mov_r32_imm32(RDX, 1023);
+        buf.alu_r32_r32(AluOp::Sub, RDX, RCX);
+        buf.shift_r64_imm(ShiftOp::Shl, RDX, 52);
+        buf.str_r64_mem(RDX, RSP, 16);
+        buf.mov_r32_r32(RCX, R11);
+        buf.shift_r32_imm(ShiftOp::Shr, RCX, 16);
+        buf.alu_r32_imm32(AluOp::And, RCX, 7);
+
+        let mut j_ld_done = Vec::with_capacity(5);
+        for &(ty, elem_w, signed) in &[(0u32, 4u8, false), (4, 1, false), (5, 2, false), (6, 1, true), (7, 2, true)] {
+            buf.alu_r32_imm32(AluOp::Cmp, RCX, ty as i32);
+            let j_skip = buf.jcc_rel32(cc::NE);
+            emit_psq_read_elem(buf, elem_w, signed);
+            if ty == 0 {
+                buf.movd_xmm_r32(0, RAX);
+                buf.cvtss2sd(0, 0);
+            } else {
+                buf.movsd_load(2, RSP, 16);
+                buf.cvtsi2sd_r32(0, RAX);
+                buf.mulsd(0, 2);
+                buf.cvtsd2ss(0, 0);
+                buf.cvtss2sd(0, 0);
+            }
+            buf.movsd_store(RSP, 8, 0);
+            buf.ldr_r32_mem(RCX, RSP, 0);
+            buf.test_r32_r32(RCX, RCX);
+            let j_w1 = buf.jcc_rel8(cc::NZ);
+            buf.alu_r32_imm32(AluOp::Add, R10, elem_w as i32);
+            emit_psq_read_elem(buf, elem_w, signed);
+            if ty == 0 {
+                buf.movd_xmm_r32(1, RAX);
+                buf.cvtss2sd(1, 1);
+            } else {
+                buf.movsd_load(2, RSP, 16);
+                buf.cvtsi2sd_r32(1, RAX);
+                buf.mulsd(1, 2);
+                buf.cvtsd2ss(1, 1);
+                buf.cvtss2sd(1, 1);
+            }
+            buf.movsd_load(0, RSP, 8);
+            let j_w_done = buf.jmp_rel8();
+            buf.patch_rel8(j_w1, buf.pos());
+            buf.mov_r64_imm64(RAX, 0x3FF0_0000_0000_0000);
+            buf.movq_xmm_r64(1, RAX);
+            buf.patch_rel8(j_w_done, buf.pos());
+            j_ld_done.push(buf.jmp_rel32());
+            buf.patch_rel32(j_skip, buf.pos());
+        }
+        // Types 1, 2, 3 -> (0.0, if w { 1.0 } else { 0.0 })
+        buf.xorpd(0, 0);
+        buf.xorpd(1, 1);
+        buf.ldr_r32_mem(RCX, RSP, 0);
+        buf.test_r32_r32(RCX, RCX);
+        let j_ld_z = buf.jcc_rel8(cc::Z);
+        buf.mov_r64_imm64(RAX, 0x3FF0_0000_0000_0000);
+        buf.movq_xmm_r64(1, RAX);
+        buf.patch_rel8(j_ld_z, buf.pos());
+
+        let ld_end = buf.pos();
+        for j in j_ld_done {
+            buf.patch_rel32(j, ld_end);
+        }
+        buf.ldr_r32_mem(R10, RSP, 4);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 24);
+        buf.ret();
+
+        // PsqStoreQuant: in r10d=ea, r11d=gqr, eax=w(0|1), xmm0=ps0(f64), xmm1=ps1(f64).
+        // Frame: entry RSP%16==8 -> sub 40 -> RSP%16==0.
+        //   [rsp+0]: w, [rsp+4]: saved ea, [rsp+8]: saved gqr(r11), [rsp+16]: scale(f64), [rsp+24]: ps1(f64).
+        let emit_psq_write_elem = |buf: &mut X64Buf, elem_w: u8| {
+            if let MemoryMode::Fastmem { mask } = memory_mode {
+                buf.mov_r32_r32(RCX, R10);
+                if let Some(m) = mask {
+                    buf.alu_r32_imm32(AluOp::And, RCX, m as i32);
+                }
+                match elem_w {
+                    1 => buf.str_r8_sib(RAX, R12, RCX, 1, 0),
+                    2 => {
+                        buf.bswap_r32(RAX);
+                        buf.shift_r32_imm(ShiftOp::Shr, RAX, 16);
+                        buf.str_r16_sib(RAX, R12, RCX, 1, 0);
+                    }
+                    4 => {
+                        buf.bswap_r32(RAX);
+                        buf.str_r32_sib(RAX, R12, RCX, 1, 0);
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                buf.str_r32_mem(R11, RSP, 8);
+                buf.mov_r32_r32(R11, RAX);
+                match elem_w {
+                    1 => buf.call_to(slow_write8),
+                    2 => buf.call_to(slow_write16),
+                    4 => buf.call_to(slow_write32),
+                    _ => unreachable!(),
+                }
+                buf.ldr_r32_mem(R11, RSP, 8);
+            }
+        };
+        let emit_quant_clamp = |buf: &mut X64Buf, val_xmm: u8, min_i: i32, max_i: i32| {
+            buf.movsd_load(2, RSP, 16);
+            buf.mulsd(val_xmm, 2);
+            buf.ucomisd(val_xmm, val_xmm);
+            let j_nan = buf.jcc_rel8(cc::P);
+            buf.mov_r64_imm64(RAX, (min_i as f64).to_bits());
+            buf.movq_xmm_r64(2, RAX);
+            buf.maxsd(val_xmm, 2);
+            buf.mov_r64_imm64(RAX, (max_i as f64).to_bits());
+            buf.movq_xmm_r64(2, RAX);
+            buf.minsd(val_xmm, 2);
+            buf.cvttsd2si_r32(RAX, val_xmm);
+            let j_ok = buf.jmp_rel8();
+            buf.patch_rel8(j_nan, buf.pos());
+            buf.mov_r32_imm32(RAX, 0);
+            buf.patch_rel8(j_ok, buf.pos());
+        };
+
+        let store_start = buf.pos();
+        buf.alu_r64_imm32(AluOp::Sub, RSP, 40);
+        buf.str_r32_mem(RAX, RSP, 0);
+        buf.str_r32_mem(R10, RSP, 4);
+        buf.movsd_store(RSP, 24, 1);
+        buf.mov_r32_r32(RCX, R11);
+        buf.shift_r32_imm(ShiftOp::Shr, RCX, 8);
+        buf.shift_r32_imm(ShiftOp::Shl, RCX, 26);
+        buf.shift_r32_imm(ShiftOp::Sar, RCX, 26);
+        buf.mov_r32_imm32(RDX, 1023);
+        buf.alu_r32_r32(AluOp::Add, RDX, RCX);
+        buf.shift_r64_imm(ShiftOp::Shl, RDX, 52);
+        buf.str_r64_mem(RDX, RSP, 16);
+        buf.mov_r32_r32(RCX, R11);
+        buf.alu_r32_imm32(AluOp::And, RCX, 7);
+
+        let mut j_st_done = Vec::with_capacity(5);
+        // Type 0 (defensive: f64->f32 + write32_be).
+        buf.alu_r32_imm32(AluOp::Cmp, RCX, 0);
+        let j_st0_skip = buf.jcc_rel32(cc::NE);
+        buf.cvtsd2ss(0, 0);
+        buf.movd_r32_xmm(RAX, 0);
+        emit_psq_write_elem(buf, 4);
+        buf.ldr_r32_mem(RCX, RSP, 0);
+        buf.test_r32_r32(RCX, RCX);
+        let j_st0_w1 = buf.jcc_rel8(cc::NZ);
+        buf.alu_r32_imm32(AluOp::Add, R10, 4);
+        buf.movsd_load(1, RSP, 24);
+        buf.cvtsd2ss(1, 1);
+        buf.movd_r32_xmm(RAX, 1);
+        emit_psq_write_elem(buf, 4);
+        buf.patch_rel8(j_st0_w1, buf.pos());
+        j_st_done.push(buf.jmp_rel32());
+        buf.patch_rel32(j_st0_skip, buf.pos());
+
+        for &(ty, elem_w, min_i, max_i) in &[
+            (4u32, 1u8, 0i32, 255i32),
+            (5, 2, 0, 65535),
+            (6, 1, -128, 127),
+            (7, 2, -32768, 32767),
+        ] {
+            buf.alu_r32_imm32(AluOp::Cmp, RCX, ty as i32);
+            let j_skip = buf.jcc_rel32(cc::NE);
+            emit_quant_clamp(buf, 0, min_i, max_i);
+            emit_psq_write_elem(buf, elem_w);
+            buf.ldr_r32_mem(RCX, RSP, 0);
+            buf.test_r32_r32(RCX, RCX);
+            let j_w1 = buf.jcc_rel32(cc::NZ);
+            buf.alu_r32_imm32(AluOp::Add, R10, elem_w as i32);
+            buf.movsd_load(1, RSP, 24);
+            emit_quant_clamp(buf, 1, min_i, max_i);
+            emit_psq_write_elem(buf, elem_w);
+            buf.patch_rel32(j_w1, buf.pos());
+            j_st_done.push(buf.jmp_rel32());
+            buf.patch_rel32(j_skip, buf.pos());
+        }
+
+        let st_end = buf.pos();
+        for j in j_st_done {
+            buf.patch_rel32(j, st_end);
+        }
+        buf.ldr_r32_mem(R10, RSP, 4);
+        buf.alu_r64_imm32(AluOp::Add, RSP, 40);
+        buf.ret();
+
+        (load_start, store_start)
+    } else {
+        (0, 0)
+    };
+
     RuntimeStubs {
         enter,
         sync_out,
@@ -1217,6 +1861,9 @@ pub(crate) fn emit_runtime_stubs_for(
         shift_ror_c,
         stale_check,
         fault_backpatch,
+        fault_slow_mem,
+        psq_load_quant,
+        psq_store_quant,
     }
 }
 

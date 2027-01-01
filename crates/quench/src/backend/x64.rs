@@ -480,6 +480,16 @@ impl X64Buf {
         self.emit_mem(None, false, 0xFF, None, 2, base, disp, false);
     }
 
+    pub fn push_imm32(&mut self, imm: i32) {
+        self.emit_u8(0x68);
+        self.emit_u32(imm as u32);
+    }
+
+    pub fn ret_imm16(&mut self, imm: u16) {
+        self.emit_u8(0xC2);
+        self.bytes.extend_from_slice(&imm.to_le_bytes());
+    }
+
     // Moves & extensions (NEVER clobber flags!)
     pub fn mov_r64_r64(&mut self, dst: u8, src: u8) {
         self.emit_rr(None, true, 0x89, None, src, dst, false);
@@ -983,6 +993,14 @@ impl X64Buf {
 
     pub fn mulsd(&mut self, dst: u8, src: u8) {
         self.emit_rr(Some(0xF2), false, 0x0F, Some(0x59), dst, src, false);
+    }
+
+    pub fn minsd(&mut self, dst: u8, src: u8) {
+        self.emit_rr(Some(0xF2), false, 0x0F, Some(0x5D), dst, src, false);
+    }
+
+    pub fn maxsd(&mut self, dst: u8, src: u8) {
+        self.emit_rr(Some(0xF2), false, 0x0F, Some(0x5F), dst, src, false);
     }
 
     pub fn divsd(&mut self, dst: u8, src: u8) {
@@ -1646,6 +1664,10 @@ mod tests {
         c.emit("cvttsd2si r15,xmm13", |b| b.cvttsd2si_r64(R15, XMM13));
         c.emit("cvtsd2si rcx,xmm0", |b| b.cvtsd2si_r64(RCX, XMM0));
         c.emit("cvtsd2si r11,xmm8", |b| b.cvtsd2si_r64(R11, XMM8));
+        c.emit("minsd  xmm0,xmm15", |b| b.minsd(XMM0, XMM15));
+        c.emit("maxsd  xmm14,xmm2", |b| b.maxsd(XMM14, XMM2));
+        c.emit("push   0x123456", |b| b.push_imm32(0x123456));
+        c.emit("ret    0x8", |b| b.ret_imm16(8));
 
         c.verify(objdump, "all-families");
     }

@@ -41,7 +41,7 @@ use crate::arch::arm32::discover::{
 };
 use crate::backend::abi::ContextOffsets;
 use crate::backend::rt_a64::{
-    emit_call_veneer, emit_override_wrapper, emit_override_wrapper_for, emit_runtime_stubs,
+    emit_call_veneer, emit_override_wrapper, emit_override_wrapper_for,
     emit_runtime_stubs_for, entries_and_origins, patch_a64_branch, AddrBitSet, FxU32Map, RawEntry,
     Reloc, RelocKind, StubId, UnpatchedA64Fn,
 };
@@ -639,7 +639,7 @@ pub fn compile_program(
     let total_func_count: usize = compiled_chunks.iter().map(|c| c.funcs.len()).sum();
     let total_label_count: usize = compiled_chunks.iter().map(|c| c.label_words.len()).sum();
     let mut final_buf = CodeBuf::with_capacity(4096 + total_chunk_words);
-    let stubs = emit_runtime_stubs(&mut final_buf);
+    let stubs = emit_runtime_stubs_for(&mut final_buf, ContextOffsets::ARM32, options.memory_mode);
 
     let mut prologue_words: FxU32Map<usize> = FxU32Map::with_capacity(total_func_count);
     let mut body_words: FxU32Map<usize> = FxU32Map::with_capacity(total_func_count);
@@ -967,7 +967,7 @@ pub fn compile_ir_function_a64(
     );
 
     let mut final_buf = CodeBuf::with_capacity(1024 + emit.buf.words.len());
-    let stubs = emit_runtime_stubs(&mut final_buf);
+    let stubs = emit_runtime_stubs_for(&mut final_buf, ContextOffsets::ARM32, options.memory_mode);
     let func_base = final_buf.pos();
     final_buf.words.extend_from_slice(&emit.buf.words);
 
@@ -2542,6 +2542,9 @@ enum ColdKind {
     Write { src: VLoc, width: IrWidth, big_endian: bool },
     ReadFp { dst: VLoc, double: bool, big_endian: bool },
     WriteFp { src: VLoc, double: bool, big_endian: bool },
+    PsqLoadQuant { w: bool, gqr_idx: u8 },
+    PsqStoreQuant { w: bool, gqr_idx: u8 },
+    PsqStoreFault { w: bool },
     PageGroupReplay { start_idx: u32, end_idx: u32, gid: u16, end_hw_valid: bool },
     VfpVector { packed: u32 },
     VfpVectorRun { start: u32, len: u32 },
@@ -2596,6 +2599,8 @@ fn op_observes_guest_state_for_coalesce(op: IrOp, memory_mode: MemoryMode) -> bo
         | IrOp::Store { .. }
         | IrOp::LoadFp { .. }
         | IrOp::StoreFp { .. }
+        | IrOp::PpcPsqLoad { .. }
+        | IrOp::PpcPsqStore { .. }
         | IrOp::LoadFusedAlu { .. }
             if matches!(
                 memory_mode,
@@ -2685,6 +2690,8 @@ fn op_clobbers_temp_mask(op: IrOp, options: CompileOptions) -> u8 {
         | IrOp::ArmVfpVectorGuard { .. }
         | IrOp::ArmVfpToInt { .. }
         | IrOp::PpcHelper { .. }
+        | IrOp::PpcPsqLoad { .. }
+        | IrOp::PpcPsqStore { .. }
         | IrOp::CallDirect { .. }
         | IrOp::CallIndirect { .. }
         | IrOp::TailJumpDirect { .. }
@@ -5402,6 +5409,8 @@ impl IrA64Emitter<'_> {
                 self.sc.page_group_cold_est[gid as usize] + vmla_ovh
             }
             ColdKind::BudgetExit { .. } => 8 + vmla_ovh,
+            ColdKind::PsqLoadQuant { .. } | ColdKind::PsqStoreQuant { .. } => 4 + vmla_ovh,
+            ColdKind::PsqStoreFault { .. } => 14 + vmla_ovh,
             ColdKind::VfpVector { .. } => 5 + vmla_ovh,
             ColdKind::VfpVectorRun { len, .. } => 2 + (len as usize) * 3 + vmla_ovh,
             ColdKind::Write { width: IrWidth::W64, .. } => 16 + vmla_ovh,
@@ -5514,6 +5523,25 @@ impl IrA64Emitter<'_> {
                     ColdKind::WriteFp { src, double, big_endian } => {
                         self.emit_cold_write_fp(src, double, big_endian);
                         self.emit_save_vmla_pair(stub.resume_vmla);
+                    }
+                    ColdKind::PsqLoadQuant { w, gqr_idx } => {
+                        let gqr_off =
+                            crate::arch::ppc32::abi::offsets::CTX_GQR0 + (gqr_idx as u16) * 4;
+                        self.sc.buf.emit(a64::ldr32_uoff(17, 19, gqr_off));
+                        self.sc.buf.mov_imm32(26, w as u32);
+                        self.stub_call_raw(StubId::PsqLoadQuant);
+                        self.emit_save_vmla_pair(stub.resume_vmla);
+                    }
+                    ColdKind::PsqStoreQuant { w, gqr_idx } => {
+                        let gqr_off =
+                            crate::arch::ppc32::abi::offsets::CTX_GQR0 + (gqr_idx as u16) * 4;
+                        self.sc.buf.emit(a64::ldr32_uoff(17, 19, gqr_off));
+                        self.sc.buf.mov_imm32(26, w as u32);
+                        self.stub_call_raw(StubId::PsqStoreQuant);
+                        self.emit_save_vmla_pair(stub.resume_vmla);
+                    }
+                    ColdKind::PsqStoreFault { .. } => {
+                        unreachable!("PsqStoreFault is only emitted with preserve_temps=true");
                     }
                     ColdKind::PageGroupReplay { start_idx, end_idx, gid, end_hw_valid } => {
                         self.emit_page_group_cold_replay(
@@ -5892,6 +5920,35 @@ impl IrA64Emitter<'_> {
                         self.sc.buf.emit(a64::mov32(26, 25));
                         self.sc.buf.emit(a64::mov32(25, 17));
                     }
+                    self.stub_call_raw(StubId::SlowWrite32);
+                    self.sc.buf.emit(a64::add32_imm(16, 27, 4, false));
+                    self.sc.buf.emit(a64::mov32(26, 25));
+                    self.stub_call_raw(StubId::SlowWrite32);
+                }
+                self.sc.buf.emit(a64::ldr64_uoff(27, SP, 16));
+                self.sc.buf.emit(a64::ldp64_post(25, 26, SP, 32));
+            }
+            ColdKind::PsqLoadQuant { w, gqr_idx } => {
+                let gqr_off = crate::arch::ppc32::abi::offsets::CTX_GQR0 + (gqr_idx as u16) * 4;
+                self.sc.buf.emit(a64::stp64_pre(25, 26, SP, -16));
+                self.sc.buf.emit(a64::ldr32_uoff(17, 19, gqr_off));
+                self.sc.buf.mov_imm32(26, w as u32);
+                self.stub_call_raw(StubId::PsqLoadQuant);
+                self.sc.buf.emit(a64::ldp64_post(25, 26, SP, 16));
+            }
+            ColdKind::PsqStoreFault { w } => {
+                // x17 is NOT reliable here: the first-fault path enters via
+                // `mov x17, x30; bl FaultBackpatch`, which clobbers it. s30/s31 hold the
+                // host-endian f32 bits (FaultBackpatch preserves q0..q31).
+                self.sc.buf.emit(a64::stp64_pre(25, 26, SP, -32));
+                self.sc.buf.emit(a64::str64_uoff(27, SP, 16));
+                if w {
+                    self.sc.buf.emit(a64::fmov_w_from_s(26, 30));
+                    self.stub_call_raw(StubId::SlowWrite32);
+                } else {
+                    self.sc.buf.emit(a64::mov32(27, 16));
+                    self.sc.buf.emit(a64::fmov_w_from_s(25, 31));
+                    self.sc.buf.emit(a64::fmov_w_from_s(26, 30));
                     self.stub_call_raw(StubId::SlowWrite32);
                     self.sc.buf.emit(a64::add32_imm(16, 27, 4, false));
                     self.sc.buf.emit(a64::mov32(26, 25));
@@ -7622,6 +7679,279 @@ impl IrA64Emitter<'_> {
         });
     }
 
+    fn emit_ppc_psq_load(
+        &mut self,
+        dst0: VReg,
+        dst1: VReg,
+        base: VReg,
+        disp: i32,
+        w: bool,
+        gqr_idx: u8,
+    ) {
+        debug_assert_eq!(self.abi.guest_arch, GuestArch::Ppc32);
+        let base_r = self.read_gpr32(base, 16);
+        if disp == 0 {
+            if base_r != 16 {
+                self.sc.buf.emit(a64::mov32(16, base_r));
+            }
+        } else {
+            self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+        }
+        let gqr_off = crate::arch::ppc32::abi::offsets::CTX_GQR0 + (gqr_idx as u16) * 4;
+        self.sc.buf.emit(a64::ldr32_uoff(17, 19, gqr_off));
+        self.sc.buf.emit(a64::ubfx32(17, 17, 16, 3));
+        let j_quant = self.sc.buf.emit(a64::nop());
+
+        let need_msr = !self.hw_nzcv_valid;
+        let emit_decode = |this: &mut Self| {
+            if w {
+                this.sc.buf.emit(a64::rev32(17, 17));
+                this.sc.buf.emit(a64::fmov_s_from_w(30, 17));
+                this.sc.buf.emit(a64::fcvt_d_from_s(30, 30));
+                this.sc.buf.mov_imm64(17, 0x3FF0_0000_0000_0000);
+                this.sc.buf.emit(a64::fmov_d_from_x(31, 17));
+            } else {
+                this.sc.buf.emit(rev64(17, 17));
+                this.sc.buf.emit(a64::fmov_s_from_w(31, 17));
+                this.sc.buf.emit(a64::fcvt_d_from_s(31, 31));
+                this.sc.buf.emit(a64::lsr64_imm(17, 17, 32));
+                this.sc.buf.emit(a64::fmov_s_from_w(30, 17));
+                this.sc.buf.emit(a64::fcvt_d_from_s(30, 30));
+            }
+        };
+
+        let mut fault_word = None;
+        let mut pt_patches = None;
+        match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => {
+                let idx = match mask {
+                    Some(m) => {
+                        self.emit_mask_addr(25, 16, m);
+                        25
+                    }
+                    None => 16,
+                };
+                if w {
+                    self.sc.buf.emit(a64::ldr32_reg_uxtw(17, 20, idx));
+                } else {
+                    self.sc.buf.emit(ldr64_reg_uxtw(17, 20, idx));
+                }
+                emit_decode(self);
+            }
+            MemoryMode::FaultFastmem => {
+                let fw = self.sc.buf.pos();
+                if w {
+                    self.sc.buf.emit(a64::ldr32_reg_uxtw(17, 20, 16));
+                } else {
+                    self.sc.buf.emit(ldr64_reg_uxtw(17, 20, 16));
+                }
+                fault_word = Some(fw);
+                emit_decode(self);
+            }
+            MemoryMode::PageTable => {
+                let bytes = if w { 4u16 } else { 8u16 };
+                self.sc.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
+                self.sc.buf.emit(a64::add32_imm(26, 25, bytes - 1, false));
+                let tbnz_patch = self.sc.buf.emit(a64::nop());
+                self.sc.buf.emit(a64::lsr32_imm(26, 16, 12));
+                self.sc.buf.emit(a64::ldr64_reg_lsl3(26, 20, 26));
+                let cbz_patch = self.sc.buf.emit(a64::nop());
+                if w {
+                    self.sc.buf.emit(a64::ldr32_reg_uxtw(17, 26, 25));
+                } else {
+                    self.sc.buf.emit(ldr64_reg_uxtw(17, 26, 25));
+                }
+                emit_decode(self);
+                pt_patches = Some((cbz_patch, tbnz_patch));
+            }
+        }
+        let resume_word = self.sc.buf.pos();
+        if let Some(fw) = fault_word {
+            self.push_cold_stub(ColdStub {
+                branch_patch: None,
+                tbnz_patch: None,
+                fault_word: Some(fw),
+                preserve_temps: true,
+                resume_word,
+                addr_reg: None,
+                need_msr_nzcv: need_msr,
+                entry_vmla: None,
+                resume_vmla: None,
+                kind: ColdKind::PsqLoadQuant { w, gqr_idx },
+            });
+        }
+        if let Some((cbz_patch, tbnz_patch)) = pt_patches {
+            self.push_cold_stub(ColdStub {
+                branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(26))),
+                tbnz_patch: Some((tbnz_patch, 26, 12)),
+                fault_word: None,
+                preserve_temps: false,
+                resume_word,
+                addr_reg: None,
+                need_msr_nzcv: need_msr,
+                entry_vmla: None,
+                resume_vmla: None,
+                kind: ColdKind::PsqLoadQuant { w, gqr_idx },
+            });
+        }
+        self.push_cold_stub(ColdStub {
+            branch_patch: Some((j_quant, ColdBranchKind::Cbnz32(17))),
+            tbnz_patch: None,
+            fault_word: None,
+            preserve_temps: false,
+            resume_word,
+            addr_reg: None,
+            need_msr_nzcv: need_msr,
+            entry_vmla: None,
+            resume_vmla: None,
+            kind: ColdKind::PsqLoadQuant { w, gqr_idx },
+        });
+        self.store_fp_d_from(dst0, 30);
+        self.store_fp_d_from(dst1, 31);
+    }
+
+    fn emit_ppc_psq_store(
+        &mut self,
+        src0: VReg,
+        src1: VReg,
+        base: VReg,
+        disp: i32,
+        w: bool,
+        gqr_idx: u8,
+    ) {
+        debug_assert_eq!(self.abi.guest_arch, GuestArch::Ppc32);
+        // Load FP inputs into d30/d31 BEFORE computing ea into w16 (load_fp_d_into clobbers x16).
+        self.load_fp_d_into(30, src0);
+        if !w {
+            self.load_fp_d_into(31, src1);
+        }
+        let base_r = self.read_gpr32(base, 16);
+        if disp == 0 {
+            if base_r != 16 {
+                self.sc.buf.emit(a64::mov32(16, base_r));
+            }
+        } else {
+            self.sc.buf.add_const32(16, base_r, disp as u32, 17);
+        }
+        let gqr_off = crate::arch::ppc32::abi::offsets::CTX_GQR0 + (gqr_idx as u16) * 4;
+        self.sc.buf.emit(a64::ldr32_uoff(17, 19, gqr_off));
+        self.sc.buf.emit(a64::and32_imm(17, 17, 7).unwrap());
+        let j_quant = self.sc.buf.emit(a64::nop());
+
+        let need_msr = !self.hw_nzcv_valid;
+        // Converts d30 (and d31 when !w) to single precision IN PLACE (s30/s31 keep the
+        // host-endian f32 bits for the FaultFastmem cold path) and leaves the big-endian
+        // memory image in x17. Uses only x17 and x26 as scratch.
+        let emit_encode = |this: &mut Self| {
+            this.sc.buf.emit(a64::fcvt_s_from_d(30, 30));
+            this.sc.buf.emit(a64::fmov_w_from_s(17, 30));
+            if w {
+                this.sc.buf.emit(a64::rev32(17, 17));
+            } else {
+                this.sc.buf.emit(a64::fcvt_s_from_d(31, 31));
+                this.sc.buf.emit(a64::fmov_w_from_s(26, 31));
+                this.sc.buf.emit(a64::bfi64(26, 17, 32, 32));
+                this.sc.buf.emit(rev64(17, 26));
+            }
+        };
+
+        let mut fault_word = None;
+        let mut pt_patches = None;
+        match self.options.memory_mode {
+            MemoryMode::Fastmem { mask } => {
+                // Mask first: `emit_mask_addr` uses x17 as scratch.
+                let idx = match mask {
+                    Some(m) => {
+                        self.emit_mask_addr(25, 16, m);
+                        25
+                    }
+                    None => 16,
+                };
+                emit_encode(self);
+                if w {
+                    self.sc.buf.emit(a64::str32_reg_uxtw(17, 20, idx));
+                } else {
+                    self.sc.buf.emit(str64_reg_uxtw(17, 20, idx));
+                }
+            }
+            MemoryMode::FaultFastmem => {
+                emit_encode(self);
+                let fw = self.sc.buf.pos();
+                if w {
+                    self.sc.buf.emit(a64::str32_reg_uxtw(17, 20, 16));
+                } else {
+                    self.sc.buf.emit(str64_reg_uxtw(17, 20, 16));
+                }
+                fault_word = Some(fw);
+            }
+            MemoryMode::PageTable => {
+                let bytes = if w { 4u16 } else { 8u16 };
+                self.sc.buf.emit(a64::and32_imm(25, 16, 0xFFF).unwrap());
+                self.sc.buf.emit(a64::add32_imm(26, 25, bytes - 1, false));
+                let tbnz_patch = self.sc.buf.emit(a64::nop());
+                self.sc.buf.emit(a64::lsr32_imm(26, 16, 12));
+                self.sc.buf.emit(a64::ldr64_reg_lsl3(26, 21, 26));
+                let cbz_patch = self.sc.buf.emit(a64::nop());
+                // Convert d30/d31 only after page checks succeed so cold PsqStoreQuant sees raw f64 inputs.
+                self.sc.buf.emit(a64::fcvt_s_from_d(30, 30));
+                self.sc.buf.emit(a64::fmov_w_from_s(17, 30));
+                if w {
+                    self.sc.buf.emit(a64::rev32(17, 17));
+                    self.sc.buf.emit(a64::str32_reg_uxtw(17, 26, 25));
+                } else {
+                    // Page checks passed, so w16 (ea) is dead on this path: use x16 as scratch.
+                    self.sc.buf.emit(a64::fcvt_s_from_d(31, 31));
+                    self.sc.buf.emit(a64::fmov_w_from_s(16, 31));
+                    self.sc.buf.emit(a64::bfi64(16, 17, 32, 32));
+                    self.sc.buf.emit(rev64(16, 16));
+                    self.sc.buf.emit(str64_reg_uxtw(16, 26, 25));
+                }
+                pt_patches = Some((cbz_patch, tbnz_patch));
+            }
+        }
+        let resume_word = self.sc.buf.pos();
+        if let Some(fw) = fault_word {
+            self.push_cold_stub(ColdStub {
+                branch_patch: None,
+                tbnz_patch: None,
+                fault_word: Some(fw),
+                preserve_temps: true,
+                resume_word,
+                addr_reg: None,
+                need_msr_nzcv: need_msr,
+                entry_vmla: None,
+                resume_vmla: None,
+                kind: ColdKind::PsqStoreFault { w },
+            });
+        }
+        if let Some((cbz_patch, tbnz_patch)) = pt_patches {
+            self.push_cold_stub(ColdStub {
+                branch_patch: Some((cbz_patch, ColdBranchKind::Cbz64(26))),
+                tbnz_patch: Some((tbnz_patch, 26, 12)),
+                fault_word: None,
+                preserve_temps: false,
+                resume_word,
+                addr_reg: None,
+                need_msr_nzcv: need_msr,
+                entry_vmla: None,
+                resume_vmla: None,
+                kind: ColdKind::PsqStoreQuant { w, gqr_idx },
+            });
+        }
+        self.push_cold_stub(ColdStub {
+            branch_patch: Some((j_quant, ColdBranchKind::Cbnz32(17))),
+            tbnz_patch: None,
+            fault_word: None,
+            preserve_temps: false,
+            resume_word,
+            addr_reg: None,
+            need_msr_nzcv: need_msr,
+            entry_vmla: None,
+            resume_vmla: None,
+            kind: ColdKind::PsqStoreQuant { w, gqr_idx },
+        });
+    }
+
     fn emit_store_fp_single(&mut self, base: VReg, disp: i32, src: VReg, double: bool, big_endian: bool) {
         let base_r = self.read_gpr32(base, 16);
         let addr_r = if disp == 0 {
@@ -8767,6 +9097,18 @@ impl IrA64Emitter<'_> {
             IrOp::StoreFp { base, disp, src, double, big_endian, .. } => {
                 self.flush_ext_cache_invalidate();
                 self.emit_store_fp_single(base, disp, src, double, big_endian);
+                true
+            }
+            IrOp::PpcPsqLoad { dst0, dst1, base, disp, w, gqr_idx } => {
+                self.flush_ext_cache_invalidate();
+                self.restore_vmla_scratch();
+                self.emit_ppc_psq_load(dst0, dst1, base, disp, w, gqr_idx);
+                true
+            }
+            IrOp::PpcPsqStore { src0, src1, base, disp, w, gqr_idx } => {
+                self.flush_ext_cache_invalidate();
+                self.restore_vmla_scratch();
+                self.emit_ppc_psq_store(src0, src1, base, disp, w, gqr_idx);
                 true
             }
 

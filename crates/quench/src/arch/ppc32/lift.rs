@@ -61,7 +61,6 @@ fn is_ppc_fp_insn(insn: u32) -> bool {
     }
 }
 
-const F64_ONE_HI: u32 = 0x3FF0_0000;
 const F64_HALF_HI: u32 = 0x3FE0_0000;
 const FCTIW_UPPER: u32 = 0xFFF8_0000;
 /// `FPSCR` bits cleared by `mcrfs` (IBM bits 0, 3, 4..12, 21..23).
@@ -1078,13 +1077,13 @@ impl<'a> Lifter<'a> {
         }
     }
 
-    /// Emits a quantized paired-single load or store with inline `GQR[i] == 0` fast path
-    /// and cold [`IrOp::PpcHelper`] fallback.
+    /// Emits a quantized paired-single load or store as a single [`IrOp::PpcPsqLoad`]
+    /// or [`IrOp::PpcPsqStore`] op with inline `GQR[i]` float fast path and cold stub fallback.
     #[allow(clippy::too_many_arguments)]
     fn emit_psq_mem(
         &mut self,
         arena: &mut IrArena,
-        pc: u32,
+        _pc: u32,
         fr: u8,
         ra: u8,
         rb_or_disp: PsqOffset,
@@ -1093,125 +1092,35 @@ impl<'a> Lifter<'a> {
         is_store: bool,
         update: bool,
     ) {
-        let gqr = self.emit_read_reg(arena, gqr_reg(gqr_idx));
-        let br_idx = arena.ops.len();
-        arena.push_op(IrOp::BranchZero {
-            src: gqr,
-            invert: false,
-            width: IrWidth::W32,
-            target_block: 0,
-            fallthrough_block: 0,
-        });
-        self.close_block(arena);
-
-        let compute_ea = |this: &Self, arena: &mut IrArena| -> VReg {
-            let base = this.emit_read_base(arena, ra);
-            match rb_or_disp {
-                PsqOffset::Disp(d) => this.emit_alu_imm(arena, AluOp::Add, base, d, FlagMask::NONE),
-                PsqOffset::Reg(rb) => {
-                    let r_b = this.emit_read_gpr(arena, rb);
-                    this.emit_alu(arena, AluOp::Add, base, r_b, FlagMask::NONE)
-                }
+        let base_reg = self.emit_read_base(arena, ra);
+        let (base, disp) = match rb_or_disp {
+            PsqOffset::Disp(d) if update && ra != 0 => {
+                let ea = self.emit_alu_imm(arena, AluOp::Add, base_reg, d, FlagMask::NONE);
+                (ea, 0)
+            }
+            PsqOffset::Disp(d) => (base_reg, d),
+            PsqOffset::Reg(rb) => {
+                let r_b = self.emit_read_gpr(arena, rb);
+                let ea = self.emit_alu(arena, AluOp::Add, base_reg, r_b, FlagMask::NONE);
+                (ea, 0)
             }
         };
-
-        // Fast path: GQR[i] == 0 (unquantized big-endian f32 pair / single with ps1 = 1.0).
-        let fast_bb = self.begin_synthetic_block(arena, pc);
-        let ea_f = compute_ea(self, arena);
+        let w_bool = w != 0;
         if is_store {
-            let d0 = self.emit_read_fp(arena, ps0(fr));
-            let s0 = arena.alloc_vreg();
-            arena.push_op(IrOp::FpCvt { dst: s0, src: d0, kind: FpCvtKind::F64ToF32 });
-            arena.push_op(IrOp::StoreFp {
-                base: ea_f,
-                disp: 0,
-                src: s0,
-                double: false,
-                big_endian: true,
-                page_group: NO_PAGE_GROUP,
-            });
-            if w == 0 {
-                let d1 = self.emit_read_fp(arena, ps1(fr));
-                let s1 = arena.alloc_vreg();
-                arena.push_op(IrOp::FpCvt { dst: s1, src: d1, kind: FpCvtKind::F64ToF32 });
-                arena.push_op(IrOp::StoreFp {
-                    base: ea_f,
-                    disp: 4,
-                    src: s1,
-                    double: false,
-                    big_endian: true,
-                    page_group: NO_PAGE_GROUP,
-                });
-            }
+            let src0 = self.emit_read_fp(arena, ps0(fr));
+            let src1 = if w_bool { VReg::NONE } else { self.emit_read_fp(arena, ps1(fr)) };
+            arena.push_op(IrOp::PpcPsqStore { src0, src1, base, disp, w: w_bool, gqr_idx });
         } else {
-            let s0 = arena.alloc_vreg();
-            arena.push_op(IrOp::LoadFp {
-                dst: s0,
-                base: ea_f,
-                disp: 0,
-                double: false,
-                big_endian: true,
-                page_group: NO_PAGE_GROUP,
-            });
-            let d0 = arena.alloc_vreg();
-            arena.push_op(IrOp::FpCvt { dst: d0, src: s0, kind: FpCvtKind::F32ToF64 });
-            self.emit_write_fp(arena, ps0(fr), d0);
-            if w != 0 {
-                let one = self.emit_f64_const_bits(arena, 0, F64_ONE_HI);
-                self.emit_write_fp(arena, ps1(fr), one);
-            } else {
-                let s1 = arena.alloc_vreg();
-                arena.push_op(IrOp::LoadFp {
-                    dst: s1,
-                    base: ea_f,
-                    disp: 4,
-                    double: false,
-                    big_endian: true,
-                    page_group: NO_PAGE_GROUP,
-                });
-                let d1 = arena.alloc_vreg();
-                arena.push_op(IrOp::FpCvt { dst: d1, src: s1, kind: FpCvtKind::F32ToF64 });
-                self.emit_write_fp(arena, ps1(fr), d1);
-            }
-        }
-        if update && ra != 0 {
-            self.emit_write_gpr(arena, ra, ea_f);
-        }
-        let j_fast = arena.ops.len();
-        arena.push_op(IrOp::Branch { target_block: 0 });
-        self.close_block(arena);
-
-        // Cold path: GQR[i] != 0 -> PpcHelper(PsqLoad / PsqStore).
-        let slow_bb = self.begin_synthetic_block(arena, pc);
-        let ea_s = compute_ea(self, arena);
-        let gqr_s = self.emit_read_reg(arena, gqr_reg(gqr_idx));
-        arena.push_op(IrOp::PpcHelper {
-            kind: if is_store { PpcHelperKind::PsqStore } else { PpcHelperKind::PsqLoad },
-            arg0: ea_s,
-            arg1: gqr_s,
-            imm: ((fr as u32) << 1) | (w as u32),
-        });
-        if update && ra != 0 {
-            self.emit_write_gpr(arena, ra, ea_s);
-        }
-        let j_slow = arena.ops.len();
-        arena.push_op(IrOp::Branch { target_block: 0 });
-        self.close_block(arena);
-
-        let cont_bb = self.begin_synthetic_block(arena, pc);
-        if let IrOp::BranchZero { target_block, fallthrough_block, .. } = &mut arena.ops[br_idx] {
-            *target_block = fast_bb;
-            *fallthrough_block = slow_bb;
-        }
-        if let IrOp::Branch { target_block } = &mut arena.ops[j_fast] {
-            *target_block = cont_bb;
-        }
-        if let IrOp::Branch { target_block } = &mut arena.ops[j_slow] {
-            *target_block = cont_bb;
-        }
-        if !is_store {
+            let dst0 = arena.alloc_vreg();
+            let dst1 = arena.alloc_vreg();
+            arena.push_op(IrOp::PpcPsqLoad { dst0, dst1, base, disp, w: w_bool, gqr_idx });
+            self.emit_write_fp(arena, ps0(fr), dst0);
+            self.emit_write_fp(arena, ps1(fr), dst1);
             self.mark_fp_single(ps0(fr));
             self.mark_fp_single(ps1(fr));
+        }
+        if update && ra != 0 {
+            self.emit_write_gpr(arena, ra, base);
         }
     }
 
@@ -4379,11 +4288,11 @@ mod tests {
         let arena = lift_words(base, &words, &[]);
         assert!(arena.ops.iter().any(|op| matches!(
             op,
-            IrOp::PpcHelper { kind: PpcHelperKind::PsqLoad, imm, .. } if *imm == ((1 << 1) | 1)
+            IrOp::PpcPsqLoad { disp: -8, w: true, gqr_idx: 2, .. }
         )));
         assert!(arena.ops.iter().any(|op| matches!(
             op,
-            IrOp::PpcHelper { kind: PpcHelperKind::PsqStore, imm, .. } if *imm == ((3 << 1) | 1)
+            IrOp::PpcPsqStore { disp: 0, w: true, gqr_idx: 3, .. }
         )));
         assert!(arena.ops.iter().any(|op| matches!(
             op,

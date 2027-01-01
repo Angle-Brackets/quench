@@ -866,6 +866,38 @@ fn pass1_forward_local(
                         }
                     }
                 }
+                IrOp::PpcPsqLoad { dst0, dst1, base, disp, w, gqr_idx } => {
+                    if fold_disp {
+                        if let Some((new_base, off)) = scratch.get_addr(base, g) {
+                            if let Some(new_disp) = disp.checked_add(off) {
+                                op = IrOp::PpcPsqLoad {
+                                    dst0,
+                                    dst1,
+                                    base: new_base,
+                                    disp: new_disp,
+                                    w,
+                                    gqr_idx,
+                                };
+                            }
+                        }
+                    }
+                }
+                IrOp::PpcPsqStore { src0, src1, base, disp, w, gqr_idx } => {
+                    if fold_disp {
+                        if let Some((new_base, off)) = scratch.get_addr(base, g) {
+                            if let Some(new_disp) = disp.checked_add(off) {
+                                op = IrOp::PpcPsqStore {
+                                    src0,
+                                    src1,
+                                    base: new_base,
+                                    disp: new_disp,
+                                    w,
+                                    gqr_idx,
+                                };
+                            }
+                        }
+                    }
+                }
                 _ => {
                     if let Some(w) = op.def_width() {
                         for d in op.def_vregs() {
@@ -984,7 +1016,10 @@ fn pass2_fuse_load_alu(
                 if cand.is_mem_barrier()
                     || matches!(
                         cand,
-                        IrOp::Load { .. } | IrOp::LoadFp { .. } | IrOp::LoadFusedAlu { .. }
+                        IrOp::Load { .. }
+                            | IrOp::LoadFp { .. }
+                            | IrOp::LoadFusedAlu { .. }
+                            | IrOp::PpcPsqLoad { .. }
                     )
                     || cand.def_vregs().contains(&base)
                 {
@@ -1197,6 +1232,8 @@ fn pass3_liveness_and_dce(
                 | IrOp::LoadFp { .. }
                 | IrOp::StoreFp { .. }
                 | IrOp::LoadFusedAlu { .. }
+                | IrOp::PpcPsqLoad { .. }
+                | IrOp::PpcPsqStore { .. }
                     if options.memory_mode == MemoryMode::PageTable =>
                 {
                     // PageTable slow-path MMIO callbacks may inspect `ctx.r[g]`.
@@ -1358,7 +1395,7 @@ fn pass4_page_groups(func: &mut IrFunction, memory_mode: MemoryMode, scratch: &m
                 run_max_end = d_hi;
                 scratch.run_indices.push(idx);
             } else if op.is_mem_barrier()
-                || matches!(op, IrOp::LoadFusedAlu { .. })
+                || matches!(op, IrOp::LoadFusedAlu { .. } | IrOp::PpcPsqLoad { .. })
                 || (!scratch.run_indices.is_empty() && op.def_vregs().contains(&run_base))
             {
                 flush_page_run(func, scratch, run_base, run_min, run_max_end, run_is_write);

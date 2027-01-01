@@ -5309,3 +5309,506 @@ fn ppc32_fault_fastmem_backpatch_mmio_and_gather_pipe() {
         "expected 0 additional signals across 5,000 backpatched PPC32 MMIO/GP accesses, got {delta}"
     );
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn ppc32_fault_fastmem_mixed_ram_and_mmio_ranges() {
+    use quench::fault_stats;
+    let _fault_guard = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const RAM_BASE: u32 = 0x8001_0000;
+    const RAM_SIZE: usize = 0x1_0000;
+    const MMIO: u32 = 0xCC00_1000;
+
+    // Function: reads byte/half/word from [r3] and writes them to [r4].
+    // r5 = iterations; loops over the exact same load/store sites.
+    let mut b = PpcBuilder::new(BASE);
+    b.emit(mtspr(SPR_CTR, 5)); // mtctr r5
+    let top = b.addr();
+    b.emit(d_form(34, 6, 3, 0)); // lbz r6, 0(r3)
+    b.emit(d_form(40, 7, 3, 0)); // lhz r7, 0(r3)
+    b.emit(d_form(32, 8, 3, 0)); // lwz r8, 0(r3)
+    b.emit(d_form(38, 6, 4, 0)); // stb r6, 0(r4)
+    b.emit(d_form(44, 7, 4, 0)); // sth r7, 0(r4)
+    b.emit(d_form(36, 8, 4, 0)); // stw r8, 0(r4)
+    let j_bdnz = b.emit(0);
+    b.patch(j_bdnz, b_form(16, 0, j_bdnz, top, false, false));
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(seg.clone(), vec![(BASE, SeedSource::Entry)]);
+    let image = compile_ppc32_program(
+        0x55AA_A101,
+        seg.hash(),
+        &prog,
+        &[],
+        CompileOptions::fault_fastmem(),
+        |_, _| {},
+    );
+    let mut loaded = image.into_loaded_exec().expect("into_loaded_exec");
+    let mut arena = FastmemArena::new_4gb().expect("FastmemArena::new_4gb");
+    arena.map_ram(RAM_BASE, RAM_SIZE).expect("map_ram");
+    loaded.set_fastmem_ram_ranges(&arena.ram_ranges());
+
+    struct State {
+        mmio: [u8; 16],
+        reads: usize,
+        writes: usize,
+    }
+    unsafe extern "C" fn r8(ctx: *mut Ppc32Context, addr: u32) -> u8 {
+        let s = unsafe { &mut *((*ctx).user as *mut State) };
+        s.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) < s.mmio.len())
+            .map_or(0xAB, |o| s.mmio[o as usize])
+    }
+    unsafe extern "C" fn r16(ctx: *mut Ppc32Context, addr: u32) -> u16 {
+        let s = unsafe { &mut *((*ctx).user as *mut State) };
+        s.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 2 <= s.mmio.len())
+            .map_or(0xBEEF, |o| u16::from_be_bytes([s.mmio[o as usize], s.mmio[o as usize + 1]]))
+    }
+    unsafe extern "C" fn r32(ctx: *mut Ppc32Context, addr: u32) -> u32 {
+        let s = unsafe { &mut *((*ctx).user as *mut State) };
+        s.reads += 1;
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 4 <= s.mmio.len())
+            .map_or(0xDEAD_BEEF, |o| {
+                u32::from_be_bytes(s.mmio[o as usize..o as usize + 4].try_into().unwrap())
+            })
+    }
+    unsafe extern "C" fn w8(ctx: *mut Ppc32Context, addr: u32, v: u8) {
+        let s = unsafe { &mut *((*ctx).user as *mut State) };
+        s.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) < s.mmio.len()) {
+            s.mmio[o as usize] = v;
+        }
+    }
+    unsafe extern "C" fn w16(ctx: *mut Ppc32Context, addr: u32, v: u16) {
+        let s = unsafe { &mut *((*ctx).user as *mut State) };
+        s.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 2 <= s.mmio.len()) {
+            s.mmio[o as usize..o as usize + 2].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    unsafe extern "C" fn w32(ctx: *mut Ppc32Context, addr: u32, v: u32) {
+        let s = unsafe { &mut *((*ctx).user as *mut State) };
+        s.writes += 1;
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 4 <= s.mmio.len()) {
+            s.mmio[o as usize..o as usize + 4].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    static H: Ppc32Host = Ppc32Host {
+        read8: r8,
+        read16: r16,
+        read32: r32,
+        write8: w8,
+        write16: w16,
+        write32: w32,
+        interpret: cb_interpret,
+        lookup: cb_lookup,
+    };
+
+    let run = |arena: &FastmemArena, st: &mut State, src: u32, dst: u32, iters: u32| -> (u32, u32, u32) {
+        let mut ctx = Ppc32Context::gekko_default();
+        ctx.r[3] = src;
+        ctx.r[4] = dst;
+        ctx.r[5] = iters;
+        ctx.lr = RETURN;
+        ctx.budget = 1_000_000;
+        ctx.read_pages = arena.base_ptr() as *const *mut u8;
+        ctx.write_pages = arena.base_ptr() as *const *mut u8;
+        ctx.host = &H;
+        ctx.user = (st as *mut State).cast::<c_void>();
+        assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, BASE) });
+        assert_eq!(ctx.exit, EXIT_NONE);
+        (ctx.r[6], ctx.r[7], ctx.r[8])
+    };
+
+    let mut st = State { mmio: [0u8; 16], reads: 0, writes: 0 };
+    st.mmio[0..4].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    arena.write_slice(RAM_BASE, &0xA1B2_C3D4u32.to_be_bytes()).unwrap();
+
+    // 1. Force backpatch on all 6 sites via MMIO.
+    let before = fault_stats();
+    let res = run(&arena, &mut st, MMIO, MMIO + 4, 16);
+    assert_eq!(res, (0x12, 0x1234, 0x1234_5678));
+    assert_eq!(st.reads, 48);
+    assert_eq!(st.writes, 48);
+    let mid = fault_stats();
+    assert!(mid.handled_faults > before.handled_faults);
+    assert!(mid.backpatched_sites > before.backpatched_sites);
+
+    // 2. Run 500 RAM iterations through the backpatched sites: 0 signals AND 0 host FFI calls.
+    st.reads = 0;
+    st.writes = 0;
+    let res_ram = run(&arena, &mut st, RAM_BASE, RAM_BASE + 16, 500);
+    let after = fault_stats();
+    assert_eq!(res_ram, (0xA1, 0xA1B2, 0xA1B2_C3D4));
+    assert_eq!(after.handled_faults - mid.handled_faults, 0);
+    assert_eq!(st.reads, 0, "RAM reads on backpatched site must hit inline fastmem_ram_ranges");
+    assert_eq!(st.writes, 0, "RAM writes on backpatched site must hit inline fastmem_ram_ranges");
+    let mut out_word = [0u8; 4];
+    arena.read_slice(RAM_BASE + 16, &mut out_word).unwrap();
+    assert_eq!(u32::from_be_bytes(out_word), 0xA1B2_C3D4);
+
+    // 3. MMIO still routes through host callbacks with exact values.
+    st.reads = 0;
+    st.writes = 0;
+    let res_mmio = run(&arena, &mut st, MMIO, MMIO + 8, 4);
+    assert_eq!(res_mmio, (0x12, 0x1234, 0x1234_5678));
+    assert_eq!(st.reads, 12);
+    assert_eq!(st.writes, 12);
+
+    // 4. Range boundary check: end-4 hits RAM cleanly (0 host calls), end-3 hits host FFI for W32.
+    st.reads = 0;
+    st.writes = 0;
+    let end_m4 = RAM_BASE + (RAM_SIZE as u32) - 4;
+    arena.write_slice(end_m4, &0x5566_7788u32.to_be_bytes()).unwrap();
+    let res_end_ok = run(&arena, &mut st, end_m4, RAM_BASE + 32, 1);
+    assert_eq!(res_end_ok, (0x55, 0x5566, 0x5566_7788));
+    assert_eq!(st.reads, 0);
+    assert_eq!(st.writes, 0);
+
+    st.reads = 0;
+    st.writes = 0;
+    let end_m3 = RAM_BASE + (RAM_SIZE as u32) - 3;
+    let res_end_cross = run(&arena, &mut st, end_m3, RAM_BASE + 32, 1);
+    assert_eq!(res_end_cross, (0x66, 0x6677, 0xDEAD_BEEF));
+    assert_eq!(st.reads, 1, "only W32 straddling end of RAM range should fall back to host FFI");
+    assert_eq!(st.writes, 0);
+}
+
+#[test]
+fn ppc32_psq_inline_all_modes_and_quant_types() {
+    let _fault_guard = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const RAM_BASE: u32 = 0x8002_0000;
+    const RAM_SIZE: usize = 0x1_0000;
+    const MMIO: u32 = 0xCC00_2000;
+    const PAGE_SIZE: usize = 0x1000;
+
+    let psq_d = |op: u32, fr: u32, ra: u32, w: u32, gqr: u32, disp: i16| -> u32 {
+        (op << 26)
+            | (fr << 21)
+            | (ra << 16)
+            | (w << 15)
+            | (gqr << 12)
+            | (((disp as u16) as u32) & 0xFFF)
+    };
+    let psq_x = |fr: u32, ra: u32, rb: u32, w: u32, gqr: u32, xo6: u32| -> u32 {
+        (4 << 26) | (fr << 21) | (ra << 16) | (rb << 11) | (w << 10) | (gqr << 7) | (xo6 << 1)
+    };
+
+    // Exercises D/U/X forms of psq_l / psq_st using GQR[r5] selected via separate entries.
+    // Entry 0 (D-form, w=0): psq_l f1, 8(r3), 0, gqr=0; psq_st f1, 16(r4), 0, gqr=0
+    // Entry 1 (U-form, w=1): psq_lu f2, -8(r3), 1, gqr=1; psq_stu f2, 12(r4), 1, gqr=1
+    // Entry 2 (X-form, w=0): psq_lx f3, r3, r5, 0, gqr=2; psq_stx f3, r4, r5, 0, gqr=2
+    // Entry 3 (quantized sweep): tests GQR 0..7 w=0 & w=1 load+store.
+    let mut b = PpcBuilder::new(BASE);
+    let e_d = b.addr();
+    b.emit(psq_d(56, 1, 3, 0, 0, 8)); // psq_l f1, 8(r3), 0, 0
+    b.emit(psq_d(60, 1, 4, 0, 0, 16)); // psq_st f1, 16(r4), 0, 0
+    b.emit(blr());
+
+    let e_u = b.addr();
+    b.emit(psq_d(57, 2, 3, 1, 1, -8)); // psq_lu f2, -8(r3), 1, 1
+    b.emit(psq_d(61, 2, 4, 1, 1, 12)); // psq_stu f2, 12(r4), 1, 1
+    b.emit(blr());
+
+    let e_x = b.addr();
+    b.emit(psq_x(3, 3, 5, 0, 2, 6)); // psq_lx f3, r3, r5, 0, 2
+    b.emit(psq_x(3, 4, 5, 0, 2, 7)); // psq_stx f3, r4, r5, 0, 2
+    b.emit(blr());
+
+    let e_quant_ld = b.addr();
+    b.emit(psq_d(56, 4, 3, 0, 3, 0)); // psq_l f4, 0(r3), 0, 3
+    b.emit(psq_d(56, 5, 3, 1, 4, 0)); // psq_l f5, 0(r3), 1, 4
+    b.emit(psq_d(56, 6, 3, 0, 5, 0)); // psq_l f6, 0(r3), 0, 5
+    b.emit(psq_d(56, 7, 3, 0, 6, 0)); // psq_l f7, 0(r3), 0, 6
+    b.emit(psq_d(56, 8, 3, 0, 7, 0)); // psq_l f8, 0(r3), 0, 7
+    b.emit(blr());
+
+    let e_quant_st = b.addr();
+    b.emit(psq_d(60, 4, 4, 0, 3, 0)); // psq_st f4, 0(r4), 0, 3
+    b.emit(psq_d(60, 5, 4, 1, 4, 8)); // psq_st f5, 8(r4), 1, 4
+    b.emit(psq_d(60, 6, 4, 0, 5, 16)); // psq_st f6, 16(r4), 0, 5
+    b.emit(psq_d(60, 7, 4, 0, 6, 24)); // psq_st f7, 24(r4), 0, 6
+    b.emit(psq_d(60, 8, 4, 0, 7, 32)); // psq_st f8, 32(r4), 0, 7
+    b.emit(blr());
+
+    let seg = Segment::new(BASE, b.bytes);
+    let prog = Program::new(
+        seg.clone(),
+        vec![
+            (e_d, SeedSource::Entry),
+            (e_u, SeedSource::Entry),
+            (e_x, SeedSource::Entry),
+            (e_quant_ld, SeedSource::Entry),
+            (e_quant_st, SeedSource::Entry),
+        ],
+    );
+
+    let gqr_val = |ld_s: i32, ld_t: u32, st_s: i32, st_t: u32| -> u32 {
+        (((ld_s as u32) & 0x3F) << 24)
+            | ((ld_t & 7) << 16)
+            | (((st_s as u32) & 0x3F) << 8)
+            | (st_t & 7)
+    };
+
+    struct PsqState {
+        mmio: [u8; 64],
+    }
+    unsafe extern "C" fn pr8(ctx: *mut Ppc32Context, addr: u32) -> u8 {
+        let s = unsafe { &mut *((*ctx).user as *mut PsqState) };
+        addr.checked_sub(MMIO).filter(|&o| (o as usize) < s.mmio.len()).map_or(0, |o| s.mmio[o as usize])
+    }
+    unsafe extern "C" fn pr16(ctx: *mut Ppc32Context, addr: u32) -> u16 {
+        let s = unsafe { &mut *((*ctx).user as *mut PsqState) };
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 2 <= s.mmio.len())
+            .map_or(0, |o| u16::from_be_bytes([s.mmio[o as usize], s.mmio[o as usize + 1]]))
+    }
+    unsafe extern "C" fn pr32(ctx: *mut Ppc32Context, addr: u32) -> u32 {
+        let s = unsafe { &mut *((*ctx).user as *mut PsqState) };
+        addr.checked_sub(MMIO)
+            .filter(|&o| (o as usize) + 4 <= s.mmio.len())
+            .map_or(0, |o| u32::from_be_bytes(s.mmio[o as usize..o as usize + 4].try_into().unwrap()))
+    }
+    unsafe extern "C" fn pw8(ctx: *mut Ppc32Context, addr: u32, v: u8) {
+        let s = unsafe { &mut *((*ctx).user as *mut PsqState) };
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) < s.mmio.len()) {
+            s.mmio[o as usize] = v;
+        }
+    }
+    unsafe extern "C" fn pw16(ctx: *mut Ppc32Context, addr: u32, v: u16) {
+        let s = unsafe { &mut *((*ctx).user as *mut PsqState) };
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 2 <= s.mmio.len()) {
+            s.mmio[o as usize..o as usize + 2].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    unsafe extern "C" fn pw32(ctx: *mut Ppc32Context, addr: u32, v: u32) {
+        let s = unsafe { &mut *((*ctx).user as *mut PsqState) };
+        if let Some(o) = addr.checked_sub(MMIO).filter(|&o| (o as usize) + 4 <= s.mmio.len()) {
+            s.mmio[o as usize..o as usize + 4].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    static H: Ppc32Host = Ppc32Host {
+        read8: pr8,
+        read16: pr16,
+        read32: pr32,
+        write8: pw8,
+        write16: pw16,
+        write32: pw32,
+        interpret: cb_interpret,
+        lookup: cb_lookup,
+    };
+
+    let modes = [
+        ("pagetable", CompileOptions { memory_mode: MemoryMode::PageTable, ..CompileOptions::default() }),
+        ("fastmem_unmasked", CompileOptions { memory_mode: MemoryMode::Fastmem { mask: None }, ..CompileOptions::default() }),
+        ("fastmem_masked", CompileOptions { memory_mode: MemoryMode::Fastmem { mask: Some(0xFFFF) }, ..CompileOptions::default() }),
+        ("fault_fastmem", CompileOptions::fault_fastmem()),
+    ];
+
+    for (label, opts) in modes {
+        let image = compile_ppc32_program(0x55AA_B202, seg.hash(), &prog, &[], opts, |_, _| {});
+        let mut loaded = image.into_loaded_exec().unwrap_or_else(|e| panic!("{label}: {e}"));
+
+        // Backing RAM shared by PageTable and Fastmem.
+        let mut ram = vec![0u8; RAM_SIZE];
+        let mut rd_pages = vec![null_mut::<u8>(); 1 << 20];
+        let mut wr_pages = vec![null_mut::<u8>(); 1 << 20];
+        let mut arena_opt: Option<FastmemArena> = None;
+
+        let ram_addr = match opts.memory_mode {
+            MemoryMode::Fastmem { mask: Some(_) } => {
+                let mut a = FastmemArena::new_4gb().unwrap();
+                a.map_ram(0, RAM_SIZE).unwrap();
+                arena_opt = Some(a);
+                RAM_BASE // masked with 0xFFFF -> offset 0
+            }
+            MemoryMode::Fastmem { mask: None } | MemoryMode::FaultFastmem => {
+                let mut a = FastmemArena::new_4gb().unwrap();
+                a.map_ram(RAM_BASE, RAM_SIZE).unwrap();
+                if opts.memory_mode == MemoryMode::FaultFastmem {
+                    loaded.set_fastmem_ram_ranges(&a.ram_ranges());
+                }
+                arena_opt = Some(a);
+                RAM_BASE
+            }
+            MemoryMode::PageTable => {
+                let base_pg = (RAM_BASE as usize) >> 12;
+                for p in 0..(RAM_SIZE / PAGE_SIZE) {
+                    let ptr = unsafe { ram.as_mut_ptr().add(p * PAGE_SIZE) };
+                    rd_pages[base_pg + p] = ptr;
+                    wr_pages[base_pg + p] = ptr;
+                }
+                RAM_BASE
+            }
+        };
+
+        let write_ram = |ram: &mut [u8], arena: &mut Option<FastmemArena>, addr: u32, data: &[u8]| {
+            let off = (addr - RAM_BASE) as usize;
+            if let Some(a) = arena.as_mut() {
+                let dst = if matches!(opts.memory_mode, MemoryMode::Fastmem { mask: Some(_) }) {
+                    off as u32
+                } else {
+                    addr
+                };
+                a.write_slice(dst, data).unwrap();
+            } else {
+                ram[off..off + data.len()].copy_from_slice(data);
+            }
+        };
+        let read_ram = |ram: &[u8], arena: &Option<FastmemArena>, addr: u32, out: &mut [u8]| {
+            let off = (addr - RAM_BASE) as usize;
+            if let Some(a) = arena.as_ref() {
+                let src = if matches!(opts.memory_mode, MemoryMode::Fastmem { mask: Some(_) }) {
+                    off as u32
+                } else {
+                    addr
+                };
+                a.read_slice(src, out).unwrap();
+            } else {
+                out.copy_from_slice(&ram[off..off + out.len()]);
+            }
+        };
+
+        let mk_ctx = |ram_pages: (&[*mut u8], &[*mut u8]), arena: &Option<FastmemArena>, st: &mut PsqState| -> Ppc32Context {
+            let mut ctx = Ppc32Context::gekko_default();
+            ctx.lr = RETURN;
+            ctx.budget = 100_000;
+            ctx.host = &H;
+            ctx.user = (st as *mut PsqState).cast::<c_void>();
+            if let Some(a) = arena.as_ref() {
+                ctx.read_pages = a.base_ptr() as *const *mut u8;
+                ctx.write_pages = a.base_ptr() as *const *mut u8;
+            } else {
+                ctx.read_pages = ram_pages.0.as_ptr();
+                ctx.write_pages = ram_pages.1.as_ptr();
+            }
+            ctx
+        };
+
+        let mut st = PsqState { mmio: [0u8; 64] };
+
+        // 1. D-form f32 pair (GQR0 = 0), W=0.
+        let mut pair = [0u8; 8];
+        pair[0..4].copy_from_slice(&1.5f32.to_bits().to_be_bytes());
+        pair[4..8].copy_from_slice(&(-3.25f32).to_bits().to_be_bytes());
+        write_ram(&mut ram, &mut arena_opt, ram_addr + 0x108, &pair);
+        {
+            let mut ctx = mk_ctx((&rd_pages, &wr_pages), &arena_opt, &mut st);
+            ctx.r[3] = ram_addr + 0x100;
+            ctx.r[4] = ram_addr + 0x200;
+            assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, e_d) }, "{label} e_d");
+            assert_eq!(ctx.fpr[1], [1.5f64, -3.25f64], "{label} e_d fpr");
+        }
+        let mut out8 = [0u8; 8];
+        read_ram(&ram, &arena_opt, ram_addr + 0x210, &mut out8);
+        assert_eq!(out8, pair, "{label} e_d mem");
+
+        // 2. U-form with negative disp, update ra != 0, W=1, GQR1 = u8 scale=-1 (dequant=2.0).
+        write_ram(&mut ram, &mut arena_opt, ram_addr + 0x118, &[3, 0xFF]);
+        {
+            let mut ctx = mk_ctx((&rd_pages, &wr_pages), &arena_opt, &mut st);
+            ctx.gqr[1] = gqr_val(-1, 4, 1, 4);
+            ctx.r[3] = ram_addr + 0x120;
+            ctx.r[4] = ram_addr + 0x220;
+            assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, e_u) }, "{label} e_u");
+            assert_eq!(ctx.r[3], ram_addr + 0x118, "{label} e_u r3 update");
+            assert_eq!(ctx.r[4], ram_addr + 0x22C, "{label} e_u r4 update");
+            assert_eq!(ctx.fpr[2], [6.0f64, 1.0f64], "{label} e_u fpr (w=1)");
+        }
+        let mut out1 = [0u8; 1];
+        read_ram(&ram, &arena_opt, ram_addr + 0x22C, &mut out1);
+        assert_eq!(out1[0], 12, "{label} e_u u8 store (6.0 * 2^1)");
+
+        // 3. X-form with GQR2 = reserved type 2 (load -> (0,0), store -> no-op).
+        write_ram(&mut ram, &mut arena_opt, ram_addr + 0x240, &[0x77, 0x88, 0x99, 0xAA]);
+        {
+            let mut ctx = mk_ctx((&rd_pages, &wr_pages), &arena_opt, &mut st);
+            ctx.gqr[2] = gqr_val(0, 2, 0, 2);
+            ctx.fpr[3] = [9.0, -9.0];
+            ctx.r[3] = ram_addr + 0x130;
+            ctx.r[4] = ram_addr + 0x230;
+            ctx.r[5] = 0x10;
+            assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, e_x) }, "{label} e_x");
+            assert_eq!(ctx.fpr[3], [0.0, 0.0], "{label} e_x reserved load");
+        }
+        let mut out4 = [0u8; 4];
+        read_ram(&ram, &arena_opt, ram_addr + 0x240, &mut out4);
+        assert_eq!(out4, [0x77, 0x88, 0x99, 0xAA], "{label} e_x reserved store noop");
+
+        // 4. Quantized loads across types 1/3 (reserved), 4 (u8), 5 (u16), 6 (s8), 7 (s16) and extreme scales.
+        write_ram(&mut ram, &mut arena_opt, ram_addr + 0x300, &[0xFE, 0x80, 0x00, 0x01]);
+        {
+            let mut ctx = mk_ctx((&rd_pages, &wr_pages), &arena_opt, &mut st);
+            ctx.gqr[3] = gqr_val(0, 1, 0, 4); // reserved ld type 1 (w=0)
+            ctx.gqr[4] = gqr_val(0, 3, 0, 4); // reserved ld type 3 (w=1)
+            ctx.gqr[5] = gqr_val(7, 5, 0, 5); // u16, ld_scale=+7 (dequant=1/128)
+            ctx.gqr[6] = gqr_val(0, 6, 0, 6); // s8, scale=0
+            ctx.gqr[7] = gqr_val(-32, 7, 31, 7); // s16, ld_scale=-32, st_scale=31
+            ctx.r[3] = ram_addr + 0x300;
+            assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, e_quant_ld) }, "{label} quant_ld");
+            assert_eq!(ctx.fpr[4], [0.0, 0.0], "{label} gqr3 type 1 w=0");
+            assert_eq!(ctx.fpr[5], [0.0, 1.0], "{label} gqr4 type 3 w=1");
+            assert_eq!(ctx.fpr[6], [((0xFE80u16 as f64) / 128.0) as f32 as f64, ((1.0f64) / 128.0) as f32 as f64], "{label} gqr5 u16");
+            assert_eq!(ctx.fpr[7], [-2.0, -128.0], "{label} gqr6 s8");
+            assert_eq!(ctx.fpr[8], [(-384_f64 * 4294967296.0) as f32 as f64, (1.0f64 * 4294967296.0) as f32 as f64], "{label} gqr7 s16 scale=-32");
+        }
+
+        // 5. Quantized stores: NaN -> 0, -Inf/+Inf/overflow clamp to type bounds.
+        {
+            let mut ctx = mk_ctx((&rd_pages, &wr_pages), &arena_opt, &mut st);
+            ctx.gqr[3] = gqr_val(0, 0, 0, 4); // u8 [0, 255]
+            ctx.gqr[4] = gqr_val(0, 0, 0, 4); // u8 w=1
+            ctx.gqr[5] = gqr_val(0, 0, 0, 5); // u16 [0, 65535]
+            ctx.gqr[6] = gqr_val(0, 0, 0, 6); // s8 [-128, 127]
+            ctx.gqr[7] = gqr_val(0, 0, 0, 7); // s16 [-32768, 32767]
+            ctx.fpr[4] = [f64::NAN, 999.0];
+            ctx.fpr[5] = [f64::NEG_INFINITY, 123.0];
+            ctx.fpr[6] = [f64::INFINITY, -50.0];
+            ctx.fpr[7] = [-1000.0, 1000.0];
+            ctx.fpr[8] = [f64::NAN, -99999.9];
+            ctx.r[4] = ram_addr + 0x400;
+            assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, e_quant_st) }, "{label} quant_st");
+        }
+        let mut qout = [0u8; 36];
+        read_ram(&ram, &arena_opt, ram_addr + 0x400, &mut qout);
+        assert_eq!(&qout[0..2], &[0, 255], "{label} u8 NaN/clamp");
+        assert_eq!(qout[8], 0, "{label} u8 -Inf clamp");
+        assert_eq!(&qout[16..20], &[0xFF, 0xFF, 0x00, 0x00], "{label} u16 +Inf/neg clamp");
+        assert_eq!(&qout[24..26], &[(-128i8) as u8, 127u8], "{label} s8 clamp");
+        assert_eq!(&qout[32..36], &[0x00, 0x00, 0x80, 0x00], "{label} s16 NaN/-clamp");
+
+        // 6. MMIO + 4 KiB page-crossing tests for PageTable and FaultFastmem.
+        if matches!(opts.memory_mode, MemoryMode::PageTable | MemoryMode::FaultFastmem) {
+            st.mmio[8..12].copy_from_slice(&4.5f32.to_bits().to_be_bytes());
+            st.mmio[12..16].copy_from_slice(&(-7.0f32).to_bits().to_be_bytes());
+            {
+                let mut ctx = mk_ctx((&rd_pages, &wr_pages), &arena_opt, &mut st);
+                ctx.r[3] = MMIO;
+                ctx.r[4] = MMIO + 16;
+                assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, e_d) }, "{label} MMIO e_d");
+                assert_eq!(ctx.fpr[1], [4.5, -7.0], "{label} MMIO fpr");
+            }
+            assert_eq!(&st.mmio[32..40], &st.mmio[8..16], "{label} MMIO mem");
+
+            // 4 KiB page-crossing f32 pair at RAM_BASE + 0xFFC.
+            let cross = ram_addr + 0xFFC;
+            write_ram(&mut ram, &mut arena_opt, cross, &pair);
+            {
+                let mut ctx = mk_ctx((&rd_pages, &wr_pages), &arena_opt, &mut st);
+                ctx.r[3] = cross - 8;
+                ctx.r[4] = cross - 16;
+                assert!(unsafe { loaded.enter_pc_ppc32(&mut ctx, e_d) }, "{label} cross e_d");
+                assert_eq!(ctx.fpr[1], [1.5, -3.25], "{label} cross fpr");
+            }
+            read_ram(&ram, &arena_opt, cross, &mut out8);
+            assert_eq!(out8, pair, "{label} cross mem");
+        }
+    }
+}

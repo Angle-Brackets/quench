@@ -577,6 +577,7 @@ fn audit_ppc32_a64_structure_and_objdump() {
         ("ppc32_fastmem_unmasked", CompileOptions { target: HostArch::AArch64, threads: Some(1), memory_mode: MemoryMode::Fastmem { mask: None }, ..CompileOptions::default() }),
         ("ppc32_fastmem_masked", CompileOptions { target: HostArch::AArch64, threads: Some(1), memory_mode: MemoryMode::Fastmem { mask: Some(0x3_FFFF) }, ..CompileOptions::default() }),
         ("ppc32_turbo", CompileOptions { target: HostArch::AArch64, threads: Some(1), ..CompileOptions::turbo_fastmem(None) }),
+        ("ppc32_fault_fastmem", CompileOptions { target: HostArch::AArch64, threads: Some(1), ..CompileOptions::fault_fastmem() }),
     ] {
         let image = compile_ppc32_program(0xCAFE_3201, seg.hash(), &prog, &overrides, opts, |_, _| {});
         assert_eq!(image.flags, opts.cache_flags(), "{label} flags");
